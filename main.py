@@ -116,7 +116,7 @@ async def cmd_license(message: Message):
         )
         return
 
-    action = args.lower()
+    action = args[1].lower()
 
     if action == "list":
         ids_str = "\n".join([f"• <code>{uid}</code>" for uid in allowed_ids]) or "Нет"
@@ -132,7 +132,7 @@ async def cmd_license(message: Message):
         await message.answer("⚠️ Укажите ID или @username после команды.")
         return
 
-    target = args.strip()
+    target = args[2].strip()
 
     if action == "add":
         if target.isdigit():
@@ -155,6 +155,7 @@ async def cmd_license(message: Message):
             await message.answer(f"🗑 Пользователь @{uname} удален.")
     else:
         await message.answer("⚠️ Неизвестная подкоманда. Используйте add, del или list.")
+
 
 
 # --- ОТМЕНА ДЕЙСТВИЯ ---
