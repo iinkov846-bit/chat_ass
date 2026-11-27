@@ -1,19 +1,26 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
 import sys
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import FSInputFile, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from opentele.api import API, UseCurrentSession
 from opentele.td import TDesktop
@@ -49,33 +56,55 @@ allowed_ids: set[int] = set()
 allowed_usernames: set[str] = set()
 
 # Временное хранилище активных клиентов Telethon:
-# {user_id: {"client": client, "temp_dir": path, "phone": phone}}
+# {user_id: {"client": client, "temp_dir": path, "phone": phone, "format": str, "2fa": Optional[str]}}
 active_sessions: Dict[int, Dict[str, Any]] = {}
 
 router = Router()
 
 
 class AuthStates(StatesGroup):
+    choosing_format = State()
     waiting_for_phone = State()
     waiting_for_code = State()
     waiting_for_password = State()
 
 
+# --- КЛАВИАТУРЫ ---
+
+
+def get_format_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📄 .session + .json", callback_data="fmt_session"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📦 Оба формата сразу", callback_data="fmt_both"
+                )
+            ],
+        ]
+    )
+
+
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 
 
-def is_authorized(message: Message) -> bool:
+def is_user_allowed(user_id: int, username: Optional[str]) -> bool:
     """Проверяет, есть ли у пользователя доступ к боту."""
-    user = message.from_user
-    if not user:
-        return False
-    if user.id == OWNER_ID:
+    if user_id == OWNER_ID:
         return True
-    if user.id in allowed_ids:
+    if user_id in allowed_ids:
         return True
-    if user.username and user.username.lower() in allowed_usernames:
-        # Привязываем числовой ID для надежности
-        allowed_ids.add(user.id)
+    if username and username.lower() in allowed_usernames:
+        allowed_ids.add(user_id)
         return True
     return False
 
@@ -104,7 +133,7 @@ async def cleanup_session(user_id: int):
 @router.message(Command("license"))
 async def cmd_license(message: Message):
     if not message.from_user or message.from_user.id != OWNER_ID:
-        return  # Игнорируем обычных пользователей
+        return
 
     args = (message.text or "").split()
     if len(args) < 2:
@@ -157,7 +186,6 @@ async def cmd_license(message: Message):
         await message.answer("⚠️ Неизвестная подкоманда. Используйте add, del или list.")
 
 
-
 # --- ОТМЕНА ДЕЙСТВИЯ ---
 
 
@@ -168,12 +196,14 @@ async def cmd_cancel(message: Message, state: FSMContext):
     user_id = message.from_user.id
     await state.clear()
     await cleanup_session(user_id)
-    if is_authorized(message):
+    if is_user_allowed(user_id, message.from_user.username):
         await message.answer(
             "❌ Операция отменена, временные данные очищены.\n"
             "Чтобы начать заново, отправьте /start"
         )
-# --- СТАРТ И ПРОВЕРКА ДОСТУПА ---
+
+
+# --- СТАРТ И ВЫБОР ФОРМАТА ---
 
 
 @router.message(CommandStart())
@@ -184,36 +214,65 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await cleanup_session(user_id)
 
-    if not is_authorized(message):
+    if not is_user_allowed(user_id, message.from_user.username):
         await message.answer(
             "⛔️ <b>У вас нет доступа к этому боту.</b>\n\n"
-            "Чтобы получить разрешение на создание <code>tdata</code>, обратитесь к администратору "
+            "Чтобы получить разрешение на работу с ботом, обратитесь к администратору "
             f"({ADMIN_CONTACT}) и отправьте ему ваш ID:\n\n"
             f"Ваш ID: <code>{user_id}</code>"
         )
         return
 
-    await state.set_state(AuthStates.waiting_for_phone)
+    await state.set_state(AuthStates.choosing_format)
     await message.answer(
-        "👋 <b>Добро пожаловать в генератор tdata!</b>\n\n"
-        "Этот бот поможет вам создать архив с папкой <code>tdata</code> для вашего аккаунта Telegram.\n\n"
+        "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
+        "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
+        reply_markup=get_format_keyboard(),
+    )
+
+
+@router.callback_query(AuthStates.choosing_format, F.data.startswith("fmt_"))
+async def process_format_choice(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    if not is_user_allowed(user_id, callback.from_user.username):
+        await callback.answer("⛔️ У вас нет доступа.", show_alert=True)
+        return
+
+    chosen_format = callback.data.replace("fmt_", "")  # tdata, session или both
+    format_names = {
+        "tdata": "📁 TDATA (Telegram Desktop)",
+        "session": "📄 .session + .json",
+        "both": "📦 Оба формата (TDATA + .session/.json)",
+    }
+
+    await state.update_data(chosen_format=chosen_format)
+    await state.set_state(AuthStates.waiting_for_phone)
+
+    await callback.message.edit_text(
+        f"✅ Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
         "<b>Шаг 1 из 3:</b> Отправьте номер телефона в международном формате.\n"
         "<i>Пример: +380991234567 или +79991234567</i>\n\n"
         "Для отмены в любой момент введите /cancel"
     )
-
+    await callback.answer()
 
 # --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА ---
 
 
 @router.message(AuthStates.waiting_for_phone)
 async def process_phone(message: Message, state: FSMContext):
-    if not is_authorized(message) or not message.from_user:
+    if not message.from_user or not is_user_allowed(
+        message.from_user.id, message.from_user.username
+    ):
         return
 
     user_id = message.from_user.id
     raw_phone = message.text.strip() if message.text else ""
     clean_phone = "+" + re.sub(r"\D", "", raw_phone)
+    digits_phone = clean_phone.replace("+", "")
 
     if len(clean_phone) < 8:
         await message.answer(
@@ -221,11 +280,15 @@ async def process_phone(message: Message, state: FSMContext):
         )
         return
 
+    state_data = await state.get_data()
+    chosen_format = state_data.get("chosen_format", "tdata")
+
     wait_msg = await message.answer("⏳ Подключаюсь к серверам Telegram и запрашиваю код...")
 
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
-    session_path = os.path.join(temp_dir, "account")
+    # Имя файла сессии совпадает с номером телефона (удобно для .session + .json)
+    session_path = os.path.join(temp_dir, digits_phone)
 
     # Используем стандартный API Telegram Desktop из opentele
     client = TelegramClient(session_path, api=API.TelegramDesktop)
@@ -238,6 +301,8 @@ async def process_phone(message: Message, state: FSMContext):
             "client": client,
             "temp_dir": temp_dir,
             "phone": clean_phone,
+            "format": chosen_format,
+            "2fa": None,
         }
 
         await state.set_state(AuthStates.waiting_for_code)
@@ -298,8 +363,7 @@ async def process_code(message: Message, state: FSMContext):
 
     try:
         await client.sign_in(phone=phone, code=code)
-        # Если 2FA не включена, сразу переходим к генерации tdata
-        await generate_and_send_tdata(message, state, wait_msg)
+        await generate_and_send_files(message, state, wait_msg)
 
     except SessionPasswordNeededError:
         await state.set_state(AuthStates.waiting_for_password)
@@ -348,7 +412,8 @@ async def process_password(message: Message, state: FSMContext):
 
     try:
         await client.sign_in(password=password)
-        await generate_and_send_tdata(message, state, wait_msg)
+        session_data["2fa"] = password
+        await generate_and_send_files(message, state, wait_msg)
 
     except PasswordHashInvalidError:
         await wait_msg.edit_text("❌ Неверный облачный пароль. Попробуйте ввести его еще раз:")
@@ -359,12 +424,10 @@ async def process_password(message: Message, state: FSMContext):
         await wait_msg.edit_text(
             f"❌ Ошибка при вводе пароля: <code>{e}</code>\nНажмите /start для повтора."
         )
+# --- ФИНАЛ: ГЕНЕРАЦИЯ ВЫБРАННОГО ФОРМАТА И ОТПРАВКА ---
 
 
-# --- ФИНАЛ: КОНВЕРТАЦИЯ В TDATA И ОТПРАВКА ---
-
-
-async def generate_and_send_tdata(message: Message, state: FSMContext, status_msg: Message):
+async def generate_and_send_files(message: Message, state: FSMContext, status_msg: Message):
     if not message.from_user:
         return
     user_id = message.from_user.id
@@ -375,42 +438,102 @@ async def generate_and_send_tdata(message: Message, state: FSMContext, status_ms
     client: TelegramClient = session_data["client"]
     temp_dir: str = session_data["temp_dir"]
     clean_phone = session_data["phone"].replace("+", "")
+    chosen_format: str = session_data.get("format", "tdata")
+    two_fa_password: Optional[str] = session_data.get("2fa")
 
-    await status_msg.edit_text(
-        "✅ Авторизация успешна!\n⚙️ Генерирую папку <code>tdata</code> и упаковываю в архив..."
-    )
+    await status_msg.edit_text("✅ Авторизация успешна!\n⚙️ Подготавливаю файлы...")
 
     try:
-        tdata_path = os.path.join(temp_dir, "tdata")
-        # Конвертируем текущую активную сессию в TDesktop
-        tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
-        tdesk.SaveTData(tdata_path)
+        # 1. Если нужен .session + .json (или оба формата)
+        if chosen_format in ("session", "both"):
+            me = await client.get_me()
 
-        # Упаковываем папку tdata в zip-архив
-        archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
-        zip_path = shutil.make_archive(
-            archive_base, "zip", root_dir=temp_dir, base_dir="tdata"
-        )
+            json_data = {
+                "session_file": clean_phone,
+                "phone": clean_phone,
+                "register_time": int(me.date.timestamp()) if getattr(me, "date", None) else None,
+                "app_id": API.TelegramDesktop.api_id,
+                "app_hash": API.TelegramDesktop.api_hash,
+                "sdk": API.TelegramDesktop.system_version,
+                "app_version": API.TelegramDesktop.app_version,
+                "device": API.TelegramDesktop.device_model,
+                "lang_pack": "tdesktop",
+                "system_lang_pack": API.TelegramDesktop.system_lang_code,
+                "lang_code": API.TelegramDesktop.lang_code,
+                "twoFA": two_fa_password,
+                "user_id": me.id,
+                "first_name": me.first_name,
+                "last_name": me.last_name,
+                "username": me.username,
+                "proxy": None,
+            }
 
-        await status_msg.edit_text("📤 Отправляю архив...")
+            json_path = os.path.join(temp_dir, f"{clean_phone}.json")
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(json_data, f, ensure_ascii=False, indent=4)
 
-        document = FSInputFile(zip_path, filename=f"{clean_phone}_tdata.zip")
-        await message.answer_document(
-            document=document,
-            caption=(
-                f"🎉 <b>Готово!</b> Ваша <code>tdata</code> для номера <code>+{clean_phone}</code> успешно создана.\n\n"
-                "<b>Как использовать:</b>\n"
-                "1. Распакуйте архив.\n"
-                "2. Поместите папку <code>tdata</code> рядом с файлом <code>Telegram.exe</code>.\n"
-                "3. Запустите Telegram Desktop.\n\n"
-                "Чтобы создать еще одну tdata, нажмите /start"
-            ),
-        )
+        # 2. Если нужен TDATA (или оба формата)
+        if chosen_format in ("tdata", "both"):
+            tdata_path = os.path.join(temp_dir, "tdata")
+            tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
+            tdesk.SaveTData(tdata_path)
+
+        # Отключаем клиента, чтобы файл .session корректно сохранился и освободился
+        await client.disconnect()
+
+        await status_msg.edit_text("📤 Отправляю файлы...")
+
+        # Отправка в зависимости от выбранного формата
+        if chosen_format == "tdata":
+            archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
+            zip_path = shutil.make_archive(
+                archive_base, "zip", root_dir=temp_dir, base_dir="tdata"
+            )
+            await message.answer_document(
+                document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata.zip"),
+                caption=(
+                    f"🎉 <b>Готово!</b> Архив <code>tdata</code> для номера <code>+{clean_phone}</code>.\n\n"
+                    "Чтобы создать еще один, нажмите /start"
+                ),
+            )
+
+        elif chosen_format == "session":
+            session_file = os.path.join(temp_dir, f"{clean_phone}.session")
+            json_file = os.path.join(temp_dir, f"{clean_phone}.json")
+
+            await message.answer_document(
+                document=FSInputFile(session_file, filename=f"{clean_phone}.session")
+            )
+            await message.answer_document(
+                document=FSInputFile(json_file, filename=f"{clean_phone}.json"),
+                caption=(
+                    f"🎉 <b>Готово!</b> Файлы <code>.session</code> и <code>.json</code> для номера <code>+{clean_phone}</code>.\n\n"
+                    "Чтобы создать еще один, нажмите /start"
+                ),
+            )
+
+        elif chosen_format == "both":
+            # Упаковываем всё содержимое temp_dir (и папку tdata, и .session + .json) в один общий архив
+            archive_base = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}")
+            zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir)
+            try:
+                await message.answer_document(
+                    document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata_and_session.zip"),
+                    caption=(
+                        f"🎉 <b>Готово!</b> Внутри архива находятся папка <code>tdata</code>, а также файлы "
+                        f"<code>{clean_phone}.session</code> и <code>{clean_phone}.json</code>.\n\n"
+                        "Чтобы создать еще один, нажмите /start"
+                    ),
+                )
+            finally:
+                if os.path.exists(zip_path):
+                    os.remove(zip_path)
+
         await status_msg.delete()
 
     except Exception as e:
-        logger.error(f"Ошибка конвертации tdata для {user_id}: {e}")
-        await status_msg.edit_text(f"❌ Ошибка при создании tdata: <code>{e}</code>")
+        logger.error(f"Ошибка генерации файлов для {user_id}: {e}")
+        await status_msg.edit_text(f"❌ Ошибка при создании файлов: <code>{e}</code>")
     finally:
         await state.clear()
         await cleanup_session(user_id)
@@ -423,7 +546,7 @@ async def generate_and_send_tdata(message: Message, state: FSMContext, status_ms
 async def fallback_handler(message: Message):
     if not message.from_user:
         return
-    if not is_authorized(message):
+    if not is_user_allowed(message.from_user.id, message.from_user.username):
         await message.answer(
             "⛔️ <b>Доступ запрещен.</b>\n\n"
             f"Обратитесь к {ADMIN_CONTACT} для активации доступа.\n"
@@ -431,7 +554,7 @@ async def fallback_handler(message: Message):
         )
     else:
         await message.answer(
-            "ℹ️ Чтобы начать создание <code>tdata</code>, отправьте команду /start"
+            "ℹ️ Чтобы выбрать формат и начать работу, отправьте команду /start"
         )
 
 
@@ -447,4 +570,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
