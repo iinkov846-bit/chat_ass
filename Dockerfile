@@ -16,4 +16,4 @@ COPY . .
 # Отключаем буферизацию вывода, чтобы логи сразу появлялись в Railway
 ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "bot.py"]
+CMD ["python", "main.py"]
