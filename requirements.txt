@@ -1,1 +1,3 @@
-aiogram==3.4.1
+aiogram==3.13.1
+telethon==1.34.0
+opentele==1.15.1
