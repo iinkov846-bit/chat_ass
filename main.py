@@ -386,8 +386,85 @@ async def process_phone(message: Message, state: FSMContext):
             reply_markup=get_cancel_keyboard()
         )
 
+WORDS_TO_DIGITS = {
+    "ноль": "0", "один": "1", "два": "2", "три": "3", "четыре": "4",
+    "пять": "5", "шесть": "6", "семь": "7", "восемь": "8", "девять": "9"
+}
 
+def extract_code(text: str) -> str:
+    text = text.lower()
+    for word, digit in WORDS_TO_DIGITS.items():
+        text = text.replace(word, digit)
+    return re.sub(r"\D", "", text)
+    
 # --- ШАГ 2: ПОЛУЧЕНИЕ КОДА ПОДТВЕРЖДЕНИЯ ---
+
+
+@router.message(AuthStates.waiting_for_phone)
+async def process_phone(message: Message, state: FSMContext):
+    if not message.from_user or not is_user_allowed(
+        message.from_user.id, message.from_user.username
+    ):
+        return
+
+    user_id = message.from_user.id
+    raw_phone = message.text.strip() if message.text else ""
+    clean_phone = "+" + re.sub(r"\D", "", raw_phone)
+    digits_phone = clean_phone.replace("+", "")
+
+    if len(clean_phone) < 8:
+        await message.answer(
+            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+79991234567</code>):",
+            reply_markup=get_cancel_keyboard()
+        )
+        return
+
+    state_data = await state.get_data()
+    chosen_format = state_data.get("chosen_format", "tdata")
+
+    wait_msg = await message.answer("⏳ Подключаюсь к серверам Telegram и запрашиваю код...")
+
+    temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
+    os.makedirs(temp_dir, exist_ok=True)
+    session_path = os.path.join(temp_dir, digits_phone)
+
+    # Используем свежие параметры устройства поверх API.TelegramDesktop
+    api_params = API.TelegramDesktop.Generate()
+    api_params.app_version = "5.8.3 x64"
+    api_params.system_version = "Windows 11"
+
+    client = TelegramClient(session_path, api=api_params)
+
+    try:
+        await client.connect()
+        sent_code = await client.send_code_request(clean_phone)
+
+        active_sessions[user_id] = {
+            "client": client,
+            "temp_dir": temp_dir,
+            "phone": clean_phone,
+            "phone_code_hash": sent_code.phone_code_hash,  # Сохраняем хеш!
+            "format": chosen_format,
+            "2fa": None,
+        }
+
+        await state.set_state(AuthStates.waiting_for_code)
+        await wait_msg.edit_text(
+            "📩 <b>Шаг 2 из 3: Код подтверждения отправлен!</b>\n\n"
+            "Проверьте сообщения в Telegram или SMS и отправьте код сюда.\n\n"
+            "⚠️ <b>ВАЖНО:</b> Чтобы Telegram не заблокировал код, вводите его <b>через пробел</b> "
+            "(<code>1 2 3 4 5</code>) или <b>словами</b> (<code>один два три четыре пять</code>):",
+            reply_markup=get_cancel_keyboard()
+        )
+
+    except Exception as e:
+        logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
+        await cleanup_session(user_id)
+        await state.clear()
+        await wait_msg.edit_text(
+            f"❌ Ошибка при запросе кода: <code>{e}</code>",
+            reply_markup=get_cancel_keyboard()
+        )
 
 
 @router.message(AuthStates.waiting_for_code)
@@ -399,60 +476,54 @@ async def process_code(message: Message, state: FSMContext):
 
     if not session_data:
         await state.clear()
-        await enter_menu_mode(state)
-        await message.answer(
-            "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
-            reply_markup=get_format_keyboard()
-        )
+        await message.answer("⚠️ Сессия истекла. Нажмите /start")
         return
 
-    code = re.sub(r"\D", "", message.text or "")
+    code = extract_code(message.text or "")
     if not code:
         await message.answer(
-            "⚠️ Пожалуйста, введите цифровой код (например: <code>1 2 3 4 5</code>):",
+            "⚠️ Не удалось распознать цифры. Введите код через пробел или словами:",
             reply_markup=get_cancel_keyboard()
         )
         return
 
     client: TelegramClient = session_data["client"]
     phone: str = session_data["phone"]
+    phone_code_hash: str = session_data["phone_code_hash"]
 
     wait_msg = await message.answer("⏳ Проверяю код...")
 
     try:
-        await client.sign_in(phone=phone, code=code)
+        # Обязательно передаем phone_code_hash!
+        await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
         await generate_and_send_files(message, state, wait_msg)
 
     except SessionPasswordNeededError:
         await state.set_state(AuthStates.waiting_for_password)
         await wait_msg.edit_text(
-            "🔐 <b>Шаг 3 из 3: Двухфакторная аутентификация (2FA)</b>\n\n"
-            "На этом аккаунте установлен облачный пароль. Пожалуйста, введите его:\n\n"
-            "Для отмены нажмите кнопку ниже:",
+            "🔐 <b>Шаг 3 из 3:</b> Введите облачный пароль (2FA):",
             reply_markup=get_cancel_keyboard()
         )
     except PhoneCodeInvalidError:
         await wait_msg.edit_text(
-            "❌ Неверный код подтверждения. Попробуйте ввести его еще раз (через пробел) или отмените операцию:",
+            "❌ Неверный код. Попробуйте ввести его еще раз:",
             reply_markup=get_cancel_keyboard()
         )
     except PhoneCodeExpiredError:
         await cleanup_session(user_id)
         await state.clear()
-        await enter_menu_mode(state)
         await wait_msg.edit_text(
-            "❌ Срок действия кода истек.\n\n"
-            "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
-            "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
-            reply_markup=get_format_keyboard()
+            "❌ <b>Telegram аннулировал код!</b>\n\n"
+            "Это происходит, если вы ввели код обычными цифрами с того же аккаунта, куда он пришел.\n"
+            "Нажмите /start и в следующий раз введите код <b>словами</b> (например: <code>пять два ноль один четыре</code>).",
+            reply_markup=get_cancel_keyboard()
         )
     except Exception as e:
         logger.error(f"Ошибка при вводе кода для {user_id}: {e}")
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            f"❌ Ошибка авторизации: <code>{e}</code>\n\n"
-            "Попробуйте начать заново, нажав кнопку ниже:",
+            f"❌ Ошибка авторизации: <code>{e}</code>",
             reply_markup=get_cancel_keyboard()
         )
 
