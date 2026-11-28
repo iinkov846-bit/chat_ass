@@ -139,6 +139,11 @@ async def cleanup_session(user_id: int):
                 logger.warning(f"Ошибка при удалении папки {temp_dir}: {e}")
 
 
+async def enter_menu_mode(state: FSMContext):
+    """Возвращает пользователя в режим выбора формата (активирует кнопки fmt_)."""
+    await state.set_state(AuthStates.choosing_format)
+
+
 # --- КОМАНДЫ АДМИНИСТРАТОРА (/license) ---
 
 
@@ -206,7 +211,8 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     await state.clear()
     await cleanup_session(user_id)
-    
+    await enter_menu_mode(state)
+
     try:
         if callback.message:
             await callback.message.edit_text(
@@ -217,7 +223,7 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
             )
     except Exception:
         pass  # Игнорируем ошибку, если сообщение было удалено пользователем вручную
-    
+
     await callback.answer("Операция отменена")
 
 
@@ -228,8 +234,9 @@ async def cmd_cancel(message: Message, state: FSMContext):
     user_id = message.from_user.id
     await state.clear()
     await cleanup_session(user_id)
-    
+
     if is_user_allowed(user_id, message.from_user.username):
+        await enter_menu_mode(state)
         await message.answer(
             "❌ Операция отменена, временные данные очищены.\n\n"
             "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
@@ -260,7 +267,7 @@ async def cmd_start(message: Message, state: FSMContext):
         )
         return
 
-    await state.set_state(AuthStates.choosing_format)
+    await enter_menu_mode(state)
     await message.answer(
         "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
         "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
@@ -327,8 +334,10 @@ async def process_phone(message: Message, state: FSMContext):
 
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
+    # Имя файла сессии совпадает с номером телефона (удобно для .session + .json)
     session_path = os.path.join(temp_dir, digits_phone)
 
+    # Используем стандартный API Telegram Desktop из opentele
     client = TelegramClient(session_path, api=API.TelegramDesktop)
 
     try:
@@ -390,6 +399,7 @@ async def process_code(message: Message, state: FSMContext):
 
     if not session_data:
         await state.clear()
+        await enter_menu_mode(state)
         await message.answer(
             "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
             reply_markup=get_format_keyboard()
@@ -429,6 +439,7 @@ async def process_code(message: Message, state: FSMContext):
     except PhoneCodeExpiredError:
         await cleanup_session(user_id)
         await state.clear()
+        await enter_menu_mode(state)
         await wait_msg.edit_text(
             "❌ Срок действия кода истек.\n\n"
             "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
@@ -458,6 +469,7 @@ async def process_password(message: Message, state: FSMContext):
 
     if not session_data:
         await state.clear()
+        await enter_menu_mode(state)
         await message.answer(
             "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
             reply_markup=get_format_keyboard()
@@ -559,7 +571,7 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                 document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata.zip"),
                 caption=(
                     f"🎉 <b>Готово!</b> Архив <code>tdata</code> для номера <code>+{clean_phone}</code>.\n\n"
-                    "Чтобы создать еще один, нажмите кнопку ниже:",
+                    "Чтобы создать еще один, нажмите кнопку ниже:"
                 ),
                 reply_markup=get_format_keyboard()
             )
@@ -575,12 +587,13 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                 document=FSInputFile(json_file, filename=f"{clean_phone}.json"),
                 caption=(
                     f"🎉 <b>Готово!</b> Файлы <code>.session</code> и <code>.json</code> для номера <code>+{clean_phone}</code>.\n\n"
-                    "Чтобы создать еще один, нажмите кнопку ниже:",
+                    "Чтобы создать еще один, нажмите кнопку ниже:"
                 ),
                 reply_markup=get_format_keyboard()
             )
 
         elif chosen_format == "both":
+            # Упаковываем всё содержимое temp_dir (и папку tdata, и .session + .json) в один общий архив
             archive_base = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}")
             zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir)
             try:
@@ -607,8 +620,8 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
             reply_markup=get_format_keyboard()
         )
     finally:
-        await state.clear()
         await cleanup_session(user_id)
+        await enter_menu_mode(state)
 
 
 # --- ОБРАБОТКА ВСЕХ ОСТАЛЬНЫХ СООБЩЕНИЙ ---
