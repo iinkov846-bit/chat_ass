@@ -295,15 +295,21 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
     await state.update_data(chosen_format=chosen_format)
     await state.set_state(AuthStates.waiting_for_phone)
 
-    await callback.message.edit_text(
+    text = (
         f"✅ Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
         "<b>Шаг 1 из 3:</b> Отправьте номер телефона в международном формате.\n"
         "<i>Пример: +380991234567 или +79991234567</i>\n\n"
-        "Если вы ошиблись или хотите выбрать другой формат, нажмите кнопку ниже:",
-        reply_markup=get_cancel_keyboard()
+        "Если вы ошиблись или хотите выбрать другой формат, нажмите кнопку ниже:"
     )
-    await callback.answer()
 
+    # Если кнопка была нажата под сообщением с файлом (документом)
+    if callback.message.document:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(text, reply_markup=get_cancel_keyboard())
+    else:
+        await callback.message.edit_text(text, reply_markup=get_cancel_keyboard())
+
+    await callback.answer()
 
 # --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА ---
 
