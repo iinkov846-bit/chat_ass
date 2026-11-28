@@ -94,6 +94,18 @@ def get_format_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def get_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить и начать заново", callback_data="cancel_action"
+                )
+            ]
+        ]
+    )
+
+
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 
 
@@ -186,7 +198,27 @@ async def cmd_license(message: Message):
         await message.answer("⚠️ Неизвестная подкоманда. Используйте add, del или list.")
 
 
-# --- ОТМЕНА ДЕЙСТВИЯ ---
+# --- ОТМЕНА ДЕЙСТВИЯ (КНОПКА И КОМАНДА) ---
+
+
+@router.callback_query(F.data == "cancel_action")
+async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    await state.clear()
+    await cleanup_session(user_id)
+    
+    try:
+        if callback.message:
+            await callback.message.edit_text(
+                "❌ Операция отменена, временные данные очищены.\n\n"
+                "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
+                "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
+                reply_markup=get_format_keyboard()
+            )
+    except Exception:
+        pass  # Игнорируем ошибку, если сообщение было удалено пользователем вручную
+    
+    await callback.answer("Операция отменена")
 
 
 @router.message(Command("cancel"))
@@ -196,11 +228,16 @@ async def cmd_cancel(message: Message, state: FSMContext):
     user_id = message.from_user.id
     await state.clear()
     await cleanup_session(user_id)
+    
     if is_user_allowed(user_id, message.from_user.username):
         await message.answer(
-            "❌ Операция отменена, временные данные очищены.\n"
-            "Чтобы начать заново, отправьте /start"
+            "❌ Операция отменена, временные данные очищены.\n\n"
+            "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
+            "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
+            reply_markup=get_format_keyboard()
         )
+    else:
+        await message.answer("❌ Операция отменена.")
 
 
 # --- СТАРТ И ВЫБОР ФОРМАТА ---
@@ -255,9 +292,11 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
         f"✅ Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
         "<b>Шаг 1 из 3:</b> Отправьте номер телефона в международном формате.\n"
         "<i>Пример: +380991234567 или +79991234567</i>\n\n"
-        "Для отмены в любой момент введите /cancel"
+        "Если вы ошиблись или хотите выбрать другой формат, нажмите кнопку ниже:",
+        reply_markup=get_cancel_keyboard()
     )
     await callback.answer()
+
 
 # --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА ---
 
@@ -276,7 +315,8 @@ async def process_phone(message: Message, state: FSMContext):
 
     if len(clean_phone) < 8:
         await message.answer(
-            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+79991234567</code>):"
+            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+79991234567</code>):",
+            reply_markup=get_cancel_keyboard()
         )
         return
 
@@ -287,10 +327,8 @@ async def process_phone(message: Message, state: FSMContext):
 
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
-    # Имя файла сессии совпадает с номером телефона (удобно для .session + .json)
     session_path = os.path.join(temp_dir, digits_phone)
 
-    # Используем стандартный API Telegram Desktop из opentele
     client = TelegramClient(session_path, api=API.TelegramDesktop)
 
     try:
@@ -310,30 +348,34 @@ async def process_phone(message: Message, state: FSMContext):
             "📩 <b>Шаг 2 из 3: Код подтверждения отправлен!</b>\n\n"
             "Проверьте сообщения в Telegram или SMS и отправьте код сюда.\n\n"
             "⚠️ <b>ВАЖНО:</b> Вводите код <b>через пробел или дефис</b> (например: <code>1 2 3 4 5</code>), "
-            "иначе сам Telegram заблокирует отправку кода в чат!"
+            "иначе сам Telegram заблокирует отправку кода в чат!\n\n"
+            "Если код не пришел или вы ввели номер неправильно, нажмите кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
         )
 
     except PhoneNumberInvalidError:
         await cleanup_session(user_id)
-        shutil.rmtree(temp_dir, ignore_errors=True)
         await wait_msg.edit_text(
-            "❌ Указан неверный номер телефона. Проверьте правильность и введите его снова:"
+            "❌ Указан неверный номер телефона. Проверьте правильность и введите его снова, или нажмите кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
         )
     except FloodWaitError as e:
         await cleanup_session(user_id)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        await wait_msg.edit_text(
-            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек."
-        )
         await state.clear()
+        await wait_msg.edit_text(
+            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.\n\n"
+            "Вы можете начать заново позже, нажав кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
+        )
     except Exception as e:
         logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
         await cleanup_session(user_id)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        await wait_msg.edit_text(
-            f"❌ Произошла ошибка при подключении: <code>{e}</code>\nНажмите /start для повтора."
-        )
         await state.clear()
+        await wait_msg.edit_text(
+            f"❌ Произошла ошибка при подключении: <code>{e}</code>\n\n"
+            "Попробуйте начать заново, нажав кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
+        )
 
 
 # --- ШАГ 2: ПОЛУЧЕНИЕ КОДА ПОДТВЕРЖДЕНИЯ ---
@@ -348,12 +390,18 @@ async def process_code(message: Message, state: FSMContext):
 
     if not session_data:
         await state.clear()
-        await message.answer("⚠️ Время сессии истекло. Нажмите /start, чтобы начать заново.")
+        await message.answer(
+            "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
+            reply_markup=get_format_keyboard()
+        )
         return
 
     code = re.sub(r"\D", "", message.text or "")
     if not code:
-        await message.answer("⚠️ Пожалуйста, введите цифровой код (например: <code>1 2 3 4 5</code>):")
+        await message.answer(
+            "⚠️ Пожалуйста, введите цифровой код (например: <code>1 2 3 4 5</code>):",
+            reply_markup=get_cancel_keyboard()
+        )
         return
 
     client: TelegramClient = session_data["client"]
@@ -369,24 +417,32 @@ async def process_code(message: Message, state: FSMContext):
         await state.set_state(AuthStates.waiting_for_password)
         await wait_msg.edit_text(
             "🔐 <b>Шаг 3 из 3: Двухфакторная аутентификация (2FA)</b>\n\n"
-            "На этом аккаунте установлен облачный пароль. Пожалуйста, введите его:"
+            "На этом аккаунте установлен облачный пароль. Пожалуйста, введите его:\n\n"
+            "Для отмены нажмите кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
         )
     except PhoneCodeInvalidError:
         await wait_msg.edit_text(
-            "❌ Неверный код подтверждения. Попробуйте ввести его еще раз (через пробел):"
+            "❌ Неверный код подтверждения. Попробуйте ввести его еще раз (через пробел) или отмените операцию:",
+            reply_markup=get_cancel_keyboard()
         )
     except PhoneCodeExpiredError:
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            "❌ Срок действия кода истек. Нажмите /start и запросите новый код."
+            "❌ Срок действия кода истек.\n\n"
+            "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
+            "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
+            reply_markup=get_format_keyboard()
         )
     except Exception as e:
         logger.error(f"Ошибка при вводе кода для {user_id}: {e}")
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            f"❌ Ошибка авторизации: <code>{e}</code>\nНажмите /start для повтора."
+            f"❌ Ошибка авторизации: <code>{e}</code>\n\n"
+            "Попробуйте начать заново, нажав кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
         )
 
 
@@ -402,7 +458,10 @@ async def process_password(message: Message, state: FSMContext):
 
     if not session_data:
         await state.clear()
-        await message.answer("⚠️ Время сессии истекло. Нажмите /start, чтобы начать заново.")
+        await message.answer(
+            "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
+            reply_markup=get_format_keyboard()
+        )
         return
 
     password = message.text.strip() if message.text else ""
@@ -416,14 +475,21 @@ async def process_password(message: Message, state: FSMContext):
         await generate_and_send_files(message, state, wait_msg)
 
     except PasswordHashInvalidError:
-        await wait_msg.edit_text("❌ Неверный облачный пароль. Попробуйте ввести его еще раз:")
+        await wait_msg.edit_text(
+            "❌ Неверный облачный пароль. Попробуйте ввести его еще раз или отмените операцию:",
+            reply_markup=get_cancel_keyboard()
+        )
     except Exception as e:
         logger.error(f"Ошибка 2FA для {user_id}: {e}")
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            f"❌ Ошибка при вводе пароля: <code>{e}</code>\nНажмите /start для повтора."
+            f"❌ Ошибка при вводе пароля: <code>{e}</code>\n\n"
+            "Попробуйте начать заново, нажав кнопку ниже:",
+            reply_markup=get_cancel_keyboard()
         )
+
+
 # --- ФИНАЛ: ГЕНЕРАЦИЯ ВЫБРАННОГО ФОРМАТА И ОТПРАВКА ---
 
 
@@ -493,8 +559,9 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                 document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata.zip"),
                 caption=(
                     f"🎉 <b>Готово!</b> Архив <code>tdata</code> для номера <code>+{clean_phone}</code>.\n\n"
-                    "Чтобы создать еще один, нажмите /start"
+                    "Чтобы создать еще один, нажмите кнопку ниже:",
                 ),
+                reply_markup=get_format_keyboard()
             )
 
         elif chosen_format == "session":
@@ -508,12 +575,12 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                 document=FSInputFile(json_file, filename=f"{clean_phone}.json"),
                 caption=(
                     f"🎉 <b>Готово!</b> Файлы <code>.session</code> и <code>.json</code> для номера <code>+{clean_phone}</code>.\n\n"
-                    "Чтобы создать еще один, нажмите /start"
+                    "Чтобы создать еще один, нажмите кнопку ниже:",
                 ),
+                reply_markup=get_format_keyboard()
             )
 
         elif chosen_format == "both":
-            # Упаковываем всё содержимое temp_dir (и папку tdata, и .session + .json) в один общий архив
             archive_base = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}")
             zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir)
             try:
@@ -522,8 +589,9 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                     caption=(
                         f"🎉 <b>Готово!</b> Внутри архива находятся папка <code>tdata</code>, а также файлы "
                         f"<code>{clean_phone}.session</code> и <code>{clean_phone}.json</code>.\n\n"
-                        "Чтобы создать еще один, нажмите /start"
+                        "Чтобы создать еще один, нажмите кнопку ниже:"
                     ),
+                    reply_markup=get_format_keyboard()
                 )
             finally:
                 if os.path.exists(zip_path):
@@ -533,7 +601,11 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
 
     except Exception as e:
         logger.error(f"Ошибка генерации файлов для {user_id}: {e}")
-        await status_msg.edit_text(f"❌ Ошибка при создании файлов: <code>{e}</code>")
+        await status_msg.edit_text(
+            f"❌ Ошибка при создании файлов: <code>{e}</code>\n\n"
+            "Попробуйте начать заново:",
+            reply_markup=get_format_keyboard()
+        )
     finally:
         await state.clear()
         await cleanup_session(user_id)
@@ -554,7 +626,8 @@ async def fallback_handler(message: Message):
         )
     else:
         await message.answer(
-            "ℹ️ Чтобы выбрать формат и начать работу, отправьте команду /start"
+            "ℹ️ Чтобы выбрать формат и начать работу, нажмите кнопку ниже:",
+            reply_markup=get_format_keyboard()
         )
 
 
