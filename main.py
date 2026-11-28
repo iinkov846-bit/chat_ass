@@ -342,12 +342,13 @@ async def process_phone(message: Message, state: FSMContext):
 
     try:
         await client.connect()
-        await client.send_code_request(clean_phone)
+        sent_code = await client.send_code_request(clean_phone)
 
         active_sessions[user_id] = {
             "client": client,
             "temp_dir": temp_dir,
             "phone": clean_phone,
+            "phone_code_hash": sent_code.phone_code_hash,
             "format": chosen_format,
             "2fa": None,
         }
@@ -489,7 +490,8 @@ async def process_code(message: Message, state: FSMContext):
 
     client: TelegramClient = session_data["client"]
     phone: str = session_data["phone"]
-    phone_code_hash: str = session_data["phone_code_hash"]
+    phone_code_hash = session_data.get("phone_code_hash")
+
 
     wait_msg = await message.answer("⏳ Проверяю код...")
 
