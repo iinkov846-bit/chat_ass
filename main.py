@@ -11,6 +11,7 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -30,6 +31,7 @@ from aiogram.types import (
 from opentele.api import API, UseCurrentSession
 from opentele.td import TDesktop
 from opentele.tl import TelegramClient
+from telethon import errors as telethon_errors
 from telethon.errors import (
     FloodWaitError,
     PasswordHashInvalidError,
@@ -38,6 +40,7 @@ from telethon.errors import (
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
 )
+from telethon.tl.functions.auth import ResendCodeRequest
 
 # Настройка логирования для Railway
 logging.basicConfig(
@@ -53,6 +56,7 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@admin")
 DATA_DIR = os.getenv("DATA_DIR", "data")
 DB_FILE = os.path.join(DATA_DIR, "licenses.json")
+PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
 if not BOT_TOKEN or not OWNER_ID:
     logger.critical("Не заданы переменные окружения BOT_TOKEN или OWNER_ID!")
@@ -601,6 +605,42 @@ def get_cancel_keyboard() -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    if has_next_type:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📲 Отправить код по SMS", callback_data="resend_sms"
+                )
+            ]
+        )
+    if not is_sms_already:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📱 Не приходит SMS? Другой клиент", callback_data="switch_api_send_code"
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔄 Повторить через другой клиент", callback_data="switch_api_send_code"
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Отменить и начать заново", callback_data="cancel_action"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
@@ -1797,7 +1837,180 @@ def extract_code(text: str) -> str:
     return re.sub(r"\D", "", text)
 
 
-# --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА ---
+# --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА И ЗАПРОС КОДА ---
+
+
+API_PROFILES = ["desktop", "ios", "macos", "android"]
+API_PROFILE_LABELS = {
+    "desktop": "Telegram Desktop",
+    "ios": "Telegram iOS",
+    "macos": "Telegram macOS",
+    "android": "Telegram Android",
+}
+
+
+def normalize_phone_input(raw_phone: str) -> str:
+    """Нормализует номер телефона любого региона (включая локальный формат 87... -> +77...)."""
+    stripped = raw_phone.strip()
+    digits = re.sub(r"\D", "", stripped)
+    if not stripped.startswith("+") and len(digits) == 11 and digits.startswith(("87", "89")):
+        digits = "7" + digits[1:]
+    return "+" + digits if digits else ""
+
+
+def get_telethon_proxy() -> Optional[Any]:
+    """Парсит PROXY_URL (socks5://user:pass@host:port или http://...) для Telethon."""
+    if not PROXY_URL:
+        return None
+    try:
+        parsed = urlparse(PROXY_URL)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        port = parsed.port
+        if not host or not port:
+            logger.warning("Некорректный PROXY_URL: отсутствует хост или порт.")
+            return None
+
+        proxy_type = None
+        try:
+            import python_socks
+
+            type_map = {
+                "socks5": python_socks.ProxyType.SOCKS5,
+                "socks5h": python_socks.ProxyType.SOCKS5,
+                "socks4": python_socks.ProxyType.SOCKS4,
+                "http": python_socks.ProxyType.HTTP,
+                "https": python_socks.ProxyType.HTTP,
+            }
+            proxy_type = type_map.get(scheme)
+        except ImportError:
+            try:
+                import socks
+
+                type_map = {
+                    "socks5": socks.SOCKS5,
+                    "socks5h": socks.SOCKS5,
+                    "socks4": socks.SOCKS4,
+                    "http": socks.HTTP,
+                    "https": socks.HTTP,
+                }
+                proxy_type = type_map.get(scheme)
+            except ImportError:
+                logger.warning("Для использования PROXY_URL установите python-socks или PySocks.")
+                return None
+
+        if proxy_type is None:
+            logger.warning(f"Неподдерживаемая схема прокси в PROXY_URL: {scheme}")
+            return None
+
+        cfg: Dict[str, Any] = {
+            "proxy_type": proxy_type,
+            "addr": host,
+            "port": port,
+            "rdns": True,
+        }
+        if parsed.username:
+            cfg["username"] = parsed.username
+        if parsed.password:
+            cfg["password"] = parsed.password
+        return cfg
+    except Exception as e:
+        logger.warning(f"Ошибка разбора PROXY_URL: {e}")
+        return None
+
+
+def create_api_profile(profile_key: str) -> Tuple[str, Any]:
+    """Создаёт параметры клиента (Desktop, iOS, macOS или Android)."""
+    if profile_key == "ios" and hasattr(API, "TelegramIOS"):
+        return "ios", API.TelegramIOS.Generate()
+    if profile_key == "macos" and hasattr(API, "TelegramMacOS"):
+        return "macos", API.TelegramMacOS.Generate()
+    if profile_key == "android" and hasattr(API, "TelegramAndroid"):
+        return "android", API.TelegramAndroid.Generate()
+
+    api_params = API.TelegramDesktop.Generate()
+    api_params.app_version = "5.8.3 x64"
+    api_params.system_version = "Windows 11"
+    return "desktop", api_params
+
+
+def describe_sent_code(sent_code: Any) -> Tuple[str, bool]:
+    """Возвращает описание способа доставки кода и флаг, отправлен ли он уже по SMS/звонку."""
+    code_type = type(getattr(sent_code, "type", None)).__name__
+    next_type = type(getattr(sent_code, "next_type", None)).__name__ if getattr(sent_code, "next_type", None) else None
+    timeout = getattr(sent_code, "timeout", None)
+
+    is_sms = code_type in ("SentCodeTypeSms", "SentCodeTypeFragmentSms", "SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall")
+
+    if code_type == "SentCodeTypeApp":
+        msg = "💬 Код отправлен в <b>приложение Telegram</b> (в чат от Telegram на активном устройстве, <b>не в SMS</b>)."
+    elif code_type == "SentCodeTypeSms":
+        msg = "📲 Код отправлен по <b>SMS</b> на ваш номер."
+    elif code_type == "SentCodeTypeCall":
+        msg = "📞 Telegram совершает <b>голосовой звонок</b> с кодом."
+    elif code_type in ("SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
+        msg = "📞 Ожидайте <b>входящий звонок</b> (код — последние цифры входящего номера)."
+    elif code_type == "SentCodeTypeFragmentSms":
+        msg = "💎 Код отправлен через платформу <b>Fragment</b>."
+    elif code_type == "SentCodeTypeEmailCode":
+        msg = "📧 Код отправлен на <b>привязанный Email</b>."
+    elif code_type == "SentCodeTypeSetUpEmailRequired":
+        msg = "📧 Для этого номера Telegram требует подтверждение <b>Email</b>."
+    elif code_type == "SentCodeTypeFirebaseSms":
+        msg = "🔥 Telegram запросил Firebase-проверку для Android. Нажмите кнопку <b>«Другой клиент»</b> ниже."
+    else:
+        msg = f"📩 Код отправлен (способ: <code>{html.escape(code_type)}</code>)."
+
+    if next_type and not is_sms:
+        if timeout:
+            msg += f"\n⏳ Запрос SMS через кнопку ниже станет доступен через <b>{timeout} сек.</b>"
+        else:
+            msg += "\n📲 Если нужен код именно по <b>SMS</b> — нажмите кнопку ниже."
+    elif not next_type and not is_sms:
+        msg += "\nℹ️ Если нет доступа к приложению или нужна SMS — попробуйте нажать <b>«Не приходит SMS? Другой клиент»</b>."
+
+    return msg, is_sms
+
+
+def build_code_prompt_text(phone: str, sent_code: Any, profile_key: str) -> str:
+    delivery_desc, _ = describe_sent_code(sent_code)
+    profile_label = API_PROFILE_LABELS.get(profile_key, profile_key)
+    return (
+        f"📩 <b>Шаг 2 из 3: Код для <code>{html.escape(phone)}</code></b>\n"
+        f"Клиент: <code>{html.escape(profile_label)}</code>\n\n"
+        f"{delivery_desc}\n\n"
+        "⚠️ <b>ВАЖНО:</b> Чтобы Telegram не заблокировал код, вводите его <b>через пробел</b> "
+        "(<code>1 2 3 4 5</code>) или <b>словами</b> (<code>один два три четыре пять</code>):"
+    )
+
+
+async def open_client_and_send_code(
+    temp_dir: str,
+    digits_phone: str,
+    clean_phone: str,
+    profile_key: str,
+) -> Tuple[TelegramClient, Any, str, Any, str]:
+    """Подключает клиент выбранного профиля API и запрашивает код."""
+    actual_key, api_params = create_api_profile(profile_key)
+    session_path = os.path.join(temp_dir, f"{digits_phone}_{actual_key}_{int(time.time())}")
+    proxy_cfg = get_telethon_proxy()
+    client = TelegramClient(session_path, api=api_params, proxy=proxy_cfg)
+    try:
+        await client.connect()
+        sent_code = await client.send_code_request(clean_phone)
+        logger.info(
+            f"send_code_request {clean_phone} [{actual_key}]: "
+            f"type={type(getattr(sent_code, 'type', None)).__name__}, "
+            f"next_type={type(getattr(sent_code, 'next_type', None)).__name__ if getattr(sent_code, 'next_type', None) else None}, "
+            f"timeout={getattr(sent_code, 'timeout', None)}"
+        )
+        return client, sent_code, actual_key, api_params, session_path
+    except Exception:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        raise
 
 
 @router.message(AuthStates.waiting_for_phone)
@@ -1814,16 +2027,17 @@ async def process_phone(message: Message, state: FSMContext):
         return
 
     raw_phone = message.text.strip() if message.text else ""
-    clean_phone = "+" + re.sub(r"\D", "", raw_phone)
+    clean_phone = normalize_phone_input(raw_phone)
     digits_phone = clean_phone.replace("+", "")
 
-    if len(clean_phone) < 8:
+    if len(digits_phone) < 7 or len(digits_phone) > 15:
         await message.answer(
-            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+79991234567</code>):",
+            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+77011234567</code> или <code>+79991234567</code>):",
             reply_markup=get_cancel_keyboard(),
         )
         return
 
+    await cleanup_session(user_id)
     state_data = await state.get_data()
     chosen_format = state_data.get("chosen_format", "tdata")
 
@@ -1831,18 +2045,42 @@ async def process_phone(message: Message, state: FSMContext):
 
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
-    session_path = os.path.join(temp_dir, digits_phone)
 
-    # Используем свежие параметры устройства поверх API.TelegramDesktop
-    api_params = API.TelegramDesktop.Generate()
-    api_params.app_version = "5.8.3 x64"
-    api_params.system_version = "Windows 11"
+    send_unavailable_err = getattr(telethon_errors, "SendCodeUnavailableError", None)
+    phone_banned_err = getattr(telethon_errors, "PhoneNumberBannedError", None)
+    phone_flood_err = getattr(telethon_errors, "PhoneNumberFloodError", None)
 
-    client = TelegramClient(session_path, api=api_params)
+    profiles_to_try = ["desktop", "ios", "macos"]
+    last_exc: Optional[Exception] = None
 
     try:
-        await client.connect()
-        sent_code = await client.send_code_request(clean_phone)
+        client = None
+        sent_code = None
+        actual_profile = "desktop"
+        api_params = None
+        session_path = ""
+
+        for idx, prof in enumerate(profiles_to_try):
+            try:
+                client, sent_code, actual_profile, api_params, session_path = (
+                    await open_client_and_send_code(temp_dir, digits_phone, clean_phone, prof)
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                is_unavailable = send_unavailable_err is not None and isinstance(exc, send_unavailable_err)
+                if is_unavailable and idx < len(profiles_to_try) - 1:
+                    logger.warning(
+                        f"SendCodeUnavailableError для {clean_phone} на {prof}, пробую {profiles_to_try[idx + 1]}..."
+                    )
+                    continue
+                raise
+
+        if client is None or sent_code is None:
+            raise last_exc or RuntimeError("Не удалось отправить код.")
+
+        has_next = getattr(sent_code, "next_type", None) is not None
+        _, is_sms = describe_sent_code(sent_code)
 
         active_sessions[user_id] = {
             "client": client,
@@ -1852,24 +2090,28 @@ async def process_phone(message: Message, state: FSMContext):
             "format": chosen_format,
             "2fa": None,
             "api": api_params,
+            "api_profile": actual_profile,
+            "session_path": session_path,
+            "next_type": getattr(sent_code, "next_type", None),
+            "timeout": getattr(sent_code, "timeout", None) or 0,
+            "sent_at": time.time(),
         }
 
         await state.set_state(AuthStates.waiting_for_code)
         await wait_msg.edit_text(
-            "📩 <b>Шаг 2 из 3: Код подтверждения отправлен!</b>\n\n"
-            "Проверьте сообщения в Telegram или SMS и отправьте код сюда.\n\n"
-            "⚠️ <b>ВАЖНО:</b> Чтобы Telegram не заблокировал код, вводите его <b>через пробел</b> "
-            "(<code>1 2 3 4 5</code>) или <b>словами</b> (<code>один два три четыре пять</code>):",
-            reply_markup=get_cancel_keyboard(),
+            build_code_prompt_text(clean_phone, sent_code, actual_profile),
+            reply_markup=get_code_keyboard(has_next_type=has_next, is_sms_already=is_sms),
         )
 
     except PhoneNumberInvalidError:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         await cleanup_session(user_id)
         await wait_msg.edit_text(
             "❌ Указан неверный номер телефона. Проверьте правильность и введите его снова, или нажмите кнопку ниже:",
             reply_markup=get_cancel_keyboard(),
         )
     except FloodWaitError as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
@@ -1878,11 +2120,191 @@ async def process_phone(message: Message, state: FSMContext):
             reply_markup=get_cancel_keyboard(),
         )
     except Exception as e:
-        logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
+        shutil.rmtree(temp_dir, ignore_errors=True)
         await cleanup_session(user_id)
         await state.clear()
-        await wait_msg.edit_text(
-            f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>",
+        if phone_banned_err is not None and isinstance(e, phone_banned_err):
+            err_text = "❌ Этот номер телефона заблокирован в Telegram."
+        elif phone_flood_err is not None and isinstance(e, phone_flood_err):
+            err_text = "⏳ Слишком много запросов кода на этот номер. Попробуйте позже."
+        elif send_unavailable_err is not None and isinstance(e, send_unavailable_err):
+            err_text = (
+                "❌ Telegram отклонил отправку кода на этот номер (способ доставки недоступен для текущего IP/клиента).\n"
+                "Попробуйте позже или используйте мобильный/резидентный прокси (<code>PROXY_URL</code>)."
+            )
+        else:
+            logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
+            err_text = f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>"
+
+        await wait_msg.edit_text(err_text, reply_markup=get_cancel_keyboard())
+
+
+@router.callback_query(AuthStates.waiting_for_code, F.data == "resend_sms")
+async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    session_data = active_sessions.get(user_id)
+    if not session_data:
+        await state.clear()
+        await enter_menu_mode(state)
+        await callback.answer("⚠️ Сессия истекла.", show_alert=True)
+        return
+
+    timeout = session_data.get("timeout") or 0
+    sent_at = session_data.get("sent_at") or 0
+    remaining = int(timeout - (time.time() - sent_at))
+    if remaining > 0:
+        await callback.answer(
+            f"⏳ Подождите еще {remaining} сек. перед запросом SMS.",
+            show_alert=True,
+        )
+        return
+
+    client: TelegramClient = session_data["client"]
+    phone: str = session_data["phone"]
+    phone_code_hash: str = session_data["phone_code_hash"]
+
+    await callback.answer("📲 Запрашиваю SMS...")
+
+    try:
+        new_sent_code = await client(
+            ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash)
+        )
+        logger.info(
+            f"ResendCodeRequest {phone} [{session_data.get('api_profile')}]: "
+            f"type={type(getattr(new_sent_code, 'type', None)).__name__}, "
+            f"next_type={type(getattr(new_sent_code, 'next_type', None)).__name__ if getattr(new_sent_code, 'next_type', None) else None}, "
+            f"timeout={getattr(new_sent_code, 'timeout', None)}"
+        )
+
+        session_data["phone_code_hash"] = new_sent_code.phone_code_hash
+        session_data["next_type"] = getattr(new_sent_code, "next_type", None)
+        session_data["timeout"] = getattr(new_sent_code, "timeout", None) or 0
+        session_data["sent_at"] = time.time()
+
+        has_next = session_data["next_type"] is not None
+        _, is_sms = describe_sent_code(new_sent_code)
+
+        await callback.message.edit_text(
+            build_code_prompt_text(phone, new_sent_code, session_data.get("api_profile", "desktop")),
+            reply_markup=get_code_keyboard(has_next_type=has_next, is_sms_already=is_sms),
+        )
+    except FloodWaitError as e:
+        await callback.message.answer(
+            f"⏳ Telegram просит подождать {e.seconds} сек. перед следующим запросом.",
+            reply_markup=get_cancel_keyboard(),
+        )
+    except Exception as e:
+        send_unavailable_err = getattr(telethon_errors, "SendCodeUnavailableError", None)
+        if send_unavailable_err is not None and isinstance(e, send_unavailable_err):
+            session_data["next_type"] = None
+            await callback.message.edit_text(
+                "⚠️ <b>Для этого клиента SMS недоступна.</b>\n\n"
+                "Нажмите кнопку <b>«📱 Не приходит SMS? Другой клиент»</b> ниже, чтобы запросить код через другой клиент Telegram (iOS / macOS / Android):",
+                reply_markup=get_code_keyboard(has_next_type=False, is_sms_already=False),
+            )
+        else:
+            logger.error(f"Ошибка ResendCodeRequest для {user_id}: {e}")
+            await callback.message.answer(
+                f"❌ Не удалось повторно запросить SMS: <code>{html.escape(str(e))}</code>",
+                reply_markup=get_code_keyboard(
+                    has_next_type=session_data.get("next_type") is not None,
+                    is_sms_already=False,
+                ),
+            )
+
+
+@router.callback_query(AuthStates.waiting_for_code, F.data == "switch_api_send_code")
+async def process_switch_api(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    session_data = active_sessions.get(user_id)
+    if not session_data:
+        await state.clear()
+        await enter_menu_mode(state)
+        await callback.answer("⚠️ Сессия истекла.", show_alert=True)
+        return
+
+    old_client: TelegramClient = session_data["client"]
+    temp_dir: str = session_data["temp_dir"]
+    clean_phone: str = session_data["phone"]
+    digits_phone = clean_phone.replace("+", "")
+    current_profile = session_data.get("api_profile", "desktop")
+
+    try:
+        idx = API_PROFILES.index(current_profile)
+    except ValueError:
+        idx = 0
+    next_profile = API_PROFILES[(idx + 1) % len(API_PROFILES)]
+
+    await callback.answer(f"🔄 Пробую {API_PROFILE_LABELS.get(next_profile, next_profile)}...")
+    try:
+        await callback.message.edit_text(
+            f"⏳ Переключаюсь на <code>{API_PROFILE_LABELS.get(next_profile, next_profile)}</code> и запрашиваю код для <code>{html.escape(clean_phone)}</code>..."
+        )
+    except Exception:
+        pass
+
+    try:
+        await old_client.disconnect()
+    except Exception:
+        pass
+
+    try:
+        client, sent_code, actual_profile, api_params, session_path = (
+            await open_client_and_send_code(temp_dir, digits_phone, clean_phone, next_profile)
+        )
+        has_next = getattr(sent_code, "next_type", None) is not None
+        _, is_sms = describe_sent_code(sent_code)
+
+        session_data.update(
+            {
+                "client": client,
+                "phone_code_hash": sent_code.phone_code_hash,
+                "api": api_params,
+                "api_profile": actual_profile,
+                "session_path": session_path,
+                "next_type": getattr(sent_code, "next_type", None),
+                "timeout": getattr(sent_code, "timeout", None) or 0,
+                "sent_at": time.time(),
+            }
+        )
+
+        await callback.message.edit_text(
+            build_code_prompt_text(clean_phone, sent_code, actual_profile),
+            reply_markup=get_code_keyboard(has_next_type=has_next, is_sms_already=is_sms),
+        )
+    except FloodWaitError as e:
+        await cleanup_session(user_id)
+        await state.clear()
+        await callback.message.edit_text(
+            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.",
+            reply_markup=get_cancel_keyboard(),
+        )
+    except Exception as e:
+        logger.error(f"Ошибка переключения API ({next_profile}) для {user_id}: {e}")
+        await cleanup_session(user_id)
+        await state.clear()
+        await callback.message.edit_text(
+            f"❌ Ошибка при запросе кода через {API_PROFILE_LABELS.get(next_profile, next_profile)}: <code>{html.escape(str(e))}</code>",
             reply_markup=get_cancel_keyboard(),
         )
 
@@ -2066,6 +2488,21 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
 
         # Отключаем клиента, чтобы файл .session корректно сохранился и освободился
         await client.disconnect()
+
+        # Приводим имя файла .session к <clean_phone>.session (если использовался другой профиль/имя)
+        session_base = session_data.get("session_path") or os.path.join(temp_dir, clean_phone)
+        actual_session_file = f"{session_base}.session"
+        target_session_file = os.path.join(temp_dir, f"{clean_phone}.session")
+        if os.path.exists(actual_session_file) and os.path.abspath(actual_session_file) != os.path.abspath(target_session_file):
+            shutil.move(actual_session_file, target_session_file)
+
+        # Удаляем старые временные .session файлы от предыдущих попыток переключения API
+        for fname in os.listdir(temp_dir):
+            if fname.endswith((".session", ".session-journal")) and fname != f"{clean_phone}.session":
+                try:
+                    os.remove(os.path.join(temp_dir, fname))
+                except Exception:
+                    pass
 
         await status_msg.edit_text("📤 Отправляю файлы...")
 
