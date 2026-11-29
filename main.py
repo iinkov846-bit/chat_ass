@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import html
+import io
 import json
 import logging
 import os
@@ -21,10 +22,12 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 
@@ -88,6 +91,7 @@ class AuthStates(StatesGroup):
     choosing_format = State()
     waiting_for_phone = State()
     waiting_for_code = State()
+    waiting_for_qr = State()
     waiting_for_password = State()
 
 
@@ -607,6 +611,40 @@ def get_cancel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def get_phone_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📷 Войти по QR-коду", callback_data="login_via_qr"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить и начать заново", callback_data="cancel_action"
+                )
+            ],
+        ]
+    )
+
+
+def get_qr_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Обновить QR-код", callback_data="refresh_qr"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить и начать заново", callback_data="cancel_action"
+                )
+            ],
+        ]
+    )
+
+
 def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
     if has_next_type:
@@ -636,6 +674,13 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
     rows.append(
         [
             InlineKeyboardButton(
+                text="📷 Войти по QR-коду", callback_data="login_via_qr"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text="❌ Отменить и начать заново", callback_data="cancel_action"
             )
         ]
@@ -659,9 +704,12 @@ async def cleanup_convert_session(user_id: int):
 
 
 async def cleanup_session(user_id: int):
-    """Закрывает соединение клиента и удаляет временные файлы пользователя."""
+    """Закрывает соединение клиента, останавливает фоновую задачу QR и удаляет временные файлы."""
     session_data = active_sessions.pop(user_id, None)
     if session_data:
+        qr_task = session_data.get("qr_task")
+        if qr_task and not qr_task.done() and qr_task is not asyncio.current_task():
+            qr_task.cancel()
         client: TelegramClient = session_data.get("client")
         temp_dir: str = session_data.get("temp_dir")
         if client:
@@ -965,14 +1013,22 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
 
     await enter_menu_mode(state)
 
+    cancel_text = (
+        "❌ Операция отменена, временные данные очищены.\n\n"
+        "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
+        "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
+    )
+
     try:
         if callback.message:
-            await callback.message.edit_text(
-                "❌ Операция отменена, временные данные очищены.\n\n"
-                "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
-                "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
-                reply_markup=get_format_keyboard(),
-            )
+            if callback.message.photo or callback.message.document:
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                await callback.message.answer(cancel_text, reply_markup=get_format_keyboard())
+            else:
+                await callback.message.edit_text(cancel_text, reply_markup=get_format_keyboard())
     except Exception:
         pass  # Игнорируем ошибку, если сообщение было удалено пользователем вручную
 
@@ -1059,17 +1115,17 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
 
     text = (
         f"✅ Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
-        "<b>Шаг 1 из 3:</b> Отправьте номер телефона в международном формате.\n"
-        "<i>Пример: +380991234567 или +79991234567</i>\n\n"
-        "Если вы ошиблись или хотите выбрать другой формат, нажмите кнопку ниже:"
+        "<b>Шаг 1 из 3:</b> Отправьте номер телефона в международном формате "
+        "или войдите без SMS через QR-код.\n"
+        "<i>Пример номера: +77011234567, +380991234567 или +79991234567</i>"
     )
 
     # Если кнопка была нажата под сообщением с файлом (документом)
     if callback.message.document:
         await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.message.answer(text, reply_markup=get_cancel_keyboard())
+        await callback.message.answer(text, reply_markup=get_phone_keyboard())
     else:
-        await callback.message.edit_text(text, reply_markup=get_cancel_keyboard())
+        await callback.message.edit_text(text, reply_markup=get_phone_keyboard())
 
     await callback.answer()
 
@@ -2309,6 +2365,326 @@ async def process_switch_api(callback: CallbackQuery, state: FSMContext):
         )
 
 
+# --- ВХОД ПО QR-КОДУ ---
+
+
+def generate_qr_png_bytes(url: str) -> bytes:
+    """Генерирует PNG-изображение QR-кода в памяти."""
+    try:
+        import qrcode
+    except ImportError as exc:
+        raise RuntimeError(
+            "Библиотека qrcode не установлена. Добавьте 'qrcode[pil]' в requirements.txt."
+        ) from exc
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+
+    buf = io.BytesIO()
+    try:
+        img = qr.make_image(fill_color="black", back_color="white")
+        img.save(buf, format="PNG")
+    except Exception:
+        from qrcode.image.pure import PyPNGImage
+
+        img = qr.make_image(image_factory=PyPNGImage)
+        img.save(buf)
+    return buf.getvalue()
+
+
+def build_qr_caption(attempt: int = 1, max_attempts: int = 5) -> str:
+    return (
+        "📷 <b>Вход по QR-коду</b>\n\n"
+        "1. Откройте <b>Telegram</b> на телефоне\n"
+        "2. Перейдите: <b>Настройки → Устройства → Подключить устройство</b>\n"
+        "3. Наведите камеру на этот QR-код\n\n"
+        f"⏳ <i>Код обновляется автоматически (~30 сек., попытка {attempt}/{max_attempts}).</i>"
+    )
+
+
+async def qr_login_waiter(user_id: int, state: FSMContext, max_attempts: int = 5) -> None:
+    """Фоново ожидает сканирования QR-кода, обновляет его при истечении и обрабатывает 2FA."""
+    session_data = active_sessions.get(user_id)
+    if not session_data:
+        return
+
+    client: TelegramClient = session_data["client"]
+    qr_login = session_data["qr_login"]
+    qr_msg: Message = session_data["qr_msg"]
+
+    try:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                me = await qr_login.wait(timeout=30)
+                current = active_sessions.get(user_id)
+                if not current or current.get("client") is not client:
+                    return
+
+                clean_phone = (
+                    str(me.phone).lstrip("+")
+                    if getattr(me, "phone", None)
+                    else str(getattr(me, "id", user_id))
+                )
+                current["phone"] = clean_phone
+
+                try:
+                    await qr_msg.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+
+                status_msg = await qr_msg.answer("✅ QR-код отсканирован!\n⚙️ Подготавливаю файлы...")
+                await generate_and_send_files(qr_msg, state, status_msg, user_id=user_id)
+                return
+
+            except asyncio.TimeoutError:
+                current = active_sessions.get(user_id)
+                if not current or current.get("client") is not client:
+                    return
+
+                if attempt >= max_attempts:
+                    await cleanup_session(user_id)
+                    await enter_menu_mode(state)
+                    try:
+                        await qr_msg.edit_reply_markup(reply_markup=None)
+                    except Exception:
+                        pass
+                    await qr_msg.answer(
+                        "⌛️ Время действия QR-кода истекло.\n\n"
+                        "Выберите формат и попробуйте снова:",
+                        reply_markup=get_format_keyboard(),
+                    )
+                    return
+
+                await qr_login.recreate()
+                new_png = generate_qr_png_bytes(qr_login.url)
+                caption = build_qr_caption(attempt + 1, max_attempts)
+                try:
+                    await qr_msg.edit_media(
+                        media=InputMediaPhoto(
+                            media=BufferedInputFile(new_png, filename="qr_login.png"),
+                            caption=caption,
+                        ),
+                        reply_markup=get_qr_keyboard(),
+                    )
+                except Exception:
+                    new_msg = await qr_msg.answer_photo(
+                        photo=BufferedInputFile(new_png, filename="qr_login.png"),
+                        caption=caption,
+                        reply_markup=get_qr_keyboard(),
+                    )
+                    current["qr_msg"] = new_msg
+                    qr_msg = new_msg
+
+            except SessionPasswordNeededError:
+                current = active_sessions.get(user_id)
+                if not current or current.get("client") is not client:
+                    return
+
+                await state.set_state(AuthStates.waiting_for_password)
+                try:
+                    await qr_msg.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                await qr_msg.answer(
+                    "🔐 <b>QR-код отсканирован!</b>\n\n"
+                    "<b>Шаг 3 из 3:</b> Введите облачный пароль (2FA):",
+                    reply_markup=get_cancel_keyboard(),
+                )
+                return
+
+    except asyncio.CancelledError:
+        return
+    except FloodWaitError as e:
+        await cleanup_session(user_id)
+        await enter_menu_mode(state)
+        await qr_msg.answer(
+            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.",
+            reply_markup=get_format_keyboard(),
+        )
+    except Exception as e:
+        logger.error(f"Ошибка QR-входа для {user_id}: {e}")
+        await cleanup_session(user_id)
+        await enter_menu_mode(state)
+        await qr_msg.answer(
+            f"❌ Ошибка при входе по QR-коду: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_format_keyboard(),
+        )
+
+
+@router.callback_query(
+    StateFilter(AuthStates.waiting_for_phone, AuthStates.waiting_for_code, AuthStates.waiting_for_qr),
+    F.data == "login_via_qr",
+)
+async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    state_data = await state.get_data()
+    chosen_format = state_data.get("chosen_format", "tdata")
+
+    await cleanup_session(user_id)
+    await callback.answer("📷 Генерирую QR-код...")
+
+    wait_msg: Optional[Message] = None
+    try:
+        wait_msg = await callback.message.edit_text("⏳ Подключаюсь к Telegram и создаю QR-код...")
+    except Exception:
+        wait_msg = await callback.message.answer("⏳ Подключаюсь к Telegram и создаю QR-код...")
+
+    temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
+    os.makedirs(temp_dir, exist_ok=True)
+    session_path = os.path.join(temp_dir, "qr_temp")
+    _, api_params = create_api_profile("desktop")
+    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy())
+
+    try:
+        await client.connect()
+        qr_login = await client.qr_login()
+        png_bytes = generate_qr_png_bytes(qr_login.url)
+
+        qr_msg = await callback.message.answer_photo(
+            photo=BufferedInputFile(png_bytes, filename="qr_login.png"),
+            caption=build_qr_caption(1, 5),
+            reply_markup=get_qr_keyboard(),
+        )
+
+        if wait_msg:
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
+
+        active_sessions[user_id] = {
+            "client": client,
+            "temp_dir": temp_dir,
+            "phone": None,
+            "format": chosen_format,
+            "2fa": None,
+            "api": api_params,
+            "api_profile": "desktop",
+            "session_path": session_path,
+            "qr_login": qr_login,
+            "qr_msg": qr_msg,
+            "qr_task": None,
+        }
+
+        await state.set_state(AuthStates.waiting_for_qr)
+        qr_task = asyncio.create_task(qr_login_waiter(user_id, state, max_attempts=5))
+        active_sessions[user_id]["qr_task"] = qr_task
+
+    except Exception as e:
+        logger.error(f"Ошибка запуска QR-входа для {user_id}: {e}")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        await enter_menu_mode(state)
+        err_text = f"❌ Не удалось создать QR-код: <code>{html.escape(str(e))}</code>"
+        if wait_msg:
+            try:
+                await wait_msg.edit_text(err_text, reply_markup=get_format_keyboard())
+                return
+            except Exception:
+                pass
+        await callback.message.answer(err_text, reply_markup=get_format_keyboard())
+
+
+@router.callback_query(AuthStates.waiting_for_qr, F.data == "refresh_qr")
+async def process_refresh_qr(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    session_data = active_sessions.get(user_id)
+    if not session_data or not session_data.get("qr_login"):
+        await callback.answer("⚠️ QR-сессия устарела.", show_alert=True)
+        await enter_menu_mode(state)
+        return
+
+    old_task = session_data.get("qr_task")
+    if old_task and not old_task.done():
+        old_task.cancel()
+        try:
+            await old_task
+        except asyncio.CancelledError:
+            pass
+
+    qr_login = session_data["qr_login"]
+    await callback.answer("🔄 Обновляю QR-код...")
+
+    try:
+        await qr_login.recreate()
+        new_png = generate_qr_png_bytes(qr_login.url)
+        caption = build_qr_caption(1, 5)
+        try:
+            await callback.message.edit_media(
+                media=InputMediaPhoto(
+                    media=BufferedInputFile(new_png, filename="qr_login.png"),
+                    caption=caption,
+                ),
+                reply_markup=get_qr_keyboard(),
+            )
+            session_data["qr_msg"] = callback.message
+        except Exception:
+            new_msg = await callback.message.answer_photo(
+                photo=BufferedInputFile(new_png, filename="qr_login.png"),
+                caption=caption,
+                reply_markup=get_qr_keyboard(),
+            )
+            session_data["qr_msg"] = new_msg
+
+        new_task = asyncio.create_task(qr_login_waiter(user_id, state, max_attempts=5))
+        session_data["qr_task"] = new_task
+    except Exception as e:
+        logger.error(f"Ошибка обновления QR-кода для {user_id}: {e}")
+        await cleanup_session(user_id)
+        await enter_menu_mode(state)
+        await callback.message.answer(
+            f"❌ Не удалось обновить QR-код: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_format_keyboard(),
+        )
+
+
+@router.message(AuthStates.waiting_for_qr)
+async def process_waiting_for_qr_message(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    status, record = get_user_access_status(message.from_user.id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(message.from_user.id)
+        await deny_access_message(message, status, record)
+        return
+
+    await message.answer(
+        "📷 Отсканируйте QR-код выше в приложении Telegram "
+        "(<b>Настройки → Устройства → Подключить устройство</b>) или нажмите кнопку ниже:",
+        reply_markup=get_qr_keyboard(),
+    )
+
+
 # --- ШАГ 2: ПОЛУЧЕНИЕ КОДА ПОДТВЕРЖДЕНИЯ ---
 
 
@@ -2434,17 +2810,23 @@ async def process_password(message: Message, state: FSMContext):
 # --- ФИНАЛ: ГЕНЕРАЦИЯ ВЫБРАННОГО ФОРМАТА И ОТПРАВКА ---
 
 
-async def generate_and_send_files(message: Message, state: FSMContext, status_msg: Message):
-    if not message.from_user:
+async def generate_and_send_files(
+    message: Message,
+    state: FSMContext,
+    status_msg: Message,
+    user_id: Optional[int] = None,
+):
+    target_uid = user_id if user_id is not None else (message.from_user.id if message.from_user else None)
+    if target_uid is None:
         return
-    user_id = message.from_user.id
+    user_id = target_uid
+
     session_data = active_sessions.get(user_id)
     if not session_data:
         return
 
     client: TelegramClient = session_data["client"]
     temp_dir: str = session_data["temp_dir"]
-    clean_phone = session_data["phone"].replace("+", "")
     chosen_format: str = session_data.get("format", "tdata")
     two_fa_password: Optional[str] = session_data.get("2fa")
     api_params = session_data.get("api") or API.TelegramDesktop
@@ -2452,10 +2834,16 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
     await status_msg.edit_text("✅ Авторизация успешна!\n⚙️ Подготавливаю файлы...")
 
     try:
+        me = await client.get_me()
+        raw_phone = session_data.get("phone") or (getattr(me, "phone", None) if me else None)
+        clean_phone = (
+            str(raw_phone).replace("+", "")
+            if raw_phone
+            else str(getattr(me, "id", user_id))
+        )
+
         # 1. Если нужен .session + .json (или оба формата)
         if chosen_format in ("session", "both"):
-            me = await client.get_me()
-
             json_data = {
                 "session_file": clean_phone,
                 "phone": clean_phone,
