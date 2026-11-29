@@ -1,4 +1,6 @@
 import asyncio
+import calendar
+import html
 import json
 import logging
 import os
@@ -6,12 +8,15 @@ import re
 import shutil
 import sys
 import time
-from typing import Any, Dict, Optional
+import zipfile
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -46,17 +51,26 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@admin")
+DATA_DIR = os.getenv("DATA_DIR", "data")
+DB_FILE = os.path.join(DATA_DIR, "licenses.json")
 
 if not BOT_TOKEN or not OWNER_ID:
     logger.critical("Не заданы переменные окружения BOT_TOKEN или OWNER_ID!")
     sys.exit(1)
 
-# Хранилище лицензий в оперативной памяти
-allowed_ids: set[int] = set()
-allowed_usernames: set[str] = set()
+# Хранилище лицензий: список словарей вида:
+# {
+#   "user_id": Optional[int],
+#   "username": Optional[str],  # в нижнем регистре, без @
+#   "granted_at": float,        # Unix timestamp выдачи/последнего продления
+#   "expires_at": float,        # Unix timestamp окончания лицензии
+#   "duration_label": str,      # Например, "1m", "9m"
+#   "notified_expired": bool,   # Отправлялось ли уведомление об истечении
+# }
+licenses_db: List[Dict[str, Any]] = []
 
 # Временное хранилище активных клиентов Telethon:
-# {user_id: {"client": client, "temp_dir": path, "phone": phone, "format": str, "2fa": Optional[str]}}
+# {user_id: {"client": client, "temp_dir": path, "phone": phone, "format": str, "2fa": Optional[str], "api": ...}}
 active_sessions: Dict[int, Dict[str, Any]] = {}
 
 router = Router()
@@ -67,6 +81,434 @@ class AuthStates(StatesGroup):
     waiting_for_phone = State()
     waiting_for_code = State()
     waiting_for_password = State()
+
+
+class AdminStates(StatesGroup):
+    waiting_for_db_zip = State()
+
+
+# --- РАБОТА С ВРЕМЕНЕМ И БАЗОЙ ДАННЫХ ЛИЦЕНЗИЙ ---
+
+
+def add_months_to_timestamp(base_ts: float, months: int) -> float:
+    """Прибавляет точное количество календарных месяцев к UTC-timestamp."""
+    dt = datetime.fromtimestamp(base_ts, tz=timezone.utc)
+    total_months = (dt.year * 12 + (dt.month - 1)) + months
+    target_year = total_months // 12
+    target_month = (total_months % 12) + 1
+    max_day = calendar.monthrange(target_year, target_month)[1]
+    target_day = min(dt.day, max_day)
+    new_dt = dt.replace(year=target_year, month=target_month, day=target_day)
+    return new_dt.timestamp()
+
+
+def parse_duration(duration_str: str, base_ts: Optional[float] = None) -> Tuple[Optional[float], Optional[str]]:
+    """
+    Парсит длительность (1m, 9m, 14d, 2w, 12h, 30min, 1y и т.д.).
+    Возвращает (new_expires_at, normalized_label) или (None, None) при ошибке.
+    """
+    raw = duration_str.strip().lower()
+    match = re.fullmatch(r"(\d+)\s*([a-zа-яё]+)", raw)
+    if not match:
+        return None, None
+
+    amount = int(match.group(1))
+    unit = match.group(2)
+    if amount <= 0:
+        return None, None
+
+    now = base_ts if base_ts is not None else time.time()
+
+    if unit in ("m", "mo", "mon", "month", "months", "м", "мес", "месяц", "месяца", "месяцев"):
+        return add_months_to_timestamp(now, amount), f"{amount}m"
+    if unit in ("d", "day", "days", "д", "дн", "день", "дня", "дней"):
+        return now + amount * 86400, f"{amount}d"
+    if unit in ("w", "week", "weeks", "н", "нед", "неделя", "недели", "недель"):
+        return now + amount * 7 * 86400, f"{amount}w"
+    if unit in ("h", "hr", "hour", "hours", "ч", "час", "часа", "часов"):
+        return now + amount * 3600, f"{amount}h"
+    if unit in ("min", "mins", "minute", "minutes", "мин", "минута", "минуты", "минут"):
+        return now + amount * 60, f"{amount}min"
+    if unit in ("y", "yr", "year", "years", "г", "год", "года", "лет"):
+        return add_months_to_timestamp(now, amount * 12), f"{amount}y"
+
+    return None, None
+
+
+def format_timestamp(ts: float) -> str:
+    """Форматирует Unix timestamp в читаемую дату UTC."""
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+
+
+def format_remaining(seconds: float) -> str:
+    """Форматирует оставшееся время до окончания лицензии."""
+    if seconds <= 0:
+        return "истекла"
+
+    total_seconds = int(seconds)
+    days, rem = divmod(total_seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+
+    parts = []
+    if days > 0:
+        parts.append(f"{days} дн.")
+    if hours > 0:
+        parts.append(f"{hours} ч.")
+    if minutes > 0 and days == 0:
+        parts.append(f"{minutes} мин.")
+    if not parts:
+        parts.append(f"{secs} сек.")
+    return " ".join(parts)
+
+
+def build_export_payload() -> Dict[str, Any]:
+    """Формирует структуру базы данных с актуальным остатком времени для экспорта."""
+    now = time.time()
+    exported_records = []
+    for rec in licenses_db:
+        remaining = max(0, int(rec["expires_at"] - now))
+        is_active = rec["expires_at"] > now
+        exported_records.append(
+            {
+                "user_id": rec.get("user_id"),
+                "username": rec.get("username"),
+                "granted_at": rec.get("granted_at"),
+                "granted_at_utc": format_timestamp(rec["granted_at"]) if rec.get("granted_at") else None,
+                "expires_at": rec["expires_at"],
+                "expires_at_utc": format_timestamp(rec["expires_at"]),
+                "remaining_seconds": remaining,
+                "remaining_human": format_remaining(rec["expires_at"] - now),
+                "status": "active" if is_active else "expired",
+                "duration_label": rec.get("duration_label", ""),
+                "notified_expired": bool(rec.get("notified_expired", False)),
+            }
+        )
+
+    return {
+        "version": 1,
+        "exported_at": now,
+        "exported_at_utc": format_timestamp(now),
+        "licenses": exported_records,
+    }
+
+
+def save_licenses_db() -> None:
+    """Атомарно сохраняет локальную базу лицензий на диск."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{DB_FILE}.tmp"
+    payload = build_export_payload()
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, DB_FILE)
+
+
+def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
+    """Проверяет и нормализует загруженные записи лицензий."""
+    if isinstance(raw_data, dict):
+        items = raw_data.get("licenses")
+    elif isinstance(raw_data, list):
+        items = raw_data
+    else:
+        raise ValueError("Некорректная структура JSON: ожидается объект с полем 'licenses'.")
+
+    if not isinstance(items, list):
+        raise ValueError("Поле 'licenses' должно быть списком.")
+
+    now = time.time()
+    exported_at = raw_data.get("exported_at") if isinstance(raw_data, dict) else None
+    normalized: List[Dict[str, Any]] = []
+
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Запись #{idx + 1} не является объектом.")
+
+        raw_uid = item.get("user_id")
+        uid: Optional[int] = None
+        if raw_uid is not None:
+            if isinstance(raw_uid, bool) or not str(raw_uid).isdigit():
+                raise ValueError(f"Некорректный user_id в записи #{idx + 1}.")
+            uid = int(raw_uid)
+
+        raw_uname = item.get("username")
+        uname: Optional[str] = None
+        if raw_uname is not None and str(raw_uname).strip():
+            uname = str(raw_uname).strip().lstrip("@").lower()
+
+        if uid is None and uname is None:
+            raise ValueError(f"В записи #{idx + 1} отсутствуют и user_id, и username.")
+
+        expires_at = item.get("expires_at")
+        if expires_at is None and item.get("remaining_seconds") is not None:
+            rem = float(item["remaining_seconds"])
+            base = float(exported_at) if exported_at is not None else now
+            expires_at = base + rem
+
+        if expires_at is None:
+            raise ValueError(f"В записи #{idx + 1} отсутствует expires_at.")
+
+        expires_ts = float(expires_at)
+        granted_ts = float(item.get("granted_at") or now)
+
+        normalized.append(
+            {
+                "user_id": uid,
+                "username": uname,
+                "granted_at": granted_ts,
+                "expires_at": expires_ts,
+                "duration_label": str(item.get("duration_label") or ""),
+                "notified_expired": bool(item.get("notified_expired", False)),
+            }
+        )
+
+    return normalized
+
+
+def load_licenses_db() -> None:
+    """Загружает локальную базу лицензий с диска при старте."""
+    global licenses_db
+    if not os.path.exists(DB_FILE):
+        licenses_db = []
+        return
+
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        licenses_db = parse_and_validate_db_data(data)
+        logger.info(f"Загружено лицензий из локальной БД: {len(licenses_db)}")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки базы лицензий {DB_FILE}: {e}")
+        licenses_db = []
+
+
+def find_license_record(
+    user_id: Optional[int] = None, username: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Ищет запись лицензии по user_id или username."""
+    clean_uname = username.lstrip("@").lower() if username else None
+
+    if user_id is not None:
+        for rec in licenses_db:
+            if rec.get("user_id") == user_id:
+                return rec
+
+    if clean_uname:
+        for rec in licenses_db:
+            if rec.get("username") == clean_uname:
+                return rec
+
+    return None
+
+
+def bind_user_identity(
+    record: Dict[str, Any], user_id: int, username: Optional[str]
+) -> None:
+    """
+    Привязывает user_id и актуальный username к записи лицензии,
+    объединяя дубликаты, если пользователь ранее был добавлен и по ID, и по @username.
+    """
+    changed = False
+    clean_uname = username.lstrip("@").lower() if username else None
+
+    # Если у пользователя была отдельная запись по user_id, объединяем с найденной по username
+    if record.get("user_id") is None:
+        existing_by_id = find_license_record(user_id=user_id, username=None)
+        if existing_by_id and existing_by_id is not record:
+            if existing_by_id["expires_at"] > record["expires_at"]:
+                record["expires_at"] = existing_by_id["expires_at"]
+                record["granted_at"] = existing_by_id["granted_at"]
+                record["duration_label"] = existing_by_id.get("duration_label", "")
+                record["notified_expired"] = existing_by_id.get("notified_expired", False)
+            licenses_db.remove(existing_by_id)
+        record["user_id"] = user_id
+        changed = True
+
+    if clean_uname and record.get("username") != clean_uname:
+        record["username"] = clean_uname
+        changed = True
+
+    if changed:
+        save_licenses_db()
+
+
+def get_user_access_status(
+    user_id: int, username: Optional[str]
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """
+    Проверяет статус доступа пользователя:
+    - "owner"   — владелец бота
+    - "active"  — есть активная лицензия
+    - "expired" — лицензия была, но истекла
+    - "none"    — лицензии никогда не было
+    """
+    if user_id == OWNER_ID:
+        return "owner", None
+
+    record = find_license_record(user_id=user_id, username=username)
+    if not record:
+        return "none", None
+
+    bind_user_identity(record, user_id, username)
+
+    if record["expires_at"] > time.time():
+        return "active", record
+    return "expired", record
+
+
+def is_user_allowed(user_id: int, username: Optional[str]) -> bool:
+    """Проверяет, есть ли у пользователя активный доступ к боту."""
+    status, _ = get_user_access_status(user_id, username)
+    return status in ("owner", "active")
+
+
+def format_target_label(rec: Dict[str, Any]) -> str:
+    """Форматирует отображение пользователя в списке лицензий."""
+    uid = rec.get("user_id")
+    uname = rec.get("username")
+    if uid is not None and uname:
+        return f"<code>{uid}</code> (@{html.escape(uname)})"
+    if uid is not None:
+        return f"<code>{uid}</code>"
+    return f"@{html.escape(uname or 'unknown')}"
+
+
+def build_expired_text(user_id: int, record: Dict[str, Any]) -> str:
+    return (
+        "⌛️ <b>Ваша лицензия закончилась!</b>\n\n"
+        f"Срок действия доступа истёк: <code>{format_timestamp(record['expires_at'])}</code>.\n"
+        f"Чтобы обновить лицензию и продолжить пользоваться ботом, обратитесь к администратору "
+        f"({html.escape(ADMIN_CONTACT)}) и отправьте ему ваш ID:\n\n"
+        f"Ваш ID: <code>{user_id}</code>"
+    )
+
+
+def build_no_access_text(user_id: int) -> str:
+    return (
+        "⛔️ <b>У вас нет доступа к этому боту.</b>\n\n"
+        "Чтобы получить разрешение на работу с ботом, обратитесь к администратору "
+        f"({html.escape(ADMIN_CONTACT)}) и отправьте ему ваш ID:\n\n"
+        f"Ваш ID: <code>{user_id}</code>"
+    )
+
+
+async def deny_access_message(
+    message: Message, status: str, record: Optional[Dict[str, Any]]
+) -> None:
+    """Отправляет пользователю сообщение об отсутствии или истечении лицензии."""
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    if status == "expired" and record is not None:
+        if not record.get("notified_expired"):
+            record["notified_expired"] = True
+            save_licenses_db()
+        await message.answer(build_expired_text(user_id, record))
+    else:
+        await message.answer(build_no_access_text(user_id))
+
+
+async def deny_access_callback(
+    callback: CallbackQuery, status: str, record: Optional[Dict[str, Any]]
+) -> None:
+    """Отправляет пользователю уведомление при нажатии inline-кнопки без активной лицензии."""
+    user_id = callback.from_user.id
+    if status == "expired" and record is not None:
+        if not record.get("notified_expired"):
+            record["notified_expired"] = True
+            save_licenses_db()
+        await callback.answer(
+            f"⌛️ Лицензия закончилась! Обратитесь к {ADMIN_CONTACT} для продления.",
+            show_alert=True,
+        )
+        if callback.message:
+            await callback.message.answer(build_expired_text(user_id, record))
+    else:
+        await callback.answer("⛔️ У вас нет доступа.", show_alert=True)
+        if callback.message:
+            await callback.message.answer(build_no_access_text(user_id))
+
+
+def create_database_zip() -> Tuple[str, int, int, int]:
+    """
+    Создаёт .zip архив с локальной базой данных (licenses.json) и текстовым отчётом
+    (licenses_report.txt) с остатком времени каждого пользователя.
+    Возвращает (zip_path, total, active_count, expired_count).
+    """
+    now = time.time()
+    payload = build_export_payload()
+    records = payload["licenses"]
+
+    active_count = sum(1 for r in records if r["status"] == "active")
+    expired_count = len(records) - active_count
+
+    report_lines = [
+        f"Экспорт базы лицензий: {payload['exported_at_utc']}",
+        f"Всего записей: {len(records)} | Активных: {active_count} | Истекших: {expired_count}",
+        "=" * 70,
+        "",
+    ]
+
+    if not records:
+        report_lines.append("База данных пуста.")
+    else:
+        for i, rec in enumerate(records, start=1):
+            uid_str = str(rec["user_id"]) if rec["user_id"] is not None else "-"
+            uname_str = f"@{rec['username']}" if rec["username"] else "-"
+            status_str = "АКТИВНА" if rec["status"] == "active" else "ИСТЕКЛА"
+            report_lines.append(
+                f"{i}. ID: {uid_str} | Username: {uname_str} | "
+                f"Статус: {status_str} | Осталось: {rec['remaining_human']} | "
+                f"До: {rec['expires_at_utc']}"
+            )
+
+    stamp = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
+    zip_path = os.path.join("/tmp", f"licenses_db_{stamp}.zip")
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("licenses.json", json.dumps(payload, ensure_ascii=False, indent=2))
+        zf.writestr("licenses_report.txt", "\n".join(report_lines))
+
+    return zip_path, len(records), active_count, expired_count
+
+
+def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
+    """
+    Извлекает licenses.json из загруженного .zip архива, проверяет данные
+    и заменяет текущую локальную базу данных.
+    Возвращает (total, active_count, expired_count).
+    """
+    global licenses_db
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        json_member: Optional[str] = None
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            normalized_name = info.filename.replace("\\", "/")
+            if normalized_name.startswith("__MACOSX/") or ".." in normalized_name.split("/"):
+                continue
+            if os.path.basename(normalized_name) == "licenses.json":
+                json_member = info.filename
+                break
+
+        if not json_member:
+            raise ValueError("Внутри .zip архива не найден файл licenses.json.")
+
+        if zf.getinfo(json_member).file_size > 20 * 1024 * 1024:
+            raise ValueError("Файл licenses.json слишком большой.")
+
+        raw_bytes = zf.read(json_member)
+
+    parsed_json = json.loads(raw_bytes.decode("utf-8"))
+    restored = parse_and_validate_db_data(parsed_json)
+
+    licenses_db = restored
+    save_licenses_db()
+
+    now = time.time()
+    active_count = sum(1 for rec in licenses_db if rec["expires_at"] > now)
+    expired_count = len(licenses_db) - active_count
+    return len(licenses_db), active_count, expired_count
 
 
 # --- КЛАВИАТУРЫ ---
@@ -109,18 +551,6 @@ def get_cancel_keyboard() -> InlineKeyboardMarkup:
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 
 
-def is_user_allowed(user_id: int, username: Optional[str]) -> bool:
-    """Проверяет, есть ли у пользователя доступ к боту."""
-    if user_id == OWNER_ID:
-        return True
-    if user_id in allowed_ids:
-        return True
-    if username and username.lower() in allowed_usernames:
-        allowed_ids.add(user_id)
-        return True
-    return False
-
-
 async def cleanup_session(user_id: int):
     """Закрывает соединение клиента и удаляет временные файлы пользователя."""
     session_data = active_sessions.pop(user_id, None)
@@ -144,10 +574,10 @@ async def enter_menu_mode(state: FSMContext):
     await state.set_state(AuthStates.choosing_format)
 
 
-# --- КОМАНДЫ АДМИНИСТРАТОРА (/license) ---
+# --- КОМАНДЫ АДМИНИСТРАТОРА (/license и /database) ---
 
 
-@router.message(Command("license"))
+@router.message(Command("license"), StateFilter("*"))
 async def cmd_license(message: Message):
     if not message.from_user or message.from_user.id != OWNER_ID:
         return
@@ -155,23 +585,59 @@ async def cmd_license(message: Message):
     args = (message.text or "").split()
     if len(args) < 2:
         await message.answer(
-            "⚙️ <b>Управление доступом:</b>\n\n"
-            "<code>/license add ID_или_@username</code> — выдать доступ\n"
+            "⚙️ <b>Управление доступом и лицензиями:</b>\n\n"
+            "<code>/license add ID_или_@username &lt;время&gt;</code> — выдать или продлить доступ\n"
+            "<i>Примеры:</i>\n"
+            "• <code>/license add 123456789 1m</code> (1 месяц)\n"
+            "• <code>/license add @username 9m</code> (9 месяцев)\n"
+            "• <code>/license add @username 14d</code> (14 дней)\n\n"
             "<code>/license del ID_или_@username</code> — забрать доступ\n"
-            "<code>/license list</code> — список разрешенных"
+            "<code>/license list</code> — список лицензий и остаток времени\n"
+            "<code>/license clean</code> — удалить истекшие лицензии"
         )
         return
 
     action = args[1].lower()
+    now = time.time()
 
     if action == "list":
-        ids_str = "\n".join([f"• <code>{uid}</code>" for uid in allowed_ids]) or "Нет"
-        users_str = "\n".join([f"• @{uname}" for uname in allowed_usernames]) or "Нет"
-        await message.answer(
-            f"📋 <b>Список разрешенных пользователей:</b>\n\n"
-            f"<b>По ID:</b>\n{ids_str}\n\n"
-            f"<b>По Username:</b>\n{users_str}"
+        if not licenses_db:
+            await message.answer("📋 <b>Список лицензий пуст.</b>")
+            return
+
+        lines = []
+        active_cnt = 0
+        for rec in sorted(licenses_db, key=lambda r: r["expires_at"], reverse=True):
+            label = format_target_label(rec)
+            rem_sec = rec["expires_at"] - now
+            if rem_sec > 0:
+                active_cnt += 1
+                lines.append(
+                    f"✅ {label} — осталось <b>{format_remaining(rem_sec)}</b> "
+                    f"(до <code>{format_timestamp(rec['expires_at'])}</code>)"
+                )
+            else:
+                lines.append(
+                    f"⌛️ {label} — <b>истекла</b> "
+                    f"(<code>{format_timestamp(rec['expires_at'])}</code>)"
+                )
+
+        header = (
+            f"📋 <b>Список лицензий ({len(licenses_db)}):</b>\n"
+            f"Активных: <b>{active_cnt}</b> | Истекших: <b>{len(licenses_db) - active_cnt}</b>\n\n"
         )
+        text = header + "\n".join(lines)
+        if len(text) > 3900:
+            text = header + "\n".join(lines[:40]) + f"\n\n...и еще {len(lines) - 40} (полный список в /database down)"
+        await message.answer(text)
+        return
+
+    if action == "clean":
+        before = len(licenses_db)
+        licenses_db[:] = [rec for rec in licenses_db if rec["expires_at"] > now]
+        removed = before - len(licenses_db)
+        save_licenses_db()
+        await message.answer(f"🧹 Удалено истекших лицензий: <b>{removed}</b>.")
         return
 
     if len(args) < 3:
@@ -179,38 +645,216 @@ async def cmd_license(message: Message):
         return
 
     target = args[2].strip()
+    is_id = target.isdigit()
+    uid = int(target) if is_id else None
+    uname = None if is_id else target.lstrip("@").lower()
+
+    if not is_id and not uname:
+        await message.answer("⚠️ Некорректный ID или @username.")
+        return
 
     if action == "add":
-        if target.isdigit():
-            uid = int(target)
-            allowed_ids.add(uid)
-            await message.answer(f"✅ Пользователь <code>{uid}</code> добавлен.")
+        if len(args) < 4:
+            await message.answer(
+                "⚠️ Укажите время действия лицензии.\n"
+                "Пример: <code>/license add ID_или_@username 1m</code> (1 месяц) или <code>9m</code> (9 месяцев)."
+            )
+            return
+
+        duration_arg = args[3].strip()
+        existing = find_license_record(user_id=uid, username=uname)
+        base_ts = existing["expires_at"] if existing and existing["expires_at"] > now else now
+        new_expires_at, norm_label = parse_duration(duration_arg, base_ts=base_ts)
+
+        if new_expires_at is None or norm_label is None:
+            await message.answer(
+                "⚠️ Неверный формат времени.\n"
+                "Используйте число и единицу: <code>1m</code> (месяц), <code>9m</code> (9 месяцев), "
+                "<code>14d</code> (дни), <code>2w</code> (недели), <code>12h</code> (часы), <code>1y</code> (год)."
+            )
+            return
+
+        if existing:
+            was_active = existing["expires_at"] > now
+            existing["granted_at"] = now
+            existing["expires_at"] = new_expires_at
+            existing["duration_label"] = norm_label
+            existing["notified_expired"] = False
+            if uid is not None and existing.get("user_id") is None:
+                existing["user_id"] = uid
+            if uname is not None and not existing.get("username"):
+                existing["username"] = uname
+            target_label = format_target_label(existing)
+            verb = "продлена" if was_active else "обновлена"
         else:
-            uname = target.lstrip("@").lower()
-            allowed_usernames.add(uname)
-            await message.answer(f"✅ Пользователь @{uname} добавлен.")
+            new_rec = {
+                "user_id": uid,
+                "username": uname,
+                "granted_at": now,
+                "expires_at": new_expires_at,
+                "duration_label": norm_label,
+                "notified_expired": False,
+            }
+            licenses_db.append(new_rec)
+            target_label = format_target_label(new_rec)
+            verb = "выдана"
+
+        save_licenses_db()
+        remaining_str = format_remaining(new_expires_at - now)
+        await message.answer(
+            f"✅ Лицензия для {target_label} {verb} (+<code>{norm_label}</code>).\n"
+            f"⏳ Осталось: <b>{remaining_str}</b>\n"
+            f"📅 Действует до: <code>{format_timestamp(new_expires_at)}</code>"
+        )
 
     elif action == "del":
-        if target.isdigit():
-            uid = int(target)
-            allowed_ids.discard(uid)
-            await message.answer(f"🗑 Пользователь <code>{uid}</code> удален.")
+        existing = find_license_record(user_id=uid, username=uname)
+        if existing:
+            label = format_target_label(existing)
+            licenses_db.remove(existing)
+            save_licenses_db()
+            await message.answer(f"🗑 Лицензия пользователя {label} удалена.")
         else:
-            uname = target.lstrip("@").lower()
-            allowed_usernames.discard(uname)
-            await message.answer(f"🗑 Пользователь @{uname} удален.")
+            await message.answer("ℹ️ Пользователь не найден в базе лицензий.")
     else:
-        await message.answer("⚠️ Неизвестная подкоманда. Используйте add, del или list.")
+        await message.answer("⚠️ Неизвестная подкоманда. Используйте add, del, list или clean.")
+
+
+async def handle_uploaded_db_document(message: Message, state: FSMContext, document_msg: Message) -> None:
+    """Скачивает и применяет .zip архив базы данных лицензий."""
+    if not document_msg.document:
+        return
+
+    doc = document_msg.document
+    filename = doc.file_name or ""
+    if not filename.lower().endswith(".zip"):
+        await message.answer(
+            "⚠️ Пожалуйста, отправьте файл в формате <code>.zip</code>, полученный командой <code>/database down</code>.",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    wait_msg = await message.answer("⏳ Загружаю и проверяю базу данных...")
+    tmp_zip = os.path.join("/tmp", f"upload_db_{int(time.time())}.zip")
+
+    try:
+        await message.bot.download(doc, destination=tmp_zip)
+        total, active_cnt, expired_cnt = restore_database_from_zip(tmp_zip)
+        await state.clear()
+        await enter_menu_mode(state)
+        await wait_msg.edit_text(
+            "✅ <b>База данных лицензий успешно загружена!</b>\n\n"
+            f"📦 Всего записей: <b>{total}</b>\n"
+            f"✅ Активных лицензий: <b>{active_cnt}</b>\n"
+            f"⌛️ Истекших лицензий: <b>{expired_cnt}</b>"
+        )
+    except zipfile.BadZipFile:
+        await wait_msg.edit_text(
+            "❌ Файл поврежден или не является корректным <code>.zip</code> архивом.",
+            reply_markup=get_cancel_keyboard(),
+        )
+    except Exception as e:
+        logger.error(f"Ошибка загрузки базы данных: {e}")
+        await wait_msg.edit_text(
+            f"❌ Не удалось загрузить базу данных: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_cancel_keyboard(),
+        )
+    finally:
+        if os.path.exists(tmp_zip):
+            os.remove(tmp_zip)
+
+
+@router.message(Command("database"), StateFilter("*"))
+async def cmd_database(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+
+    raw_text = message.text or message.caption or ""
+    args = raw_text.split()
+    if len(args) < 2:
+        await message.answer(
+            "🗄 <b>Управление базой данных лицензий:</b>\n\n"
+            "<code>/database down</code> — скачать актуальную базу данных в <code>.zip</code>\n"
+            "<code>/database upload</code> — загрузить <code>.zip</code> файл базы данных после перезагрузки"
+        )
+        return
+
+    action = args[1].lower()
+
+    if action == "down":
+        zip_path: Optional[str] = None
+        try:
+            zip_path, total, active_cnt, expired_cnt = create_database_zip()
+            zip_filename = os.path.basename(zip_path)
+            await message.answer_document(
+                document=FSInputFile(zip_path, filename=zip_filename),
+                caption=(
+                    "🗄 <b>Резервная копия базы данных лицензий</b>\n\n"
+                    f"📦 Всего записей: <b>{total}</b>\n"
+                    f"✅ Активных: <b>{active_cnt}</b>\n"
+                    f"⌛️ Истекших: <b>{expired_cnt}</b>\n\n"
+                    "Для восстановления после перезагрузки используйте <code>/database upload</code> и отправьте этот архив."
+                ),
+            )
+        except Exception as e:
+            logger.error(f"Ошибка выгрузки базы данных: {e}")
+            await message.answer(f"❌ Ошибка при создании архива БД: <code>{html.escape(str(e))}</code>")
+        finally:
+            if zip_path and os.path.exists(zip_path):
+                os.remove(zip_path)
+        return
+
+    if action == "upload":
+        if message.document:
+            await handle_uploaded_db_document(message, state, message)
+            return
+        if message.reply_to_message and message.reply_to_message.document:
+            await handle_uploaded_db_document(message, state, message.reply_to_message)
+            return
+
+        await cleanup_session(message.from_user.id)
+        await state.set_state(AdminStates.waiting_for_db_zip)
+        await message.answer(
+            "📤 <b>Загрузка базы данных</b>\n\n"
+            "Отправьте <code>.zip</code> файл базы данных, который ранее был выгружен командой <code>/database down</code>:",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    await message.answer("⚠️ Неизвестная подкоманда. Используйте <code>down</code> или <code>upload</code>.")
+
+
+@router.message(AdminStates.waiting_for_db_zip)
+async def process_db_zip_upload(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+
+    if not message.document:
+        await message.answer(
+            "⚠️ Ожидается файл <code>.zip</code> с базой данных.\n"
+            "Отправьте документ или нажмите кнопку отмены ниже:",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    await handle_uploaded_db_document(message, state, message)
 
 
 # --- ОТМЕНА ДЕЙСТВИЯ (КНОПКА И КОМАНДА) ---
 
 
-@router.callback_query(F.data == "cancel_action")
+@router.callback_query(F.data == "cancel_action", StateFilter("*"))
 async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     await state.clear()
     await cleanup_session(user_id)
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await deny_access_callback(callback, status, record)
+        return
+
     await enter_menu_mode(state)
 
     try:
@@ -219,7 +863,7 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
                 "❌ Операция отменена, временные данные очищены.\n\n"
                 "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
                 "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
-                reply_markup=get_format_keyboard()
+                reply_markup=get_format_keyboard(),
             )
     except Exception:
         pass  # Игнорируем ошибку, если сообщение было удалено пользователем вручную
@@ -227,7 +871,7 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
     await callback.answer("Операция отменена")
 
 
-@router.message(Command("cancel"))
+@router.message(Command("cancel"), StateFilter("*"))
 async def cmd_cancel(message: Message, state: FSMContext):
     if not message.from_user:
         return
@@ -235,14 +879,17 @@ async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
     await cleanup_session(user_id)
 
-    if is_user_allowed(user_id, message.from_user.username):
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status in ("owner", "active"):
         await enter_menu_mode(state)
         await message.answer(
             "❌ Операция отменена, временные данные очищены.\n\n"
             "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
             "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
-            reply_markup=get_format_keyboard()
+            reply_markup=get_format_keyboard(),
         )
+    elif status == "expired" and record is not None:
+        await deny_access_message(message, status, record)
     else:
         await message.answer("❌ Операция отменена.")
 
@@ -250,7 +897,7 @@ async def cmd_cancel(message: Message, state: FSMContext):
 # --- СТАРТ И ВЫБОР ФОРМАТА ---
 
 
-@router.message(CommandStart())
+@router.message(CommandStart(), StateFilter("*"))
 async def cmd_start(message: Message, state: FSMContext):
     if not message.from_user:
         return
@@ -258,19 +905,24 @@ async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await cleanup_session(user_id)
 
-    if not is_user_allowed(user_id, message.from_user.username):
-        await message.answer(
-            "⛔️ <b>У вас нет доступа к этому боту.</b>\n\n"
-            "Чтобы получить разрешение на работу с ботом, обратитесь к администратору "
-            f"({ADMIN_CONTACT}) и отправьте ему ваш ID:\n\n"
-            f"Ваш ID: <code>{user_id}</code>"
-        )
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await deny_access_message(message, status, record)
         return
 
     await enter_menu_mode(state)
+    license_info = ""
+    if status == "active" and record is not None:
+        rem = format_remaining(record["expires_at"] - time.time())
+        license_info = (
+            f"\n\n⏳ Ваша лицензия активна ещё: <b>{rem}</b> "
+            f"(до <code>{format_timestamp(record['expires_at'])}</code>)"
+        )
+
     await message.answer(
         "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
-        "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
+        "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
+        f"{license_info}",
         reply_markup=get_format_keyboard(),
     )
 
@@ -281,8 +933,10 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
         return
 
     user_id = callback.from_user.id
-    if not is_user_allowed(user_id, callback.from_user.username):
-        await callback.answer("⛔️ У вас нет доступа.", show_alert=True)
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
         return
 
     chosen_format = callback.data.replace("fmt_", "")  # tdata, session или both
@@ -311,110 +965,39 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
 
     await callback.answer()
 
-# --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА ---
 
+# --- ВСПОМОГАТЕЛЬНАЯ ЛОГИКА ДЛЯ КОДА ---
 
-@router.message(AuthStates.waiting_for_phone)
-async def process_phone(message: Message, state: FSMContext):
-    if not message.from_user or not is_user_allowed(
-        message.from_user.id, message.from_user.username
-    ):
-        return
-
-    user_id = message.from_user.id
-    raw_phone = message.text.strip() if message.text else ""
-    clean_phone = "+" + re.sub(r"\D", "", raw_phone)
-    digits_phone = clean_phone.replace("+", "")
-
-    if len(clean_phone) < 8:
-        await message.answer(
-            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+79991234567</code>):",
-            reply_markup=get_cancel_keyboard()
-        )
-        return
-
-    state_data = await state.get_data()
-    chosen_format = state_data.get("chosen_format", "tdata")
-
-    wait_msg = await message.answer("⏳ Подключаюсь к серверам Telegram и запрашиваю код...")
-
-    temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
-    os.makedirs(temp_dir, exist_ok=True)
-    # Имя файла сессии совпадает с номером телефона (удобно для .session + .json)
-    session_path = os.path.join(temp_dir, digits_phone)
-
-    # Используем стандартный API Telegram Desktop из opentele
-    client = TelegramClient(session_path, api=API.TelegramDesktop)
-
-    try:
-        await client.connect()
-        sent_code = await client.send_code_request(clean_phone)
-
-        active_sessions[user_id] = {
-            "client": client,
-            "temp_dir": temp_dir,
-            "phone": clean_phone,
-            "phone_code_hash": sent_code.phone_code_hash,
-            "format": chosen_format,
-            "2fa": None,
-        }
-
-        await state.set_state(AuthStates.waiting_for_code)
-        await wait_msg.edit_text(
-            "📩 <b>Шаг 2 из 3: Код подтверждения отправлен!</b>\n\n"
-            "Проверьте сообщения в Telegram или SMS и отправьте код сюда.\n\n"
-            "⚠️ <b>ВАЖНО:</b> Вводите код <b>через пробел или дефис</b> (например: <code>1 2 3 4 5</code>), "
-            "иначе сам Telegram заблокирует отправку кода в чат!\n\n"
-            "Если код не пришел или вы ввели номер неправильно, нажмите кнопку ниже:",
-            reply_markup=get_cancel_keyboard()
-        )
-
-    except PhoneNumberInvalidError:
-        await cleanup_session(user_id)
-        await wait_msg.edit_text(
-            "❌ Указан неверный номер телефона. Проверьте правильность и введите его снова, или нажмите кнопку ниже:",
-            reply_markup=get_cancel_keyboard()
-        )
-    except FloodWaitError as e:
-        await cleanup_session(user_id)
-        await state.clear()
-        await wait_msg.edit_text(
-            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.\n\n"
-            "Вы можете начать заново позже, нажав кнопку ниже:",
-            reply_markup=get_cancel_keyboard()
-        )
-    except Exception as e:
-        logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
-        await cleanup_session(user_id)
-        await state.clear()
-        await wait_msg.edit_text(
-            f"❌ Произошла ошибка при подключении: <code>{e}</code>\n\n"
-            "Попробуйте начать заново, нажав кнопку ниже:",
-            reply_markup=get_cancel_keyboard()
-        )
 
 WORDS_TO_DIGITS = {
     "ноль": "0", "один": "1", "два": "2", "три": "3", "четыре": "4",
-    "пять": "5", "шесть": "6", "семь": "7", "восемь": "8", "девять": "9"
+    "пять": "5", "шесть": "6", "семь": "7", "восемь": "8", "девять": "9",
 }
+
 
 def extract_code(text: str) -> str:
     text = text.lower()
     for word, digit in WORDS_TO_DIGITS.items():
         text = text.replace(word, digit)
     return re.sub(r"\D", "", text)
-    
-# --- ШАГ 2: ПОЛУЧЕНИЕ КОДА ПОДТВЕРЖДЕНИЯ ---
+
+
+# --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА ---
 
 
 @router.message(AuthStates.waiting_for_phone)
 async def process_phone(message: Message, state: FSMContext):
-    if not message.from_user or not is_user_allowed(
-        message.from_user.id, message.from_user.username
-    ):
+    if not message.from_user:
         return
 
     user_id = message.from_user.id
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
     raw_phone = message.text.strip() if message.text else ""
     clean_phone = "+" + re.sub(r"\D", "", raw_phone)
     digits_phone = clean_phone.replace("+", "")
@@ -422,7 +1005,7 @@ async def process_phone(message: Message, state: FSMContext):
     if len(clean_phone) < 8:
         await message.answer(
             "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+79991234567</code>):",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
         return
 
@@ -450,9 +1033,10 @@ async def process_phone(message: Message, state: FSMContext):
             "client": client,
             "temp_dir": temp_dir,
             "phone": clean_phone,
-            "phone_code_hash": sent_code.phone_code_hash,  # Сохраняем хеш!
+            "phone_code_hash": sent_code.phone_code_hash,
             "format": chosen_format,
             "2fa": None,
+            "api": api_params,
         }
 
         await state.set_state(AuthStates.waiting_for_code)
@@ -461,17 +1045,34 @@ async def process_phone(message: Message, state: FSMContext):
             "Проверьте сообщения в Telegram или SMS и отправьте код сюда.\n\n"
             "⚠️ <b>ВАЖНО:</b> Чтобы Telegram не заблокировал код, вводите его <b>через пробел</b> "
             "(<code>1 2 3 4 5</code>) или <b>словами</b> (<code>один два три четыре пять</code>):",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
 
+    except PhoneNumberInvalidError:
+        await cleanup_session(user_id)
+        await wait_msg.edit_text(
+            "❌ Указан неверный номер телефона. Проверьте правильность и введите его снова, или нажмите кнопку ниже:",
+            reply_markup=get_cancel_keyboard(),
+        )
+    except FloodWaitError as e:
+        await cleanup_session(user_id)
+        await state.clear()
+        await wait_msg.edit_text(
+            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.\n\n"
+            "Вы можете начать заново позже, нажав кнопку ниже:",
+            reply_markup=get_cancel_keyboard(),
+        )
     except Exception as e:
         logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            f"❌ Ошибка при запросе кода: <code>{e}</code>",
-            reply_markup=get_cancel_keyboard()
+            f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_cancel_keyboard(),
         )
+
+
+# --- ШАГ 2: ПОЛУЧЕНИЕ КОДА ПОДТВЕРЖДЕНИЯ ---
 
 
 @router.message(AuthStates.waiting_for_code)
@@ -479,8 +1080,15 @@ async def process_code(message: Message, state: FSMContext):
     if not message.from_user:
         return
     user_id = message.from_user.id
-    session_data = active_sessions.get(user_id)
 
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
+    session_data = active_sessions.get(user_id)
     if not session_data:
         await state.clear()
         await message.answer("⚠️ Сессия истекла. Нажмите /start")
@@ -490,7 +1098,7 @@ async def process_code(message: Message, state: FSMContext):
     if not code:
         await message.answer(
             "⚠️ Не удалось распознать цифры. Введите код через пробел или словами:",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
         return
 
@@ -498,11 +1106,9 @@ async def process_code(message: Message, state: FSMContext):
     phone: str = session_data["phone"]
     phone_code_hash = session_data.get("phone_code_hash")
 
-
     wait_msg = await message.answer("⏳ Проверяю код...")
 
     try:
-        # Обязательно передаем phone_code_hash!
         await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
         await generate_and_send_files(message, state, wait_msg)
 
@@ -510,12 +1116,12 @@ async def process_code(message: Message, state: FSMContext):
         await state.set_state(AuthStates.waiting_for_password)
         await wait_msg.edit_text(
             "🔐 <b>Шаг 3 из 3:</b> Введите облачный пароль (2FA):",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
     except PhoneCodeInvalidError:
         await wait_msg.edit_text(
             "❌ Неверный код. Попробуйте ввести его еще раз:",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
     except PhoneCodeExpiredError:
         await cleanup_session(user_id)
@@ -524,15 +1130,15 @@ async def process_code(message: Message, state: FSMContext):
             "❌ <b>Telegram аннулировал код!</b>\n\n"
             "Это происходит, если вы ввели код обычными цифрами с того же аккаунта, куда он пришел.\n"
             "Нажмите /start и в следующий раз введите код <b>словами</b> (например: <code>пять два ноль один четыре</code>).",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
     except Exception as e:
         logger.error(f"Ошибка при вводе кода для {user_id}: {e}")
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            f"❌ Ошибка авторизации: <code>{e}</code>",
-            reply_markup=get_cancel_keyboard()
+            f"❌ Ошибка авторизации: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_cancel_keyboard(),
         )
 
 
@@ -544,14 +1150,21 @@ async def process_password(message: Message, state: FSMContext):
     if not message.from_user:
         return
     user_id = message.from_user.id
-    session_data = active_sessions.get(user_id)
 
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
+    session_data = active_sessions.get(user_id)
     if not session_data:
         await state.clear()
         await enter_menu_mode(state)
         await message.answer(
             "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
-            reply_markup=get_format_keyboard()
+            reply_markup=get_format_keyboard(),
         )
         return
 
@@ -568,16 +1181,16 @@ async def process_password(message: Message, state: FSMContext):
     except PasswordHashInvalidError:
         await wait_msg.edit_text(
             "❌ Неверный облачный пароль. Попробуйте ввести его еще раз или отмените операцию:",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
     except Exception as e:
         logger.error(f"Ошибка 2FA для {user_id}: {e}")
         await cleanup_session(user_id)
         await state.clear()
         await wait_msg.edit_text(
-            f"❌ Ошибка при вводе пароля: <code>{e}</code>\n\n"
+            f"❌ Ошибка при вводе пароля: <code>{html.escape(str(e))}</code>\n\n"
             "Попробуйте начать заново, нажав кнопку ниже:",
-            reply_markup=get_cancel_keyboard()
+            reply_markup=get_cancel_keyboard(),
         )
 
 
@@ -597,6 +1210,7 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
     clean_phone = session_data["phone"].replace("+", "")
     chosen_format: str = session_data.get("format", "tdata")
     two_fa_password: Optional[str] = session_data.get("2fa")
+    api_params = session_data.get("api") or API.TelegramDesktop
 
     await status_msg.edit_text("✅ Авторизация успешна!\n⚙️ Подготавливаю файлы...")
 
@@ -609,14 +1223,14 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                 "session_file": clean_phone,
                 "phone": clean_phone,
                 "register_time": int(me.date.timestamp()) if getattr(me, "date", None) else None,
-                "app_id": API.TelegramDesktop.api_id,
-                "app_hash": API.TelegramDesktop.api_hash,
-                "sdk": API.TelegramDesktop.system_version,
-                "app_version": API.TelegramDesktop.app_version,
-                "device": API.TelegramDesktop.device_model,
+                "app_id": api_params.api_id,
+                "app_hash": api_params.api_hash,
+                "sdk": api_params.system_version,
+                "app_version": api_params.app_version,
+                "device": api_params.device_model,
                 "lang_pack": "tdesktop",
-                "system_lang_pack": API.TelegramDesktop.system_lang_code,
-                "lang_code": API.TelegramDesktop.lang_code,
+                "system_lang_pack": api_params.system_lang_code,
+                "lang_code": api_params.lang_code,
                 "twoFA": two_fa_password,
                 "user_id": me.id,
                 "first_name": me.first_name,
@@ -652,7 +1266,7 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                     f"🎉 <b>Готово!</b> Архив <code>tdata</code> для номера <code>+{clean_phone}</code>.\n\n"
                     "Чтобы создать еще один, нажмите кнопку ниже:"
                 ),
-                reply_markup=get_format_keyboard()
+                reply_markup=get_format_keyboard(),
             )
 
         elif chosen_format == "session":
@@ -668,7 +1282,7 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                     f"🎉 <b>Готово!</b> Файлы <code>.session</code> и <code>.json</code> для номера <code>+{clean_phone}</code>.\n\n"
                     "Чтобы создать еще один, нажмите кнопку ниже:"
                 ),
-                reply_markup=get_format_keyboard()
+                reply_markup=get_format_keyboard(),
             )
 
         elif chosen_format == "both":
@@ -683,7 +1297,7 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
                         f"<code>{clean_phone}.session</code> и <code>{clean_phone}.json</code>.\n\n"
                         "Чтобы создать еще один, нажмите кнопку ниже:"
                     ),
-                    reply_markup=get_format_keyboard()
+                    reply_markup=get_format_keyboard(),
                 )
             finally:
                 if os.path.exists(zip_path):
@@ -694,9 +1308,9 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
     except Exception as e:
         logger.error(f"Ошибка генерации файлов для {user_id}: {e}")
         await status_msg.edit_text(
-            f"❌ Ошибка при создании файлов: <code>{e}</code>\n\n"
+            f"❌ Ошибка при создании файлов: <code>{html.escape(str(e))}</code>\n\n"
             "Попробуйте начать заново:",
-            reply_markup=get_format_keyboard()
+            reply_markup=get_format_keyboard(),
         )
     finally:
         await cleanup_session(user_id)
@@ -706,31 +1320,83 @@ async def generate_and_send_files(message: Message, state: FSMContext, status_ms
 # --- ОБРАБОТКА ВСЕХ ОСТАЛЬНЫХ СООБЩЕНИЙ ---
 
 
-@router.message()
-async def fallback_handler(message: Message):
+@router.message(StateFilter(None, AuthStates.choosing_format))
+async def fallback_handler(message: Message, state: FSMContext):
     if not message.from_user:
         return
-    if not is_user_allowed(message.from_user.id, message.from_user.username):
-        await message.answer(
-            "⛔️ <b>Доступ запрещен.</b>\n\n"
-            f"Обратитесь к {ADMIN_CONTACT} для активации доступа.\n"
-            f"Ваш ID: <code>{message.from_user.id}</code>"
-        )
+    status, record = get_user_access_status(
+        message.from_user.id, message.from_user.username
+    )
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_message(message, status, record)
     else:
+        await enter_menu_mode(state)
         await message.answer(
             "ℹ️ Чтобы выбрать формат и начать работу, нажмите кнопку ниже:",
-            reply_markup=get_format_keyboard()
+            reply_markup=get_format_keyboard(),
         )
+
+
+# --- ФОНОВАЯ ПРОВЕРКА ИСТЕЧЕНИЯ ЛИЦЕНЗИЙ ---
+
+
+async def license_expiration_watcher(bot: Bot) -> None:
+    """Периодически проверяет истекшие лицензии и отправляет напоминание пользователям."""
+    while True:
+        try:
+            now = time.time()
+            changed = False
+
+            for rec in list(licenses_db):
+                uid = rec.get("user_id")
+                if (
+                    uid is not None
+                    and rec["expires_at"] <= now
+                    and not rec.get("notified_expired", False)
+                ):
+                    try:
+                        await bot.send_message(
+                            chat_id=uid,
+                            text=build_expired_text(uid, rec),
+                        )
+                    except (TelegramForbiddenError, TelegramBadRequest) as e:
+                        logger.info(f"Не удалось отправить уведомление об истечении лицензии {uid}: {e}")
+                    except Exception as e:
+                        logger.warning(f"Ошибка уведомления {uid} об истечении лицензии: {e}")
+
+                    rec["notified_expired"] = True
+                    changed = True
+
+            if changed:
+                save_licenses_db()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Ошибка в фоновой проверке лицензий: {e}")
+
+        await asyncio.sleep(60)
 
 
 async def main():
+    load_licenses_db()
+
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
 
+    watcher_task = asyncio.create_task(license_expiration_watcher(bot))
+
     logger.info("Бот запущен и готов к работе...")
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        watcher_task.cancel()
+        try:
+            await watcher_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":
