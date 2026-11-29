@@ -73,6 +73,10 @@ licenses_db: List[Dict[str, Any]] = []
 # {user_id: {"client": client, "temp_dir": path, "phone": phone, "format": str, "2fa": Optional[str], "api": ...}}
 active_sessions: Dict[int, Dict[str, Any]] = {}
 
+# Временное хранилище конвертера файлов:
+# {user_id: {"temp_dir": str, "session_path": Optional[str], "json_path": Optional[str], ...}}
+convert_sessions: Dict[int, Dict[str, Any]] = {}
+
 router = Router()
 
 
@@ -81,6 +85,13 @@ class AuthStates(StatesGroup):
     waiting_for_phone = State()
     waiting_for_code = State()
     waiting_for_password = State()
+
+
+class ConvertStates(StatesGroup):
+    choosing_direction = State()
+    waiting_for_session_files = State()
+    waiting_for_tdata_zip = State()
+    choosing_tdata_account = State()
 
 
 class AdminStates(StatesGroup):
@@ -532,6 +543,50 @@ def get_format_keyboard() -> InlineKeyboardMarkup:
                     text="📦 Оба формата сразу", callback_data="fmt_both"
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Конвертер файлов", callback_data="open_converter"
+                )
+            ],
+        ]
+    )
+
+
+def get_converter_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=".session + .json ➤ TData", callback_data="conv_session_to_tdata"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="TData ➤ .session + .json", callback_data="conv_tdata_to_session"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад в главное меню", callback_data="cancel_action"
+                )
+            ],
+        ]
+    )
+
+
+def get_session_only_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="▶️ Конвертировать без .json", callback_data="conv_run_session_only"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить и начать заново", callback_data="cancel_action"
+                )
+            ],
         ]
     )
 
@@ -551,6 +606,18 @@ def get_cancel_keyboard() -> InlineKeyboardMarkup:
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 
 
+async def cleanup_convert_session(user_id: int):
+    """Удаляет временные файлы конвертера для пользователя."""
+    conv_data = convert_sessions.pop(user_id, None)
+    if conv_data:
+        temp_dir = conv_data.get("temp_dir")
+        if temp_dir and os.path.exists(temp_dir):
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception as e:
+                logger.warning(f"Ошибка при удалении временной папки конвертера {temp_dir}: {e}")
+
+
 async def cleanup_session(user_id: int):
     """Закрывает соединение клиента и удаляет временные файлы пользователя."""
     session_data = active_sessions.pop(user_id, None)
@@ -567,6 +634,7 @@ async def cleanup_session(user_id: int):
                 shutil.rmtree(temp_dir, ignore_errors=True)
             except Exception as e:
                 logger.warning(f"Ошибка при удалении папки {temp_dir}: {e}")
+    await cleanup_convert_session(user_id)
 
 
 async def enter_menu_mode(state: FSMContext):
@@ -964,6 +1032,753 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
         await callback.message.edit_text(text, reply_markup=get_cancel_keyboard())
 
     await callback.answer()
+
+
+# --- КОНВЕРТЕР ФАЙЛОВ (.session + .json <-> TData) ---
+
+
+def safe_extract_zip(zip_path: str, dest_dir: str, max_total_size: int = 200 * 1024 * 1024) -> None:
+    """Безопасно распаковывает .zip архив, защищая от Zip Slip и слишком больших файлов."""
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_abs = os.path.abspath(dest_dir)
+    total_size = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            normalized_name = info.filename.replace("\\", "/").lstrip("/")
+            if not normalized_name or normalized_name.startswith("__MACOSX/"):
+                continue
+
+            parts = [p for p in normalized_name.split("/") if p]
+            if not parts or ".." in parts:
+                continue
+
+            target_path = os.path.abspath(os.path.join(dest_abs, *parts))
+            if os.path.commonpath([dest_abs, target_path]) != dest_abs:
+                continue
+
+            if info.is_dir():
+                os.makedirs(target_path, exist_ok=True)
+                continue
+
+            total_size += info.file_size
+            if total_size > max_total_size:
+                raise ValueError("Размер распакованного архива превышает допустимый лимит.")
+
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+
+def find_tdata_directory(root_dir: str) -> Optional[str]:
+    """Находит папку tdata (или каталог с key_datas) внутри распакованного архива."""
+    tdata_candidates: List[Tuple[int, str]] = []
+    key_candidates: List[Tuple[int, str]] = []
+
+    for current_root, dirs, files in os.walk(root_dir):
+        depth = os.path.relpath(current_root, root_dir).count(os.sep)
+        folder_name = os.path.basename(current_root).lower()
+        lower_files = {f.lower() for f in files}
+
+        if folder_name == "tdata":
+            tdata_candidates.append((depth, current_root))
+        if "key_datas" in lower_files or "key_data" in lower_files:
+            key_candidates.append((depth, current_root))
+
+    if tdata_candidates:
+        tdata_candidates.sort(key=lambda x: x[0])
+        return tdata_candidates[0][1]
+    if key_candidates:
+        key_candidates.sort(key=lambda x: x[0])
+        return key_candidates[0][1]
+    return None
+
+
+def build_api_from_json(json_data: Optional[Dict[str, Any]]):
+    """Создаёт параметры API TelegramDesktop на основе .json (если он предоставлен)."""
+    api_params = API.TelegramDesktop.Generate()
+    if not json_data:
+        return api_params
+
+    app_id = json_data.get("app_id") or json_data.get("api_id")
+    app_hash = json_data.get("app_hash") or json_data.get("api_hash")
+    if app_id and app_hash:
+        try:
+            api_params.api_id = int(app_id)
+            api_params.api_hash = str(app_hash)
+        except (TypeError, ValueError):
+            pass
+
+    if json_data.get("device"):
+        api_params.device_model = str(json_data["device"])
+    if json_data.get("sdk"):
+        api_params.system_version = str(json_data["sdk"])
+    if json_data.get("app_version"):
+        api_params.app_version = str(json_data["app_version"])
+    if json_data.get("lang_code"):
+        api_params.lang_code = str(json_data["lang_code"])
+    if json_data.get("system_lang_pack"):
+        api_params.system_lang_code = str(json_data["system_lang_pack"])
+
+    return api_params
+
+
+async def convert_session_pair_to_tdata(
+    session_path: str, json_path: Optional[str], work_dir: str
+) -> Tuple[str, str]:
+    """
+    Конвертирует .session (+ опциональный .json) в архив tdata.zip.
+    Возвращает (zip_path, base_label).
+    """
+    json_data: Optional[Dict[str, Any]] = None
+    if json_path and os.path.exists(json_path):
+        with open(json_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                json_data = loaded
+
+    api_params = build_api_from_json(json_data)
+    session_base = os.path.splitext(session_path)[0]
+    base_name = os.path.basename(session_base)
+
+    client = TelegramClient(session_base, api=api_params)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise ValueError("Сессия не авторизована или аннулирована Telegram.")
+
+        try:
+            me = await client.get_me()
+            if me and getattr(me, "phone", None):
+                base_name = str(me.phone).lstrip("+")
+        except Exception:
+            pass
+
+        out_dir = os.path.join(work_dir, f"out_{base_name}_{int(time.time())}")
+        os.makedirs(out_dir, exist_ok=True)
+        tdata_dir = os.path.join(out_dir, "tdata")
+
+        tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
+        tdesk.SaveTData(tdata_dir)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+    archive_base = os.path.join(work_dir, f"{base_name}_tdata")
+    zip_path = shutil.make_archive(archive_base, "zip", root_dir=out_dir, base_dir="tdata")
+    return zip_path, base_name
+
+
+async def convert_single_tdata_account(
+    acc: Any, acc_index: int, work_dir: str
+) -> Tuple[str, str, str]:
+    """
+    Конвертирует один аккаунт из TDesktop в пару .session + .json.
+    Возвращает (session_file_path, json_file_path, display_label).
+    """
+    tmp_base = os.path.join(work_dir, f"acc_{acc_index}_{int(time.time())}")
+    client: Optional[TelegramClient] = None
+
+    phone_str: Optional[str] = None
+    user_id = getattr(acc, "UserId", None)
+    first_name = None
+    last_name = None
+    username = None
+    register_time = None
+
+    api_obj = getattr(acc, "api", None) or API.TelegramDesktop
+
+    try:
+        client = await TelegramClient.FromTDesktop(
+            acc, session=tmp_base, flag=UseCurrentSession
+        )
+        await client.connect()
+        if await client.is_user_authorized():
+            me = await client.get_me()
+            if me:
+                user_id = me.id
+                first_name = me.first_name
+                last_name = me.last_name
+                username = me.username
+                phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
+                register_time = (
+                    int(me.date.timestamp()) if getattr(me, "date", None) else None
+                )
+    finally:
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    file_label = phone_str or (str(user_id) if user_id else f"account_{acc_index + 1}")
+    raw_session_file = f"{tmp_base}.session"
+    if not os.path.exists(raw_session_file):
+        raise ValueError("Не удалось сформировать файл .session из выбранного аккаунта TData.")
+
+    final_session_file = os.path.join(work_dir, f"{file_label}.session")
+    if os.path.abspath(raw_session_file) != os.path.abspath(final_session_file):
+        if os.path.exists(final_session_file):
+            final_session_file = os.path.join(work_dir, f"{file_label}_{acc_index + 1}.session")
+        shutil.move(raw_session_file, final_session_file)
+
+    final_base = os.path.splitext(os.path.basename(final_session_file))[0]
+    json_data = {
+        "session_file": final_base,
+        "phone": phone_str,
+        "register_time": register_time,
+        "app_id": getattr(api_obj, "api_id", API.TelegramDesktop.api_id),
+        "app_hash": getattr(api_obj, "api_hash", API.TelegramDesktop.api_hash),
+        "sdk": getattr(api_obj, "system_version", API.TelegramDesktop.system_version),
+        "app_version": getattr(api_obj, "app_version", API.TelegramDesktop.app_version),
+        "device": getattr(api_obj, "device_model", API.TelegramDesktop.device_model),
+        "lang_pack": getattr(api_obj, "lang_pack", "tdesktop"),
+        "system_lang_pack": getattr(
+            api_obj, "system_lang_code", API.TelegramDesktop.system_lang_code
+        ),
+        "lang_code": getattr(api_obj, "lang_code", API.TelegramDesktop.lang_code),
+        "twoFA": None,
+        "user_id": user_id,
+        "first_name": first_name,
+        "last_name": last_name,
+        "username": username,
+        "proxy": None,
+    }
+
+    final_json_file = os.path.join(work_dir, f"{final_base}.json")
+    with open(final_json_file, "w", encoding="utf-8") as f:
+        json.dump(json_data, f, ensure_ascii=False, indent=4)
+
+    display_label = f"+{phone_str}" if phone_str else (f"ID {user_id}" if user_id else final_base)
+    return final_session_file, final_json_file, display_label
+
+
+@router.callback_query(StateFilter(AuthStates.choosing_format, ConvertStates.choosing_direction), F.data == "open_converter")
+async def process_open_converter(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    await cleanup_session(user_id)
+    await state.set_state(ConvertStates.choosing_direction)
+
+    text = (
+        "🔄 <b>Конвертер файлов</b>\n\n"
+        "Выберите направление конвертации:"
+    )
+
+    if callback.message.document:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(text, reply_markup=get_converter_keyboard())
+    else:
+        await callback.message.edit_text(text, reply_markup=get_converter_keyboard())
+
+    await callback.answer()
+
+
+@router.callback_query(
+    ConvertStates.choosing_direction,
+    F.data.in_(("conv_session_to_tdata", "conv_tdata_to_session")),
+)
+async def process_converter_direction(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    await cleanup_convert_session(user_id)
+    temp_dir = f"/tmp/conv_{user_id}_{int(time.time())}"
+    os.makedirs(temp_dir, exist_ok=True)
+
+    direction = callback.data
+    if direction == "conv_session_to_tdata":
+        convert_sessions[user_id] = {
+            "temp_dir": temp_dir,
+            "session_path": None,
+            "json_path": None,
+            "converting": False,
+            "lock": asyncio.Lock(),
+        }
+        await state.set_state(ConvertStates.waiting_for_session_files)
+        text = (
+            "🔄 <b>Конвертация: .session + .json ➤ TData</b>\n\n"
+            "Отправьте файлы <code>.session</code> и <code>.json</code> (можно двумя сообщениями, альбомом или одним <code>.zip</code> архивом):"
+        )
+    else:
+        convert_sessions[user_id] = {
+            "temp_dir": temp_dir,
+            "tdata_dir": None,
+            "accounts": [],
+            "lock": asyncio.Lock(),
+        }
+        await state.set_state(ConvertStates.waiting_for_tdata_zip)
+        text = (
+            "🔄 <b>Конвертация: TData ➤ .session + .json</b>\n\n"
+            "Отправьте <code>.zip</code> архив с папкой <code>tdata</code>:"
+        )
+
+    await callback.message.edit_text(text, reply_markup=get_cancel_keyboard())
+    await callback.answer()
+
+
+async def run_session_to_tdata_conversion(
+    message: Message, state: FSMContext, user_id: int, session_path: str, json_path: Optional[str], work_dir: str
+) -> None:
+    wait_msg = await message.answer("⏳ Конвертирую <code>.session + .json</code> в <code>TData</code>...")
+    try:
+        zip_path, base_label = await convert_session_pair_to_tdata(
+            session_path=session_path, json_path=json_path, work_dir=work_dir
+        )
+        await message.answer_document(
+            document=FSInputFile(zip_path, filename=f"{base_label}_tdata.zip"),
+            caption=(
+                f"🎉 <b>Готово!</b> Файл <code>.session</code> конвертирован в <code>TData</code> "
+                f"(<code>{html.escape(base_label)}</code>).\n\n"
+                "Выберите следующее действие:"
+            ),
+            reply_markup=get_format_keyboard(),
+        )
+        await wait_msg.delete()
+    except Exception as e:
+        logger.error(f"Ошибка конвертации .session -> TData для {user_id}: {e}")
+        await cleanup_convert_session(user_id)
+        await enter_menu_mode(state)
+        await wait_msg.edit_text(
+            f"❌ Ошибка при конвертации в <code>TData</code>: <code>{html.escape(str(e))}</code>\n\n"
+            "Выберите действие:",
+            reply_markup=get_format_keyboard(),
+        )
+        return
+    await cleanup_convert_session(user_id)
+    await enter_menu_mode(state)
+
+
+@router.message(ConvertStates.waiting_for_session_files)
+async def process_session_to_tdata_files(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
+    conv_data = convert_sessions.get(user_id)
+    if not conv_data:
+        await enter_menu_mode(state)
+        await message.answer(
+            "⚠️ Сессия конвертера истекла. Выберите действие заново:",
+            reply_markup=get_format_keyboard(),
+        )
+        return
+
+    if not message.document:
+        await message.answer(
+            "⚠️ Пожалуйста, отправьте файл <code>.session</code> и <code>.json</code> (или <code>.zip</code> архив).",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    doc = message.document
+    filename = os.path.basename(doc.file_name or "file")
+    lower_name = filename.lower()
+
+    if not (lower_name.endswith(".session") or lower_name.endswith(".json") or lower_name.endswith(".zip")):
+        await message.answer(
+            "⚠️ Неподдерживаемый файл. Нужны файлы формата <code>.session</code>, <code>.json</code> или <code>.zip</code>.",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    async with conv_data["lock"]:
+        if conv_data.get("converting"):
+            return
+
+        temp_dir = conv_data["temp_dir"]
+        dest_path = os.path.join(temp_dir, filename)
+        await message.bot.download(doc, destination=dest_path)
+
+        if lower_name.endswith(".zip"):
+            conv_data["converting"] = True
+            extract_dir = os.path.join(temp_dir, "extracted_session")
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            try:
+                safe_extract_zip(dest_path, extract_dir)
+                found_sessions: List[str] = []
+                all_jsons: Dict[str, str] = {}
+                for r_dir, _, files in os.walk(extract_dir):
+                    for f in files:
+                        full = os.path.join(r_dir, f)
+                        if f.lower().endswith(".session"):
+                            found_sessions.append(full)
+                        elif f.lower().endswith(".json"):
+                            all_jsons[os.path.splitext(f)[0].lower()] = full
+
+                if not found_sessions:
+                    conv_data["converting"] = False
+                    await message.answer(
+                        "❌ Внутри <code>.zip</code> архива не найден файл <code>.session</code>.",
+                        reply_markup=get_cancel_keyboard(),
+                    )
+                    return
+
+                chosen_session = found_sessions[0]
+                stem = os.path.splitext(os.path.basename(chosen_session))[0].lower()
+                chosen_json = all_jsons.get(stem) or (next(iter(all_jsons.values())) if len(all_jsons) == 1 else None)
+            except Exception as e:
+                conv_data["converting"] = False
+                await message.answer(
+                    f"❌ Ошибка чтения <code>.zip</code> архива: <code>{html.escape(str(e))}</code>",
+                    reply_markup=get_cancel_keyboard(),
+                )
+                return
+
+            await run_session_to_tdata_conversion(
+                message, state, user_id, chosen_session, chosen_json, temp_dir
+            )
+            return
+
+        if lower_name.endswith(".session"):
+            conv_data["session_path"] = dest_path
+        elif lower_name.endswith(".json"):
+            conv_data["json_path"] = dest_path
+
+        session_path = conv_data.get("session_path")
+        json_path = conv_data.get("json_path")
+
+        if session_path and json_path:
+            conv_data["converting"] = True
+            await run_session_to_tdata_conversion(
+                message, state, user_id, session_path, json_path, temp_dir
+            )
+            return
+
+        if session_path and not json_path:
+            await message.answer(
+                f"📄 Получен файл <code>{html.escape(filename)}</code>.\n"
+                "Теперь отправьте соответствующий <code>.json</code> файл (или нажмите кнопку ниже, чтобы конвертировать без <code>.json</code>):",
+                reply_markup=get_session_only_keyboard(),
+            )
+        elif json_path and not session_path:
+            await message.answer(
+                f"📄 Получен файл <code>{html.escape(filename)}</code>.\n"
+                "Теперь отправьте соответствующий файл <code>.session</code>:",
+                reply_markup=get_cancel_keyboard(),
+            )
+
+
+@router.callback_query(ConvertStates.waiting_for_session_files, F.data == "conv_run_session_only")
+async def process_session_only_callback(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    conv_data = convert_sessions.get(user_id)
+    if not conv_data or not conv_data.get("session_path"):
+        await callback.answer("⚠️ Сначала отправьте .session файл.", show_alert=True)
+        return
+
+    async with conv_data["lock"]:
+        if conv_data.get("converting"):
+            await callback.answer("⏳ Конвертация уже выполняется...")
+            return
+        conv_data["converting"] = True
+
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    await run_session_to_tdata_conversion(
+        callback.message,
+        state,
+        user_id,
+        conv_data["session_path"],
+        conv_data.get("json_path"),
+        conv_data["temp_dir"],
+    )
+
+
+async def send_converted_tdata_accounts(
+    target_message: Message,
+    state: FSMContext,
+    user_id: int,
+    selected_indices: List[int],
+    accounts: List[Any],
+    work_dir: str,
+) -> None:
+    wait_msg = await target_message.answer(
+        f"⏳ Конвертирую выбранные аккаунты ({len(selected_indices)}) в <code>.session + .json</code>..."
+    )
+    converted_results: List[Tuple[str, str, str]] = []
+
+    try:
+        for idx in selected_indices:
+            res = await convert_single_tdata_account(accounts[idx], idx, work_dir)
+            converted_results.append(res)
+
+        if len(converted_results) <= 4:
+            for i, (sess_file, json_file, label) in enumerate(converted_results):
+                is_last = i == len(converted_results) - 1
+                await target_message.answer_document(
+                    document=FSInputFile(sess_file, filename=os.path.basename(sess_file))
+                )
+                caption = (
+                    f"📄 Файлы <code>.session</code> и <code>.json</code> для аккаунта <code>{html.escape(label)}</code>."
+                )
+                if is_last:
+                    caption = (
+                        f"🎉 <b>Готово!</b> Конвертация <code>TData ➤ .session + .json</code> завершена.\n"
+                        f"Последний аккаунт: <code>{html.escape(label)}</code>.\n\n"
+                        "Выберите следующее действие:"
+                    )
+                await target_message.answer_document(
+                    document=FSInputFile(json_file, filename=os.path.basename(json_file)),
+                    caption=caption,
+                    reply_markup=get_format_keyboard() if is_last else None,
+                )
+        else:
+            pack_dir = os.path.join(work_dir, "sessions_pack")
+            os.makedirs(pack_dir, exist_ok=True)
+            for sess_file, json_file, _ in converted_results:
+                shutil.copy2(sess_file, os.path.join(pack_dir, os.path.basename(sess_file)))
+                shutil.copy2(json_file, os.path.join(pack_dir, os.path.basename(json_file)))
+            zip_path = shutil.make_archive(
+                os.path.join(work_dir, "converted_sessions"), "zip", root_dir=pack_dir
+            )
+            await target_message.answer_document(
+                document=FSInputFile(zip_path, filename="converted_sessions.zip"),
+                caption=(
+                    f"🎉 <b>Готово!</b> Конвертировано аккаунтов: <b>{len(converted_results)}</b>.\n\n"
+                    "Выберите следующее действие:"
+                ),
+                reply_markup=get_format_keyboard(),
+            )
+
+        await wait_msg.delete()
+    except Exception as e:
+        logger.error(f"Ошибка конвертации TData -> .session + .json для {user_id}: {e}")
+        await wait_msg.edit_text(
+            f"❌ Ошибка при конвертации <code>TData</code>: <code>{html.escape(str(e))}</code>\n\n"
+            "Выберите действие:",
+            reply_markup=get_format_keyboard(),
+        )
+    finally:
+        await cleanup_convert_session(user_id)
+        await enter_menu_mode(state)
+
+
+@router.message(ConvertStates.waiting_for_tdata_zip)
+async def process_tdata_to_session_zip(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
+    conv_data = convert_sessions.get(user_id)
+    if not conv_data:
+        await enter_menu_mode(state)
+        await message.answer(
+            "⚠️ Сессия конвертера истекла. Выберите действие заново:",
+            reply_markup=get_format_keyboard(),
+        )
+        return
+
+    if not message.document or not (message.document.file_name or "").lower().endswith(".zip"):
+        await message.answer(
+            "⚠️ Пожалуйста, отправьте <code>.zip</code> архив с папкой <code>tdata</code>.",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    wait_msg = await message.answer("⏳ Распаковываю и проверяю <code>TData</code>...")
+    temp_dir = conv_data["temp_dir"]
+    zip_path = os.path.join(temp_dir, "input_tdata.zip")
+    extract_dir = os.path.join(temp_dir, "extracted_tdata")
+
+    try:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        await message.bot.download(message.document, destination=zip_path)
+        safe_extract_zip(zip_path, extract_dir)
+
+        tdata_dir = find_tdata_directory(extract_dir)
+        if not tdata_dir:
+            await wait_msg.edit_text(
+                "❌ Внутри архива не найдена папка <code>tdata</code> (или файл <code>key_datas</code>).\n"
+                "Проверьте архив и отправьте его снова:",
+                reply_markup=get_cancel_keyboard(),
+            )
+            return
+
+        tdesk = TDesktop(tdata_dir)
+        if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
+            await wait_msg.edit_text(
+                "❌ Не удалось загрузить аккаунты из <code>TData</code> (возможно, архив поврежден или защищен локальным паролем).",
+                reply_markup=get_cancel_keyboard(),
+            )
+            return
+
+        accounts = list(tdesk.accounts)
+        conv_data["tdata_dir"] = tdata_dir
+        conv_data["accounts"] = accounts
+
+        if len(accounts) == 1:
+            await wait_msg.delete()
+            await send_converted_tdata_accounts(
+                message, state, user_id, [0], accounts, temp_dir
+            )
+            return
+
+        # 2 или больше аккаунтов: уточняем детали (если возможно) и предлагаем выбор кнопками + "Оба"
+        buttons: List[List[InlineKeyboardButton]] = []
+        account_lines: List[str] = []
+
+        for idx, acc in enumerate(accounts):
+            acc_uid = getattr(acc, "UserId", None)
+            label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
+
+            # Пробуем быстро получить номер телефона / username для понятных кнопок
+            probe_client: Optional[TelegramClient] = None
+            probe_session = os.path.join(temp_dir, f"probe_{idx}")
+            try:
+                probe_client = await TelegramClient.FromTDesktop(
+                    acc, session=probe_session, flag=UseCurrentSession
+                )
+                await probe_client.connect()
+                if await probe_client.is_user_authorized():
+                    me = await probe_client.get_me()
+                    if me:
+                        phone = f"+{str(me.phone).lstrip('+')}" if getattr(me, "phone", None) else None
+                        uname = f"@{me.username}" if getattr(me, "username", None) else None
+                        parts = [p for p in (phone, uname) if p]
+                        if parts:
+                            label = " | ".join(parts)
+                        elif getattr(me, "id", None):
+                            label = f"Аккаунт {idx + 1} (ID: {me.id})"
+            except Exception:
+                pass
+            finally:
+                if probe_client is not None:
+                    try:
+                        await probe_client.disconnect()
+                    except Exception:
+                        pass
+                for ext in (".session", ".session-journal"):
+                    if os.path.exists(probe_session + ext):
+                        try:
+                            os.remove(probe_session + ext)
+                        except Exception:
+                            pass
+
+            account_lines.append(f"• <b>{idx + 1}.</b> {html.escape(label)}")
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"👤 {label}",
+                        callback_data=f"conv_acc_{idx}",
+                    )
+                ]
+            )
+
+        all_btn_text = "📦 Оба" if len(accounts) == 2 else f"📦 Все ({len(accounts)})"
+        buttons.append([InlineKeyboardButton(text=all_btn_text, callback_data="conv_acc_all")])
+        buttons.append([InlineKeyboardButton(text="❌ Отменить и начать заново", callback_data="cancel_action")])
+
+        await state.set_state(ConvertStates.choosing_tdata_account)
+        await wait_msg.edit_text(
+            f"👥 <b>В загруженном TData найдено аккаунтов: {len(accounts)}</b>\n\n"
+            + "\n".join(account_lines)
+            + "\n\nВыберите, какой аккаунт конвертировать в <code>.session + .json</code>:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+
+    except zipfile.BadZipFile:
+        await wait_msg.edit_text(
+            "❌ Файл поврежден или не является <code>.zip</code> архивом. Попробуйте снова:",
+            reply_markup=get_cancel_keyboard(),
+        )
+    except Exception as e:
+        logger.error(f"Ошибка разбора TData для {user_id}: {e}")
+        await wait_msg.edit_text(
+            f"❌ Ошибка при чтении <code>TData</code>: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_cancel_keyboard(),
+        )
+
+
+@router.callback_query(ConvertStates.choosing_tdata_account, F.data.startswith("conv_acc_"))
+async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    conv_data = convert_sessions.get(user_id)
+    if not conv_data or not conv_data.get("accounts"):
+        await cleanup_convert_session(user_id)
+        await enter_menu_mode(state)
+        await callback.answer("⚠️ Данные TData устарели.", show_alert=True)
+        await callback.message.edit_text(
+            "⚠️ Данные TData устарели. Выберите действие:",
+            reply_markup=get_format_keyboard(),
+        )
+        return
+
+    accounts: List[Any] = conv_data["accounts"]
+    choice = callback.data.replace("conv_acc_", "")
+
+    if choice == "all":
+        selected_indices = list(range(len(accounts)))
+    elif choice.isdigit() and 0 <= int(choice) < len(accounts):
+        selected_indices = [int(choice)]
+    else:
+        await callback.answer("⚠️ Некорректный выбор.", show_alert=True)
+        return
+
+    await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+    await send_converted_tdata_accounts(
+        callback.message, state, user_id, selected_indices, accounts, conv_data["temp_dir"]
+    )
 
 
 # --- ВСПОМОГАТЕЛЬНАЯ ЛОГИКА ДЛЯ КОДА ---
