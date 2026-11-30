@@ -66,33 +66,16 @@ if not BOT_TOKEN or not OWNER_ID:
     logger.critical("Не заданы переменные окружения BOT_TOKEN или OWNER_ID!")
     sys.exit(1)
 
-# Хранилище лицензий: список словарей вида:
-# {
-#   "user_id": Optional[int],
-#   "username": Optional[str],          # в нижнем регистре, без @
-#   "granted_at": float,                # Unix timestamp выдачи/последнего продления
-#   "expires_at": Optional[float],      # Unix timestamp окончания безлимитной подписки (None если только лимитные конвертации)
-#   "duration_label": str,              # Например, "1m", "9m"
-#   "notified_expired": bool,           # Отправлялось ли уведомление об истечении подписки
-#   "quota_remaining": int,             # Остаток лимитных конвертаций
-#   "quota_expires_at": Optional[float],# Срок сгорания лимитных конвертаций (None = бессрочно)
-#   "quota_duration_label": str,        # Например, "2h", "3d"
-#   "notified_quota_expired": bool,     # Отправлялось ли уведомление о сгорании конвертаций по времени
-#   "notified_quota_exhausted": bool,   # Отправлялось ли уведомление о полном исчерпании конвертаций
-#   "ever_had_quota": bool,             # Были ли когда-либо выданы лимитные конвертации
-#   "converted_count": int,             # Сколько всего файлов/аккаунтов сконвертировано пользователем
-# }
+# Хранилище лицензий
 licenses_db: List[Dict[str, Any]] = []
 
-# Хранилище тикетов поддержки:
+# Хранилище тикетов поддержки
 tickets_db: Dict[str, Any] = {"next_id": 1, "tickets": []}
 
 # Временное хранилище активных клиентов Telethon:
-# {user_id: {"client": client, "temp_dir": path, "phone": phone, "format": str, "2fa": Optional[str], "api": ...}}
 active_sessions: Dict[int, Dict[str, Any]] = {}
 
 # Временное хранилище конвертера файлов:
-# {user_id: {"temp_dir": str, "session_path": Optional[str], "json_path": Optional[str], ...}}
 convert_sessions: Dict[int, Dict[str, Any]] = {}
 
 router = Router()
@@ -407,7 +390,6 @@ def bind_user_identity(
     changed = False
     clean_uname = username.lstrip("@").lower() if username else None
 
-    # Если у пользователя была отдельная запись по user_id, объединяем с найденной по username
     if record.get("user_id") is None:
         existing_by_id = find_license_record(user_id=user_id, username=None)
         if existing_by_id and existing_by_id is not record:
@@ -451,15 +433,7 @@ def bind_user_identity(
 def get_user_access_status(
     user_id: int, username: Optional[str]
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """
-    Проверяет статус доступа пользователя:
-    - "owner"           — владелец бота
-    - "active"          — есть активная подписка или активные лимитные конвертации
-    - "quota_expired"   — неиспользованные лимитные конвертации сгорели по времени
-    - "quota_exhausted" — все выданные лимитные конвертации использованы (0 осталось)
-    - "expired"         — временная подписка истекла
-    - "none"            — лицензии никогда не было
-    """
+    """Проверяет статус доступа пользователя."""
     if user_id == OWNER_ID:
         return "owner", None
 
@@ -657,9 +631,7 @@ def record_user_conversion(
 
 def create_database_zip() -> Tuple[str, int, int, int]:
     """
-    Создаёт .zip архив с локальной базой данных (licenses.json) и текстовым отчётом
-    (licenses_report.txt) с остатком времени, лимитом и числом конвертаций каждого пользователя.
-    Возвращает (zip_path, total, active_count, expired_count).
+    Создаёт .zip архив с локальной базой данных (licenses.json) и текстовым отчётом (licenses_report.txt).
     """
     now = time.time()
     payload = build_export_payload()
@@ -685,7 +657,11 @@ def create_database_zip() -> Tuple[str, int, int, int]:
             q_rem = rec.get("quota_remaining", 0)
             q_exp = rec.get("quota_expires_at_utc") or "бессрочно"
             conv_cnt = rec.get("converted_count", 0)
-            sub_info = f"Подписка: {rec['remaining_human']} (до {rec['expires_at_utc']})" if rec.get("expires_at") else "Подписка: нет"
+            sub_info = (
+                f"Подписка: {rec['remaining_human']} (до {rec['expires_at_utc']})"
+                if rec.get("expires_at")
+                else "Подписка: нет"
+            )
             report_lines.append(
                 f"{i}. ID: {uid_str} | Username: {uname_str} | Статус: {status_str} | "
                 f"{sub_info} | Лимит: {q_rem} шт. ({q_exp}) | Сконвертировано: {conv_cnt} шт."
@@ -705,9 +681,8 @@ def create_database_zip() -> Tuple[str, int, int, int]:
 
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
-    Извлекает licenses.json (и при наличии tickets.json) из загруженного .zip архива,
-    проверяет данные и заменяет текущую локальную базу данных.
-    Возвращает (total, active_count, expired_count).
+    Извлекает licenses.json (и при наличии tickets.json) из загруженного .zip архива
+    и заменяет локальную базу данных.
     """
     global licenses_db, tickets_db
 
@@ -1206,7 +1181,7 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔄 Повторить через другой клиент", callback_data="switch_api_send_code"
+                    text="🔄 Повторить SMS через другой клиент", callback_data="switch_api_send_code"
                 )
             ]
         )
@@ -1227,57 +1202,125 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+# --- ПРОКСИ, ПРОФИЛИ API, ТЕЛЕФОНЫ И QR-КОД ---
 
 
-async def cleanup_convert_session(user_id: int):
-    """Удаляет временные файлы конвертера для пользователя."""
-    conv_data = convert_sessions.pop(user_id, None)
-    if conv_data:
-        temp_dir = conv_data.get("temp_dir")
-        if temp_dir and os.path.exists(temp_dir):
-            try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            except Exception as e:
-                logger.warning(f"Ошибка при удалении временной папки конвертера {temp_dir}: {e}")
+def get_telethon_proxy() -> Optional[Dict[str, Any]]:
+    """Парсит PROXY_URL (если задан) в словарь настроек прокси для Telethon."""
+    if not PROXY_URL:
+        return None
+    try:
+        parsed = urlparse(PROXY_URL if "://" in PROXY_URL else f"socks5://{PROXY_URL}")
+        scheme = (parsed.scheme or "socks5").lower()
+        if scheme in ("socks5", "socks5h"):
+            ptype = "socks5"
+        elif scheme in ("socks4", "socks4a"):
+            ptype = "socks4"
+        elif scheme in ("http", "https"):
+            ptype = "http"
+        else:
+            ptype = "socks5"
+
+        if not parsed.hostname or not parsed.port:
+            return None
+
+        proxy_dict: Dict[str, Any] = {
+            "proxy_type": ptype,
+            "addr": parsed.hostname,
+            "port": parsed.port,
+            "rdns": True,
+        }
+        if parsed.username:
+            proxy_dict["username"] = parsed.username
+        if parsed.password:
+            proxy_dict["password"] = parsed.password
+        return proxy_dict
+    except Exception as e:
+        logger.warning(f"Некорректный PROXY_URL '{PROXY_URL}': {e}")
+        return None
 
 
-async def cleanup_session(user_id: int):
-    """Закрывает соединение клиента, останавливает фоновую задачу QR и удаляет временные файлы."""
-    session_data = active_sessions.pop(user_id, None)
-    if session_data:
-        qr_task = session_data.get("qr_task")
-        if qr_task and not qr_task.done() and qr_task is not asyncio.current_task():
-            qr_task.cancel()
-        client: TelegramClient = session_data.get("client")
-        temp_dir: str = session_data.get("temp_dir")
-        if client:
-            try:
-                await client.disconnect()
-            except Exception as e:
-                logger.warning(f"Ошибка при отключении клиента {user_id}: {e}")
-        if temp_dir and os.path.exists(temp_dir):
-            try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            except Exception as e:
-                logger.warning(f"Ошибка при удалении папки {temp_dir}: {e}")
-    await cleanup_convert_session(user_id)
+def create_api_profile(profile_name: str = "desktop") -> Tuple[str, Any]:
+    """Создает параметры клиента opentele API для указанного профиля."""
+    name = profile_name.lower()
+    if name == "ios" and hasattr(API, "TelegramIOS"):
+        return "ios", API.TelegramIOS.Generate()
+    if name == "macos" and hasattr(API, "TelegramMacOS"):
+        return "macos", API.TelegramMacOS.Generate()
+    if name == "android" and hasattr(API, "TelegramAndroid"):
+        return "android", API.TelegramAndroid.Generate()
+    return "desktop", API.TelegramDesktop.Generate()
 
 
-async def enter_menu_mode(state: FSMContext):
-    """Возвращает пользователя в режим выбора формата (активирует кнопки fmt_)."""
-    await state.set_state(AuthStates.choosing_format)
+def normalize_phone(raw_phone: str) -> Optional[str]:
+    """
+    Универсальная нормализация телефонных номеров любых стран (включая +77 Казахстан, +7 РФ, +1 США и др.).
+    Возвращает номер формата '+<цифры>' или None.
+    """
+    raw = (raw_phone or "").strip()
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return None
+
+    # Если ввели 8XXXXXXXXXX (11 цифр, локальный формат СНГ без +), преобразуем 8 -> 7
+    if not raw.startswith("+") and len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    # Если ввели 00... (международный префикс), убираем 00
+    if not raw.startswith("+") and digits.startswith("00") and len(digits) > 9:
+        digits = digits[2:]
+
+    if len(digits) < 7 or len(digits) > 15:
+        return None
+
+    return f"+{digits}"
 
 
-# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ АДМИН-ПАНЕЛИ, ЛИЦЕНЗИЙ И БД ---
+def generate_qr_png_bytes(url: str) -> bytes:
+    """Генерирует PNG-изображение QR-кода в памяти."""
+    try:
+        import qrcode
+    except ImportError:
+        raise RuntimeError(
+            "Библиотека qrcode не установлена. Добавьте 'qrcode[pil]' в requirements.txt."
+        )
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=3,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def build_qr_caption(attempt: int, max_attempts: int) -> str:
+    return (
+        f"📷 <b>Вход по QR-коду</b> (обновление {attempt} из {max_attempts})\n\n"
+        "1. Откройте приложение Telegram на телефоне.\n"
+        "2. Перейдите: <b>Настройки → Устройства → Подключить устройство</b>.\n"
+        "3. Наведите камеру на этот QR-код.\n\n"
+        "<i>Если QR-код устареет, он обновится автоматически (или нажмите «🔄 Обновить QR-код»).</i>"
+    )
+
+
+# --- АДМИН-ХЕЛПЕРЫ И КОМАНДЫ (/admin, /license, /database) ---
 
 
 def parse_target_str(target: str) -> Tuple[Optional[int], Optional[str]]:
-    clean = target.strip()
-    if clean.isdigit():
-        return int(clean), None
-    uname = clean.lstrip("@").lower()
-    return None, (uname if uname else None)
+    raw = (target or "").strip()
+    if not raw:
+        return None, None
+    if raw.isdigit():
+        return int(raw), None
+    clean = raw.lstrip("@").lower()
+    if re.fullmatch(r"[a-z0-9_]{3,64}", clean):
+        return None, clean
+    return None, None
 
 
 def build_licenses_list_text() -> str:
@@ -1285,66 +1328,44 @@ def build_licenses_list_text() -> str:
         return "📋 <b>Список лицензий пуст.</b>"
 
     now = time.time()
-    lines = []
-    active_cnt = 0
-    total_converted = 0
-
-    def _sort_key(r: Dict[str, Any]) -> Tuple[int, float]:
-        act = 1 if is_record_active(r, now) else 0
-        exp_val = r.get("expires_at") or r.get("quota_expires_at") or 0.0
-        return (act, float(exp_val))
-
-    for rec in sorted(licenses_db, key=_sort_key, reverse=True):
+    lines = ["📋 <b>Список выданных лицензий и статистика:</b>\n"]
+    for idx, rec in enumerate(licenses_db, start=1):
         label = format_target_label(rec)
-        converted = int(rec.get("converted_count") or 0)
-        total_converted += converted
+        conv_cnt = int(rec.get("converted_count") or 0)
+        sub_active = has_active_subscription(rec, now)
+        quota_active = has_active_quota(rec, now)
+        exp = rec.get("expires_at")
+        q_rem = int(rec.get("quota_remaining") or 0)
+        q_exp = rec.get("quota_expires_at")
 
-        if has_active_subscription(rec, now):
-            active_cnt += 1
-            rem_sec = rec["expires_at"] - now
-            lines.append(
-                f"✅ {label} — Безлимит, осталось <b>{format_remaining(rem_sec)}</b> "
-                f"(до <code>{format_timestamp(rec['expires_at'])}</code>) | "
-                f"Сконвертировано: <b>{converted}</b>"
-            )
-        elif has_active_quota(rec, now):
-            active_cnt += 1
-            q_rem = int(rec.get("quota_remaining") or 0)
-            q_exp = rec.get("quota_expires_at")
+        status_icon = "✅" if (sub_active or quota_active) else "❌"
+        parts: List[str] = []
+        if sub_active and exp is not None:
+            parts.append(f"Безлимит: <b>{format_remaining(exp - now)}</b>")
+        elif exp is not None:
+            parts.append("Подписка истекла")
+
+        if quota_active:
             if q_exp is not None:
-                q_info = f"сгорят через <b>{format_remaining(q_exp - now)}</b>"
+                parts.append(f"Лимит: <b>{q_rem} шт.</b> (до {format_remaining(q_exp - now)})")
             else:
-                q_info = "бессрочно"
-            lines.append(
-                f"🎟 {label} — Лимит: <b>{q_rem}</b> конв. ({q_info}) | "
-                f"Сконвертировано: <b>{converted}</b>"
-            )
-        else:
-            q_exp = rec.get("quota_expires_at")
-            exp = rec.get("expires_at")
-            q_rem_val = int(rec.get("quota_remaining") or 0)
-            if rec.get("ever_had_quota") and q_exp is not None and q_exp <= now and (
-                q_rem_val > 0 or rec.get("quota_burned") or rec.get("notified_quota_expired")
-            ):
-                reason = f"конвертации сгорели <code>{format_timestamp(q_exp)}</code>"
-            elif rec.get("ever_had_quota") and q_rem_val <= 0:
-                reason = "конвертации исчерпаны (0)"
-            elif exp is not None:
-                reason = f"подписка истекла <code>{format_timestamp(exp)}</code>"
+                parts.append(f"Лимит: <b>{q_rem} шт.</b> (бессрочно)")
+        elif rec.get("ever_had_quota"):
+            if rec.get("quota_burned") or (q_exp is not None and q_exp <= now):
+                parts.append("Лимит сгорел")
             else:
-                reason = "неактивна"
-            lines.append(
-                f"⌛️ {label} — {reason} | Сконвертировано: <b>{converted}</b>"
-            )
+                parts.append("Лимит исчерпан (0 шт.)")
 
-    header = (
-        f"📋 <b>Список лицензий ({len(licenses_db)}):</b>\n"
-        f"Активных: <b>{active_cnt}</b> | Неактивных: <b>{len(licenses_db) - active_cnt}</b> | "
-        f"Всего конвертаций: <b>{total_converted}</b>\n\n"
-    )
-    text = header + "\n".join(lines)
+        access_info = " | ".join(parts) if parts else "Нет активного доступа"
+        lines.append(
+            f"{idx}. {status_icon} {label}\n"
+            f"    🔐 {access_info}\n"
+            f"    📊 Сконвертировано файлов: <b>{conv_cnt}</b>"
+        )
+
+    text = "\n".join(lines)
     if len(text) > 3900:
-        text = header + "\n".join(lines[:35]) + f"\n\n...и еще {len(lines) - 35} (полный список в /database down)"
+        text = text[:3850] + "\n\n... (список обрезан, полный отчёт в <code>/database down</code>)"
     return text
 
 
@@ -1353,19 +1374,16 @@ def grant_subscription_to_target(
 ) -> Tuple[bool, str]:
     now = time.time()
     existing = find_license_record(user_id=uid, username=uname)
-    base_ts = existing["expires_at"] if existing and has_active_subscription(existing, now) else now
+    base_ts = existing["expires_at"] if (existing and has_active_subscription(existing, now)) else now
     new_expires_at, norm_label = parse_duration(duration_arg, base_ts=base_ts)
-
     if new_expires_at is None or norm_label is None:
         return False, (
             "⚠️ Неверный формат времени.\n"
-            "Используйте число и единицу: <code>1m</code> (месяц), <code>9m</code> (9 месяцев), "
-            "<code>14d</code> (дни), <code>2w</code> (недели), <code>12h</code> (часы), <code>1y</code> (год)."
+            "Примеры: <code>1m</code> (1 мес.), <code>9m</code> (9 мес.), "
+            "<code>14d</code> (14 дн.), <code>2w</code> (2 нед.), <code>12h</code> (12 ч.)."
         )
 
     if existing:
-        was_active = has_active_subscription(existing, now)
-        existing["granted_at"] = now
         existing["expires_at"] = new_expires_at
         existing["duration_label"] = norm_label
         existing["notified_expired"] = False
@@ -1374,7 +1392,7 @@ def grant_subscription_to_target(
         if uname is not None and not existing.get("username"):
             existing["username"] = uname
         target_label = format_target_label(existing)
-        verb = "продлена" if was_active else "обновлена"
+        verb = "продлена"
     else:
         new_rec = {
             "user_id": uid,
@@ -1515,9 +1533,6 @@ def build_database_menu_text() -> str:
     )
 
 
-# --- КОМАНДЫ АДМИНИСТРАТОРА (/admin, /license, /database) ---
-
-
 @router.message(Command("admin"), StateFilter("*"))
 async def cmd_admin(message: Message, state: FSMContext):
     if not message.from_user or message.from_user.id != OWNER_ID:
@@ -1632,9 +1647,9 @@ async def cmd_license(message: Message):
             await message.answer(
                 "⚠️ Укажите положительное количество конвертаций.\n"
                 "Примеры:\n"
-                "• <code>/license amount ID_или_@username 5</code> (бессрочно)\n"
-                "• <code>/license amount ID_или_@username 5 2h</code> (на 2 часа)\n"
-                "• <code>/license amount ID_или_@username 10 3d</code> (на 3 дня)"
+                "• <code>/license amount @username 5</code>\n"
+                "• <code>/license amount @username 5 2h</code>\n"
+                "• <code>/license amount 123456789 10 3d</code>"
             )
             return
 
@@ -1651,58 +1666,55 @@ async def cmd_license(message: Message):
             save_licenses_db()
             await message.answer(f"🗑 Лицензия пользователя {label} удалена.")
         else:
-            await message.answer("ℹ️ Пользователь не найден в базе лицензий.")
+            await message.answer("⚠️ Пользователь не найден в списке лицензий.")
     else:
-        await message.answer("⚠️ Неизвестная подкоманда. Используйте add, amount, del, list или clean.")
+        await message.answer("⚠️ Неизвестное действие. Используйте add, amount, del, list или clean.")
 
 
 async def send_database_backup_to_owner(target_message: Message) -> None:
-    zip_path: Optional[str] = None
+    zip_path = ""
     try:
         zip_path, total, active_cnt, expired_cnt = create_database_zip()
-        zip_filename = os.path.basename(zip_path)
         await target_message.answer_document(
-            document=FSInputFile(zip_path, filename=zip_filename),
+            document=FSInputFile(zip_path, filename=os.path.basename(zip_path)),
             caption=(
                 "🗄 <b>Резервная копия базы данных</b>\n\n"
                 f"📦 Всего записей: <b>{total}</b>\n"
                 f"✅ Активных: <b>{active_cnt}</b>\n"
                 f"⌛️ Истекших: <b>{expired_cnt}</b>\n"
                 f"🎫 Тикетов: <b>{len(tickets_db.get('tickets', []))}</b>\n\n"
-                "Для восстановления после перезагрузки нажмите «⬆️ Загрузить базу (.zip)» или используйте <code>/database upload</code>."
+                "Для восстановления после перезагрузки нажмите «⬆️ Загрузить базу (.zip)» "
+                "или используйте <code>/database upload</code>."
             ),
             reply_markup=get_database_keyboard(),
         )
     except Exception as e:
         logger.error(f"Ошибка выгрузки базы данных: {e}")
         await target_message.answer(
-            f"❌ Ошибка при создании архива БД: <code>{html.escape(str(e))}</code>",
-            reply_markup=get_database_keyboard(),
+            f"❌ Ошибка при создании архива базы данных: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_admin_back_keyboard("admin_database", "⬅️ Назад к БД"),
         )
     finally:
         if zip_path and os.path.exists(zip_path):
             os.remove(zip_path)
 
 
-async def handle_uploaded_db_document(message: Message, state: FSMContext, document_msg: Message) -> None:
-    """Скачивает и применяет .zip архив базы данных лицензий."""
-    if not document_msg.document:
-        return
-
-    doc = document_msg.document
-    filename = doc.file_name or ""
-    if not filename.lower().endswith(".zip"):
-        await message.answer(
-            "⚠️ Пожалуйста, отправьте файл в формате <code>.zip</code>, полученный командой <code>/database down</code>.",
+async def handle_uploaded_db_document(
+    reply_target: Message, state: FSMContext, doc_message: Message
+) -> None:
+    doc = doc_message.document
+    if not doc or not (doc.file_name or "").lower().endswith(".zip"):
+        await reply_target.answer(
+            "⚠️ Пожалуйста, отправьте файл формата <code>.zip</code>, ранее выгруженный кнопкой скачивания или командой <code>/database down</code>.",
             reply_markup=get_admin_back_keyboard("admin_database", "⬅️ Назад к БД"),
         )
         return
 
-    wait_msg = await message.answer("⏳ Загружаю и проверяю базу данных...")
-    tmp_zip = os.path.join("/tmp", f"upload_db_{int(time.time())}.zip")
-
+    wait_msg = await reply_target.answer("⏳ Проверяю и загружаю базу данных...")
+    os.makedirs("/tmp", exist_ok=True)
+    tmp_zip = f"/tmp/restore_db_{int(time.time())}.zip"
     try:
-        await message.bot.download(doc, destination=tmp_zip)
+        await doc_message.bot.download(doc, destination=tmp_zip)
         total, active_cnt, expired_cnt = restore_database_from_zip(tmp_zip)
         await state.clear()
         await enter_menu_mode(state)
@@ -1942,9 +1954,7 @@ async def process_admin_lic_add_target(message: Message, state: FSMContext):
                 InlineKeyboardButton(text="9 мес.", callback_data="admin_lic_add_dur_9m"),
                 InlineKeyboardButton(text="1 год", callback_data="admin_lic_add_dur_1y"),
             ],
-            [
-                InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")
-            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")],
         ]
     )
     await message.answer(
@@ -2178,9 +2188,9 @@ async def process_admin_lic_del_pick(callback: CallbackQuery, state: FSMContext)
         save_licenses_db()
         msg_text = f"🗑 Лицензия пользователя {label} удалена."
     else:
-        msg_text = "ℹ️ Пользователь не найден в базе лицензий."
+        msg_text = "⚠️ Пользователь не найден."
     await callback.message.edit_text(msg_text, reply_markup=get_admin_panel_keyboard())
-    await callback.answer()
+    await callback.answer("Удалено" if existing else "Не найден")
 
 
 @router.message(AdminStates.waiting_lic_del_target)
@@ -2201,20 +2211,122 @@ async def process_admin_lic_del_text(message: Message, state: FSMContext):
         label = format_target_label(existing)
         licenses_db.remove(existing)
         save_licenses_db()
-        msg_text = f"🗑 Лицензия пользователя {label} удалена."
+        await message.answer(
+            f"🗑 Лицензия пользователя {label} удалена.",
+            reply_markup=get_admin_panel_keyboard(),
+        )
     else:
-        msg_text = "ℹ️ Пользователь не найден в базе лицензий."
-    await message.answer(msg_text, reply_markup=get_admin_panel_keyboard())
+        await message.answer(
+            "⚠️ Пользователь не найден в списке лицензий.",
+            reply_markup=get_admin_panel_keyboard(),
+        )
 
 
-# --- ОТМЕНА ДЕЙСТВИЯ (КНОПКА И КОМАНДА) ---
+# --- ВСПОМОГАТЕЛЬНАЯ ЛОГИКА СЕССИЙ И ОЧИСТКИ ---
+
+
+async def safe_disconnect_client(
+    client: Optional[TelegramClient], save_session: bool = False
+) -> None:
+    """Безопасно сохраняет SQLite-сессию и отключает Telethon-клиент без вечного зависания."""
+    if client is None:
+        return
+    if save_session:
+        try:
+            sess = getattr(client, "session", None)
+            if sess is not None and hasattr(sess, "save"):
+                sess.save()
+        except Exception:
+            pass
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=3.0)
+    except Exception:
+        pass
+    try:
+        sess = getattr(client, "session", None)
+        if sess is not None and hasattr(sess, "close"):
+            sess.close()
+    except Exception:
+        pass
+
+
+async def create_client_from_tdesktop(
+    acc: Any, session_path: str, timeout: float = 8.0
+) -> TelegramClient:
+    """Создаёт TelegramClient из аккаунта TDesktop с таймаутами и прокси (при наличии)."""
+    extra_kwargs: Dict[str, Any] = {
+        "session": session_path,
+        "flag": UseCurrentSession,
+        "connection_retries": 1,
+        "retry_delay": 1,
+        "request_retries": 1,
+        "timeout": timeout,
+        "flood_sleep_threshold": 0,
+    }
+    proxy = get_telethon_proxy()
+    if proxy is not None:
+        extra_kwargs["proxy"] = proxy
+    try:
+        return await asyncio.wait_for(
+            TelegramClient.FromTDesktop(acc, **extra_kwargs),
+            timeout=15.0,
+        )
+    except TypeError:
+        return await asyncio.wait_for(
+            TelegramClient.FromTDesktop(
+                acc, session=session_path, flag=UseCurrentSession
+            ),
+            timeout=15.0,
+        )
+
+
+async def enter_menu_mode(state: FSMContext) -> None:
+    await state.set_state(AuthStates.choosing_format)
+
+
+async def cleanup_convert_session(user_id: int) -> None:
+    conv_data = convert_sessions.pop(user_id, None)
+    if conv_data:
+        temp_dir = conv_data.get("temp_dir")
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+async def cleanup_session(user_id: int) -> None:
+    """Отключает клиент Telethon, останавливает QR-задачу и удаляет временные файлы."""
+    await cleanup_convert_session(user_id)
+    session_data = active_sessions.pop(user_id, None)
+    if not session_data:
+        return
+
+    qr_task = session_data.get("qr_task")
+    if qr_task and not qr_task.done():
+        qr_task.cancel()
+        try:
+            await qr_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    client: Optional[TelegramClient] = session_data.get("client")
+    await safe_disconnect_client(client, save_session=False)
+
+    temp_dir = session_data.get("temp_dir")
+    if temp_dir and os.path.exists(temp_dir):
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# --- СТАРТ, ОТМЕНА И ВЫБОР ФОРМАТА ---
 
 
 @router.callback_query(F.data == "cancel_action", StateFilter("*"))
-async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
+async def cancel_action(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user:
+        return
     user_id = callback.from_user.id
-    await state.clear()
     await cleanup_session(user_id)
+    await state.clear()
 
     status, record = get_user_access_status(user_id, callback.from_user.username)
     if status not in ("owner", "active"):
@@ -2222,27 +2334,20 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
         return
 
     await enter_menu_mode(state)
-
     cancel_text = (
-        "❌ Операция отменена, временные данные очищены.\n\n"
-        "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
-        "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
+        "❌ Действие отменено.\n\n"
+        "Выберите формат или откройте конвертер файлов:"
     )
-
-    try:
-        if callback.message:
-            if callback.message.photo or callback.message.document:
-                try:
-                    await callback.message.edit_reply_markup(reply_markup=None)
-                except Exception:
-                    pass
-                await callback.message.answer(cancel_text, reply_markup=get_format_keyboard(user_id))
-            else:
-                await callback.message.edit_text(cancel_text, reply_markup=get_format_keyboard(user_id))
-    except Exception:
-        pass  # Игнорируем ошибку, если сообщение было удалено пользователем вручную
-
-    await callback.answer("Операция отменена")
+    if callback.message:
+        if callback.message.photo or callback.message.document:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            await callback.message.answer(cancel_text, reply_markup=get_format_keyboard(user_id))
+        else:
+            await callback.message.edit_text(cancel_text, reply_markup=get_format_keyboard(user_id))
+    await callback.answer("Отменено")
 
 
 @router.message(Command("cancel"), StateFilter("*"))
@@ -2250,34 +2355,8 @@ async def cmd_cancel(message: Message, state: FSMContext):
     if not message.from_user:
         return
     user_id = message.from_user.id
-    await state.clear()
     await cleanup_session(user_id)
-
-    status, record = get_user_access_status(user_id, message.from_user.username)
-    if status in ("owner", "active"):
-        await enter_menu_mode(state)
-        await message.answer(
-            "❌ Операция отменена, временные данные очищены.\n\n"
-            "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
-            "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
-            reply_markup=get_format_keyboard(user_id),
-        )
-    elif status in ("expired", "quota_expired", "quota_exhausted"):
-        await deny_access_message(message, status, record)
-    else:
-        await message.answer("❌ Операция отменена.")
-
-
-# --- СТАРТ И ВЫБОР ФОРМАТА ---
-
-
-@router.message(CommandStart(), StateFilter("*"))
-async def cmd_start(message: Message, state: FSMContext):
-    if not message.from_user:
-        return
-    user_id = message.from_user.id
     await state.clear()
-    await cleanup_session(user_id)
 
     status, record = get_user_access_status(user_id, message.from_user.username)
     if status not in ("owner", "active"):
@@ -2285,38 +2364,57 @@ async def cmd_start(message: Message, state: FSMContext):
         return
 
     await enter_menu_mode(state)
-    license_info = ""
+    await message.answer(
+        "❌ Действие отменено.\n\nВыберите формат или откройте конвертер файлов:",
+        reply_markup=get_format_keyboard(user_id),
+    )
+
+
+@router.message(CommandStart(), StateFilter("*"))
+async def cmd_start(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    await cleanup_session(user_id)
+    await state.clear()
+
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await deny_access_message(message, status, record)
+        return
+
+    await enter_menu_mode(state)
+
+    access_hint = ""
     if status == "active" and record is not None:
         now = time.time()
-        converted = int(record.get("converted_count") or 0)
         if has_active_subscription(record, now):
-            rem = format_remaining(record["expires_at"] - now)
-            license_info = (
-                f"\n\n⏳ Ваша подписка активна ещё: <b>{rem}</b> (безлимит)\n"
-                f"📅 До: <code>{format_timestamp(record['expires_at'])}</code>\n"
-                f"📊 Сконвертировано файлов: <b>{converted}</b>"
+            access_hint = (
+                f"\n⏳ Подписка активна: <b>{format_remaining(record['expires_at'] - now)}</b> "
+                f"(до <code>{format_timestamp(record['expires_at'])}</code>)"
             )
         else:
             q_rem = int(record.get("quota_remaining") or 0)
             q_exp = record.get("quota_expires_at")
             if q_exp is not None:
-                q_line = (
-                    f"🎟 Доступно конвертаций: <b>{q_rem}</b> "
-                    f"(сгорят через <b>{format_remaining(q_exp - now)}</b>, до <code>{format_timestamp(q_exp)}</code>)"
+                access_hint = (
+                    f"\n🎟 Осталось конвертаций: <b>{q_rem} шт.</b> "
+                    f"(срок: <b>{format_remaining(q_exp - now)}</b>)"
                 )
             else:
-                q_line = f"🎟 Доступно конвертаций: <b>{q_rem}</b> (бессрочно)"
-            license_info = f"\n\n{q_line}\n📊 Сконвертировано файлов: <b>{converted}</b>"
+                access_hint = f"\n🎟 Осталось конвертаций: <b>{q_rem} шт.</b> (бессрочно)"
 
     await message.answer(
-        "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
-        "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
-        f"{license_info}",
+        "👋 <b>Добро пожаловать в генератор и конвертер сессий Telegram!</b>\n\n"
+        "Выберите нужный формат или откройте конвертер:" + access_hint,
         reply_markup=get_format_keyboard(user_id),
     )
 
 
-@router.callback_query(AuthStates.choosing_format, F.data.startswith("fmt_"))
+@router.callback_query(
+    StateFilter(None, AuthStates.choosing_format),
+    F.data.in_(("fmt_tdata", "fmt_session", "fmt_both")),
+)
 async def process_format_choice(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
         return
@@ -2328,25 +2426,24 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
         await deny_access_callback(callback, status, record)
         return
 
-    chosen_format = callback.data.replace("fmt_", "")  # tdata, session или both
-    format_names = {
-        "tdata": "📁 TDATA (Telegram Desktop)",
-        "session": "📄 .session + .json",
-        "both": "📦 Оба формата (TDATA + .session/.json)",
-    }
-
+    chosen_format = callback.data.replace("fmt_", "")
     await state.update_data(chosen_format=chosen_format)
     await state.set_state(AuthStates.waiting_for_phone)
 
+    format_names = {
+        "tdata": "📁 TDATA",
+        "session": "📄 .session + .json",
+        "both": "📦 TDATA и .session + .json",
+    }
+
     text = (
-        f"✅ Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
-        "<b>Шаг 1 из 3:</b> Отправьте номер телефона в международном формате "
-        "или войдите без SMS через QR-код.\n"
-        "<i>Пример номера: +77011234567, +380991234567 или +79991234567</i>"
+        f"Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
+        "<b>Шаг 1 из 3:</b> Введите номер телефона в международном формате "
+        "(например: <code>+77051234567</code>, <code>+79991234567</code>, <code>+14155552671</code>)\n"
+        "или нажмите кнопку ниже для <b>входа по QR-коду</b>:"
     )
 
-    # Если кнопка была нажата под сообщением с файлом (документом)
-    if callback.message.document:
+    if callback.message.photo or callback.message.document:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(text, reply_markup=get_phone_keyboard())
     else:
@@ -2358,15 +2455,15 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
 # --- КОНВЕРТЕР ФАЙЛОВ (.session + .json <-> TData) ---
 
 
-def safe_extract_zip(zip_path: str, dest_dir: str, max_total_size: int = 200 * 1024 * 1024) -> None:
-    """Безопасно распаковывает .zip архив, защищая от Zip Slip и слишком больших файлов."""
+def safe_extract_zip(zip_path: str, dest_dir: str, max_total_size: int = 300 * 1024 * 1024) -> None:
+    """Безопасно распаковывает .zip архив, защищая от Zip Slip и zip-бомб."""
     os.makedirs(dest_dir, exist_ok=True)
     dest_abs = os.path.abspath(dest_dir)
     total_size = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
-            normalized_name = info.filename.replace("\\", "/").lstrip("/")
+            normalized_name = info.filename.replace("\\", "/")
             if not normalized_name or normalized_name.startswith("__MACOSX/"):
                 continue
 
@@ -2396,7 +2493,7 @@ def find_tdata_directory(root_dir: str) -> Optional[str]:
     tdata_candidates: List[Tuple[int, str]] = []
     key_candidates: List[Tuple[int, str]] = []
 
-    for current_root, dirs, files in os.walk(root_dir):
+    for current_root, _, files in os.walk(root_dir):
         depth = os.path.relpath(current_root, root_dir).count(os.sep)
         folder_name = os.path.basename(current_root).lower()
         lower_files = {f.lower() for f in files}
@@ -2462,30 +2559,47 @@ async def convert_session_pair_to_tdata(
     session_base = os.path.splitext(session_path)[0]
     base_name = os.path.basename(session_base)
 
-    client = TelegramClient(session_base, api=api_params)
+    client = TelegramClient(
+        session_base,
+        api=api_params,
+        proxy=get_telethon_proxy(),
+        connection_retries=2,
+        retry_delay=1,
+        request_retries=1,
+        timeout=10,
+        flood_sleep_threshold=0,
+    )
     try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise ValueError("Сессия не авторизована или аннулирована Telegram.")
+        async def _convert_online() -> Tuple[str, str]:
+            nonlocal base_name
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise ValueError("Сессия не авторизована или аннулирована Telegram.")
+
+            try:
+                me = await client.get_me()
+                if me and getattr(me, "phone", None):
+                    base_name = str(me.phone).lstrip("+")
+            except Exception:
+                pass
+
+            out_dir = os.path.join(work_dir, f"out_{base_name}_{int(time.time())}")
+            os.makedirs(out_dir, exist_ok=True)
+            tdata_dir = os.path.join(out_dir, "tdata")
+
+            tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
+            tdesk.SaveTData(tdata_dir)
+            return out_dir, base_name
 
         try:
-            me = await client.get_me()
-            if me and getattr(me, "phone", None):
-                base_name = str(me.phone).lstrip("+")
-        except Exception:
-            pass
-
-        out_dir = os.path.join(work_dir, f"out_{base_name}_{int(time.time())}")
-        os.makedirs(out_dir, exist_ok=True)
-        tdata_dir = os.path.join(out_dir, "tdata")
-
-        tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
-        tdesk.SaveTData(tdata_dir)
+            out_dir, base_name = await asyncio.wait_for(_convert_online(), timeout=25.0)
+        except asyncio.TimeoutError:
+            raise ValueError(
+                "Превышено время ожидания ответа от серверов Telegram (25 сек). "
+                "Проверьте актуальность сессии или настройки PROXY_URL."
+            )
     finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await safe_disconnect_client(client, save_session=False)
 
     archive_base = os.path.join(work_dir, f"{base_name}_tdata")
     zip_path = shutil.make_archive(archive_base, "zip", root_dir=out_dir, base_dir="tdata")
@@ -2497,6 +2611,7 @@ async def convert_single_tdata_account(
 ) -> Tuple[str, str, str]:
     """
     Конвертирует один аккаунт из TDesktop в пару .session + .json.
+    Если серверы Telegram не отвечают вовремя, не зависает и сохраняет оффлайн-данные.
     Возвращает (session_file_path, json_file_path, display_label).
     """
     tmp_base = os.path.join(work_dir, f"acc_{acc_index}_{int(time.time())}")
@@ -2512,27 +2627,38 @@ async def convert_single_tdata_account(
     api_obj = getattr(acc, "api", None) or API.TelegramDesktop
 
     try:
-        client = await TelegramClient.FromTDesktop(
-            acc, session=tmp_base, flag=UseCurrentSession
-        )
-        await client.connect()
-        if await client.is_user_authorized():
-            me = await client.get_me()
-            if me:
-                user_id = me.id
-                first_name = me.first_name
-                last_name = me.last_name
-                username = me.username
-                phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
-                register_time = (
-                    int(me.date.timestamp()) if getattr(me, "date", None) else None
-                )
+        client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0)
+
+        async def _fetch_profile() -> None:
+            nonlocal user_id, first_name, last_name, username, phone_str, register_time
+            assert client is not None
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                if me:
+                    user_id = me.id
+                    first_name = me.first_name
+                    last_name = me.last_name
+                    username = me.username
+                    phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
+                    register_time = (
+                        int(me.date.timestamp()) if getattr(me, "date", None) else None
+                    )
+
+        try:
+            await asyncio.wait_for(_fetch_profile(), timeout=10.0)
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"Таймаут запроса профиля Telegram для TData-аккаунта #{acc_index + 1}; "
+                "сохраняю .session + .json по локальным данным TData."
+            )
+        except Exception as net_err:
+            logger.warning(
+                f"Не удалось получить профиль Telegram для TData-аккаунта #{acc_index + 1} ({net_err}); "
+                "сохраняю .session + .json по локальным данным TData."
+            )
     finally:
-        if client is not None:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+        await safe_disconnect_client(client, save_session=True)
 
     file_label = phone_str or (str(user_id) if user_id else f"account_{acc_index + 1}")
     raw_session_file = f"{tmp_base}.session"
@@ -2576,7 +2702,7 @@ async def convert_single_tdata_account(
     return final_session_file, final_json_file, display_label
 
 
-@router.callback_query(StateFilter(AuthStates.choosing_format, ConvertStates.choosing_direction), F.data == "open_converter")
+@router.callback_query(StateFilter(None, AuthStates.choosing_format, ConvertStates.choosing_direction), F.data == "open_converter")
 async def process_open_converter(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
         return
@@ -2596,8 +2722,11 @@ async def process_open_converter(callback: CallbackQuery, state: FSMContext):
         "Выберите направление конвертации:"
     )
 
-    if callback.message.document:
-        await callback.message.edit_reply_markup(reply_markup=None)
+    if callback.message.document or callback.message.photo:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
         await callback.message.answer(text, reply_markup=get_converter_keyboard())
     else:
         await callback.message.edit_text(text, reply_markup=get_converter_keyboard())
@@ -2643,6 +2772,7 @@ async def process_converter_direction(callback: CallbackQuery, state: FSMContext
             "temp_dir": temp_dir,
             "tdata_dir": None,
             "accounts": [],
+            "converting": False,
             "lock": asyncio.Lock(),
         }
         await state.set_state(ConvertStates.waiting_for_tdata_zip)
@@ -2696,7 +2826,6 @@ async def run_session_to_tdata_conversion(
             "Выберите действие:",
             reply_markup=get_format_keyboard(user_id),
         )
-        return
 
 
 @router.message(ConvertStates.waiting_for_session_files)
@@ -2968,119 +3097,123 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
         )
         return
 
-    wait_msg = await message.answer("⏳ Распаковываю и проверяю <code>TData</code>...")
-    temp_dir = conv_data["temp_dir"]
-    zip_path = os.path.join(temp_dir, "input_tdata.zip")
-    extract_dir = os.path.join(temp_dir, "extracted_tdata")
-
-    try:
-        shutil.rmtree(extract_dir, ignore_errors=True)
-        await message.bot.download(message.document, destination=zip_path)
-        safe_extract_zip(zip_path, extract_dir)
-
-        tdata_dir = find_tdata_directory(extract_dir)
-        if not tdata_dir:
-            await wait_msg.edit_text(
-                "❌ Внутри архива не найдена папка <code>tdata</code> (или файл <code>key_datas</code>).\n"
-                "Проверьте архив и отправьте его снова:",
-                reply_markup=get_cancel_keyboard(),
-            )
+    async with conv_data["lock"]:
+        if conv_data.get("converting"):
+            await message.answer("⏳ Конвертация уже выполняется, подождите немного...")
             return
 
-        tdesk = TDesktop(tdata_dir)
-        if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
-            await wait_msg.edit_text(
-                "❌ Не удалось загрузить аккаунты из <code>TData</code> (возможно, архив поврежден или защищен локальным паролем).",
-                reply_markup=get_cancel_keyboard(),
-            )
-            return
+        wait_msg = await message.answer("⏳ Распаковываю и проверяю <code>TData</code>...")
+        temp_dir = conv_data["temp_dir"]
+        zip_path = os.path.join(temp_dir, "input_tdata.zip")
+        extract_dir = os.path.join(temp_dir, "extracted_tdata")
 
-        accounts = list(tdesk.accounts)
-        conv_data["tdata_dir"] = tdata_dir
-        conv_data["accounts"] = accounts
+        try:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            await message.bot.download(message.document, destination=zip_path)
+            safe_extract_zip(zip_path, extract_dir)
 
-        if len(accounts) == 1:
-            await wait_msg.delete()
-            await send_converted_tdata_accounts(
-                message, state, user_id, [0], accounts, temp_dir,
-                username=message.from_user.username,
-            )
-            return
-
-        # 2 или больше аккаунтов: уточняем детали (если возможно) и предлагаем выбор кнопками + "Оба"
-        buttons: List[List[InlineKeyboardButton]] = []
-        account_lines: List[str] = []
-
-        for idx, acc in enumerate(accounts):
-            acc_uid = getattr(acc, "UserId", None)
-            label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
-
-            # Пробуем быстро получить номер телефона / username для понятных кнопок
-            probe_client: Optional[TelegramClient] = None
-            probe_session = os.path.join(temp_dir, f"probe_{idx}")
-            try:
-                probe_client = await TelegramClient.FromTDesktop(
-                    acc, session=probe_session, flag=UseCurrentSession
+            tdata_dir = find_tdata_directory(extract_dir)
+            if not tdata_dir:
+                await wait_msg.edit_text(
+                    "❌ Внутри архива не найдена папка <code>tdata</code> (или файл <code>key_datas</code>).\n"
+                    "Проверьте архив и отправьте его снова:",
+                    reply_markup=get_cancel_keyboard(),
                 )
-                await probe_client.connect()
-                if await probe_client.is_user_authorized():
-                    me = await probe_client.get_me()
-                    if me:
-                        phone = f"+{str(me.phone).lstrip('+')}" if getattr(me, "phone", None) else None
-                        uname = f"@{me.username}" if getattr(me, "username", None) else None
-                        parts = [p for p in (phone, uname) if p]
-                        if parts:
-                            label = " | ".join(parts)
-                        elif getattr(me, "id", None):
-                            label = f"Аккаунт {idx + 1} (ID: {me.id})"
-            except Exception:
-                pass
-            finally:
-                if probe_client is not None:
-                    try:
-                        await probe_client.disconnect()
-                    except Exception:
-                        pass
-                for ext in (".session", ".session-journal"):
-                    if os.path.exists(probe_session + ext):
-                        try:
-                            os.remove(probe_session + ext)
-                        except Exception:
-                            pass
+                return
 
-            account_lines.append(f"• <b>{idx + 1}.</b> {html.escape(label)}")
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"👤 {label}",
-                        callback_data=f"conv_acc_{idx}",
-                    )
-                ]
+            tdesk = TDesktop(tdata_dir)
+            if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
+                await wait_msg.edit_text(
+                    "❌ Не удалось загрузить аккаунты из <code>TData</code> (возможно, архив поврежден или защищен локальным паролем).",
+                    reply_markup=get_cancel_keyboard(),
+                )
+                return
+
+            accounts = list(tdesk.accounts)
+            conv_data["tdata_dir"] = tdata_dir
+            conv_data["accounts"] = accounts
+
+            if len(accounts) == 1:
+                conv_data["converting"] = True
+                await wait_msg.delete()
+                await send_converted_tdata_accounts(
+                    message, state, user_id, [0], accounts, temp_dir,
+                    username=message.from_user.username,
+                )
+                return
+
+            buttons: List[List[InlineKeyboardButton]] = []
+            account_lines: List[str] = []
+
+            for idx, acc in enumerate(accounts):
+                acc_uid = getattr(acc, "UserId", None)
+                label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
+
+                probe_client: Optional[TelegramClient] = None
+                probe_session = os.path.join(temp_dir, f"probe_{idx}")
+                try:
+                    probe_client = await create_client_from_tdesktop(acc, probe_session, timeout=4.0)
+
+                    async def _probe_me() -> None:
+                        nonlocal label
+                        assert probe_client is not None
+                        await probe_client.connect()
+                        if await probe_client.is_user_authorized():
+                            me = await probe_client.get_me()
+                            if me:
+                                phone = f"+{str(me.phone).lstrip('+')}" if getattr(me, "phone", None) else None
+                                uname = f"@{me.username}" if getattr(me, "username", None) else None
+                                parts = [p for p in (phone, uname) if p]
+                                if parts:
+                                    label = " | ".join(parts)
+                                elif getattr(me, "id", None):
+                                    label = f"Аккаунт {idx + 1} (ID: {me.id})"
+
+                    await asyncio.wait_for(_probe_me(), timeout=6.0)
+                except Exception:
+                    pass
+                finally:
+                    await safe_disconnect_client(probe_client, save_session=False)
+                    for ext in (".session", ".session-journal"):
+                        if os.path.exists(probe_session + ext):
+                            try:
+                                os.remove(probe_session + ext)
+                            except Exception:
+                                pass
+
+                account_lines.append(f"• <b>{idx + 1}.</b> {html.escape(label)}")
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"👤 {label}",
+                            callback_data=f"conv_acc_{idx}",
+                        )
+                    ]
+                )
+
+            all_btn_text = "📦 Оба" if len(accounts) == 2 else f"📦 Все ({len(accounts)})"
+            buttons.append([InlineKeyboardButton(text=all_btn_text, callback_data="conv_acc_all")])
+            buttons.append([InlineKeyboardButton(text="❌ Отменить и начать заново", callback_data="cancel_action")])
+
+            await state.set_state(ConvertStates.choosing_tdata_account)
+            await wait_msg.edit_text(
+                f"👥 <b>В загруженном TData найдено аккаунтов: {len(accounts)}</b>\n\n"
+                + "\n".join(account_lines)
+                + "\n\nВыберите, какой аккаунт конвертировать в <code>.session + .json</code>:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
             )
 
-        all_btn_text = "📦 Оба" if len(accounts) == 2 else f"📦 Все ({len(accounts)})"
-        buttons.append([InlineKeyboardButton(text=all_btn_text, callback_data="conv_acc_all")])
-        buttons.append([InlineKeyboardButton(text="❌ Отменить и начать заново", callback_data="cancel_action")])
-
-        await state.set_state(ConvertStates.choosing_tdata_account)
-        await wait_msg.edit_text(
-            f"👥 <b>В загруженном TData найдено аккаунтов: {len(accounts)}</b>\n\n"
-            + "\n".join(account_lines)
-            + "\n\nВыберите, какой аккаунт конвертировать в <code>.session + .json</code>:",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        )
-
-    except zipfile.BadZipFile:
-        await wait_msg.edit_text(
-            "❌ Файл поврежден или не является <code>.zip</code> архивом. Попробуйте снова:",
-            reply_markup=get_cancel_keyboard(),
-        )
-    except Exception as e:
-        logger.error(f"Ошибка разбора TData для {user_id}: {e}")
-        await wait_msg.edit_text(
-            f"❌ Ошибка при чтении <code>TData</code>: <code>{html.escape(str(e))}</code>",
-            reply_markup=get_cancel_keyboard(),
-        )
+        except zipfile.BadZipFile:
+            await wait_msg.edit_text(
+                "❌ Файл поврежден или не является <code>.zip</code> архивом. Попробуйте снова:",
+                reply_markup=get_cancel_keyboard(),
+            )
+        except Exception as e:
+            logger.error(f"Ошибка разбора TData для {user_id}: {e}")
+            await wait_msg.edit_text(
+                f"❌ Ошибка при чтении <code>TData</code>: <code>{html.escape(str(e))}</code>",
+                reply_markup=get_cancel_keyboard(),
+            )
 
 
 @router.callback_query(ConvertStates.choosing_tdata_account, F.data.startswith("conv_acc_"))
@@ -3118,7 +3251,6 @@ async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContex
         await callback.answer("⚠️ Некорректный выбор.", show_alert=True)
         return
 
-    # Если у пользователя лимитный тариф (без активной подписки), проверяем достаточность остатка
     if status == "active" and record is not None and not has_active_subscription(record):
         q_rem = int(record.get("quota_remaining") or 0)
         if len(selected_indices) > q_rem:
@@ -3127,6 +3259,12 @@ async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContex
                 show_alert=True,
             )
             return
+
+    async with conv_data["lock"]:
+        if conv_data.get("converting"):
+            await callback.answer("⏳ Конвертация уже выполняется...")
+            return
+        conv_data["converting"] = True
 
     await callback.answer()
     try:
@@ -3156,188 +3294,53 @@ def extract_code(text: str) -> str:
     return re.sub(r"\D", "", text)
 
 
-# --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА И ЗАПРОС КОДА ---
-
-
-API_PROFILES = ["desktop", "ios", "macos", "android"]
-API_PROFILE_LABELS = {
-    "desktop": "Telegram Desktop",
-    "ios": "Telegram iOS",
-    "macos": "Telegram macOS",
-    "android": "Telegram Android",
-}
-
-
-def normalize_phone_input(raw_phone: str) -> str:
-    """Нормализует номер телефона любого региона (включая локальный формат 87... -> +77...)."""
-    stripped = raw_phone.strip()
-    digits = re.sub(r"\D", "", stripped)
-    if not stripped.startswith("+") and len(digits) == 11 and digits.startswith(("87", "89")):
-        digits = "7" + digits[1:]
-    return "+" + digits if digits else ""
-
-
-def get_telethon_proxy() -> Optional[Any]:
-    """Парсит PROXY_URL (socks5://user:pass@host:port или http://...) для Telethon."""
-    if not PROXY_URL:
-        return None
-    try:
-        parsed = urlparse(PROXY_URL)
-        scheme = (parsed.scheme or "").lower()
-        host = parsed.hostname
-        port = parsed.port
-        if not host or not port:
-            logger.warning("Некорректный PROXY_URL: отсутствует хост или порт.")
-            return None
-
-        proxy_type = None
-        try:
-            import python_socks
-
-            type_map = {
-                "socks5": python_socks.ProxyType.SOCKS5,
-                "socks5h": python_socks.ProxyType.SOCKS5,
-                "socks4": python_socks.ProxyType.SOCKS4,
-                "http": python_socks.ProxyType.HTTP,
-                "https": python_socks.ProxyType.HTTP,
-            }
-            proxy_type = type_map.get(scheme)
-        except ImportError:
-            try:
-                import socks
-
-                type_map = {
-                    "socks5": socks.SOCKS5,
-                    "socks5h": socks.SOCKS5,
-                    "socks4": socks.SOCKS4,
-                    "http": socks.HTTP,
-                    "https": socks.HTTP,
-                }
-                proxy_type = type_map.get(scheme)
-            except ImportError:
-                logger.warning("Для использования PROXY_URL установите python-socks или PySocks.")
-                return None
-
-        if proxy_type is None:
-            logger.warning(f"Неподдерживаемая схема прокси в PROXY_URL: {scheme}")
-            return None
-
-        cfg: Dict[str, Any] = {
-            "proxy_type": proxy_type,
-            "addr": host,
-            "port": port,
-            "rdns": True,
-        }
-        if parsed.username:
-            cfg["username"] = parsed.username
-        if parsed.password:
-            cfg["password"] = parsed.password
-        return cfg
-    except Exception as e:
-        logger.warning(f"Ошибка разбора PROXY_URL: {e}")
-        return None
-
-
-def create_api_profile(profile_key: str) -> Tuple[str, Any]:
-    """Создаёт параметры клиента (Desktop, iOS, macOS или Android)."""
-    if profile_key == "ios" and hasattr(API, "TelegramIOS"):
-        return "ios", API.TelegramIOS.Generate()
-    if profile_key == "macos" and hasattr(API, "TelegramMacOS"):
-        return "macos", API.TelegramMacOS.Generate()
-    if profile_key == "android" and hasattr(API, "TelegramAndroid"):
-        return "android", API.TelegramAndroid.Generate()
-
-    api_params = API.TelegramDesktop.Generate()
-    api_params.app_version = "5.8.3 x64"
-    api_params.system_version = "Windows 11"
-    return "desktop", api_params
-
-
-def describe_sent_code(sent_code: Any) -> Tuple[str, bool]:
-    """Возвращает описание способа доставки кода и флаг, отправлен ли он уже по SMS/звонку."""
-    code_type = type(getattr(sent_code, "type", None)).__name__
-    next_type = type(getattr(sent_code, "next_type", None)).__name__ if getattr(sent_code, "next_type", None) else None
+def format_sent_code_info(sent_code: Any, phone: str, profile_name: str) -> Tuple[str, bool, bool]:
+    sent_type = type(getattr(sent_code, "type", None)).__name__
+    next_type = getattr(sent_code, "next_type", None)
+    next_type_name = type(next_type).__name__ if next_type is not None else "None"
     timeout = getattr(sent_code, "timeout", None)
-
-    is_sms = code_type in ("SentCodeTypeSms", "SentCodeTypeFragmentSms", "SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall")
-
-    if code_type == "SentCodeTypeApp":
-        msg = "💬 Код отправлен в <b>приложение Telegram</b> (в чат от Telegram на активном устройстве, <b>не в SMS</b>)."
-    elif code_type == "SentCodeTypeSms":
-        msg = "📲 Код отправлен по <b>SMS</b> на ваш номер."
-    elif code_type == "SentCodeTypeCall":
-        msg = "📞 Telegram совершает <b>голосовой звонок</b> с кодом."
-    elif code_type in ("SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
-        msg = "📞 Ожидайте <b>входящий звонок</b> (код — последние цифры входящего номера)."
-    elif code_type == "SentCodeTypeFragmentSms":
-        msg = "💎 Код отправлен через платформу <b>Fragment</b>."
-    elif code_type == "SentCodeTypeEmailCode":
-        msg = "📧 Код отправлен на <b>привязанный Email</b>."
-    elif code_type == "SentCodeTypeSetUpEmailRequired":
-        msg = "📧 Для этого номера Telegram требует подтверждение <b>Email</b>."
-    elif code_type == "SentCodeTypeFirebaseSms":
-        msg = "🔥 Telegram запросил Firebase-проверку для Android. Нажмите кнопку <b>«Другой клиент»</b> ниже."
-    else:
-        msg = f"📩 Код отправлен (способ: <code>{html.escape(code_type)}</code>)."
-
-    if next_type and not is_sms:
-        if timeout:
-            msg += f"\n⏳ Запрос SMS через кнопку ниже станет доступен через <b>{timeout} сек.</b>"
-        else:
-            msg += "\n📲 Если нужен код именно по <b>SMS</b> — нажмите кнопку ниже."
-    elif not next_type and not is_sms:
-        msg += "\nℹ️ Если нет доступа к приложению или нужна SMS — попробуйте нажать <b>«Не приходит SMS? Другой клиент»</b>."
-
-    return msg, is_sms
-
-
-def build_code_prompt_text(phone: str, sent_code: Any, profile_key: str) -> str:
-    delivery_desc, _ = describe_sent_code(sent_code)
-    profile_label = API_PROFILE_LABELS.get(profile_key, profile_key)
-    return (
-        f"📩 <b>Шаг 2 из 3: Код для <code>{html.escape(phone)}</code></b>\n"
-        f"Клиент: <code>{html.escape(profile_label)}</code>\n\n"
-        f"{delivery_desc}\n\n"
-        "⚠️ <b>ВАЖНО:</b> Чтобы Telegram не заблокировал код, вводите его <b>через пробел</b> "
-        "(<code>1 2 3 4 5</code>) или <b>словами</b> (<code>один два три четыре пять</code>):"
+    logger.info(
+        f"send_code_request {phone} [{profile_name}]: type={sent_type}, next_type={next_type_name}, timeout={timeout}"
     )
 
+    is_sms = "Sms" in sent_type or "Call" in sent_type
+    has_next = next_type is not None
+    if is_sms:
+        delivery_hint = "📲 <b>Код отправлен по SMS (или звонком)</b> на номер "
+    elif "App" in sent_type:
+        delivery_hint = "💬 <b>Код отправлен в приложение Telegram</b> для номера "
+    else:
+        delivery_hint = "📨 <b>Код подтверждения отправлен</b> для номера "
 
-async def open_client_and_send_code(
-    temp_dir: str,
-    digits_phone: str,
-    clean_phone: str,
-    profile_key: str,
-) -> Tuple[TelegramClient, Any, str, Any, str]:
-    """Подключает клиент выбранного профиля API и запрашивает код."""
-    actual_key, api_params = create_api_profile(profile_key)
-    session_path = os.path.join(temp_dir, f"{digits_phone}_{actual_key}_{int(time.time())}")
-    proxy_cfg = get_telethon_proxy()
-    client = TelegramClient(session_path, api=api_params, proxy=proxy_cfg)
-    try:
-        await client.connect()
-        sent_code = await client.send_code_request(clean_phone)
-        logger.info(
-            f"send_code_request {clean_phone} [{actual_key}]: "
-            f"type={type(getattr(sent_code, 'type', None)).__name__}, "
-            f"next_type={type(getattr(sent_code, 'next_type', None)).__name__ if getattr(sent_code, 'next_type', None) else None}, "
-            f"timeout={getattr(sent_code, 'timeout', None)}"
+    extra = ""
+    if has_next and not is_sms:
+        extra = "\n<i>Если код в Telegram не приходит, нажмите «📲 Отправить код по SMS».</i>\n"
+    elif not is_sms:
+        extra = (
+            "\n<i>Telegram не предложил SMS для этого клиента — можно нажать "
+            "«📱 Не приходит SMS? Другой клиент» или войти по QR-коду.</i>\n"
         )
-        return client, sent_code, actual_key, api_params, session_path
-    except Exception:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        raise
+
+    msg_text = (
+        f"{delivery_hint}<code>{html.escape(phone)}</code>\n"
+        f"{extra}\n"
+        "<b>Шаг 2 из 3:</b> Введите полученный код.\n\n"
+        "⚠️ <i>Важно: если код пришёл на этот же аккаунт Telegram, вводите его "
+        "<b>словами</b> (например: <code>пять два ноль один четыре</code>) или через пробелы, "
+        "иначе Telegram заблокирует вход.</i>"
+    )
+    return msg_text, has_next, is_sms
+
+
+# --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА И ЗАПРОС КОДА ---
 
 
 @router.message(AuthStates.waiting_for_phone)
 async def process_phone(message: Message, state: FSMContext):
     if not message.from_user:
         return
-
     user_id = message.from_user.id
+
     status, record = get_user_access_status(user_id, message.from_user.username)
     if status not in ("owner", "active"):
         await state.clear()
@@ -3345,117 +3348,74 @@ async def process_phone(message: Message, state: FSMContext):
         await deny_access_message(message, status, record)
         return
 
-    raw_phone = message.text.strip() if message.text else ""
-    clean_phone = normalize_phone_input(raw_phone)
-    digits_phone = clean_phone.replace("+", "")
-
-    if len(digits_phone) < 7 or len(digits_phone) > 15:
+    phone = normalize_phone(message.text or "")
+    if not phone:
         await message.answer(
-            "⚠️ Некорректный формат номера. Введите номер с кодом страны (например, <code>+77011234567</code> или <code>+79991234567</code>):",
-            reply_markup=get_cancel_keyboard(),
+            "⚠️ Некорректный формат номера.\n"
+            "Введите номер в международном формате, например: <code>+77051234567</code>, <code>+79991234567</code> или <code>+14155552671</code>.",
+            reply_markup=get_phone_keyboard(),
         )
         return
 
-    await cleanup_session(user_id)
     state_data = await state.get_data()
     chosen_format = state_data.get("chosen_format", "tdata")
 
-    wait_msg = await message.answer("⏳ Подключаюсь к серверам Telegram и запрашиваю код...")
+    await cleanup_session(user_id)
+    wait_msg = await message.answer("⏳ Подключаюсь к Telegram и отправляю запрос на код...")
 
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
+    clean_phone = phone.replace("+", "")
+    session_path = os.path.join(temp_dir, clean_phone)
 
-    send_unavailable_err = getattr(telethon_errors, "SendCodeUnavailableError", None)
-    phone_banned_err = getattr(telethon_errors, "PhoneNumberBannedError", None)
-    phone_flood_err = getattr(telethon_errors, "PhoneNumberFloodError", None)
-
-    profiles_to_try = ["desktop", "ios", "macos"]
-    last_exc: Optional[Exception] = None
+    profile_name, api_params = create_api_profile("desktop")
+    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy())
 
     try:
-        client = None
-        sent_code = None
-        actual_profile = "desktop"
-        api_params = None
-        session_path = ""
-
-        for idx, prof in enumerate(profiles_to_try):
-            try:
-                client, sent_code, actual_profile, api_params, session_path = (
-                    await open_client_and_send_code(temp_dir, digits_phone, clean_phone, prof)
-                )
-                break
-            except Exception as exc:
-                last_exc = exc
-                is_unavailable = send_unavailable_err is not None and isinstance(exc, send_unavailable_err)
-                if is_unavailable and idx < len(profiles_to_try) - 1:
-                    logger.warning(
-                        f"SendCodeUnavailableError для {clean_phone} на {prof}, пробую {profiles_to_try[idx + 1]}..."
-                    )
-                    continue
-                raise
-
-        if client is None or sent_code is None:
-            raise last_exc or RuntimeError("Не удалось отправить код.")
-
-        has_next = getattr(sent_code, "next_type", None) is not None
-        _, is_sms = describe_sent_code(sent_code)
+        await client.connect()
+        sent_code = await client.send_code_request(phone)
 
         active_sessions[user_id] = {
             "client": client,
             "temp_dir": temp_dir,
-            "phone": clean_phone,
-            "phone_code_hash": sent_code.phone_code_hash,
+            "phone": phone,
             "format": chosen_format,
             "2fa": None,
             "api": api_params,
-            "api_profile": actual_profile,
+            "api_profile": profile_name,
             "session_path": session_path,
-            "next_type": getattr(sent_code, "next_type", None),
-            "timeout": getattr(sent_code, "timeout", None) or 0,
-            "sent_at": time.time(),
+            "phone_code_hash": sent_code.phone_code_hash,
+            "qr_login": None,
+            "qr_msg": None,
+            "qr_task": None,
         }
 
         await state.set_state(AuthStates.waiting_for_code)
-        await wait_msg.edit_text(
-            build_code_prompt_text(clean_phone, sent_code, actual_profile),
-            reply_markup=get_code_keyboard(has_next_type=has_next, is_sms_already=is_sms),
-        )
+        text, has_next, is_sms = format_sent_code_info(sent_code, phone, profile_name)
+        await wait_msg.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
 
     except PhoneNumberInvalidError:
+        await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
-        await cleanup_session(user_id)
         await wait_msg.edit_text(
-            "❌ Указан неверный номер телефона. Проверьте правильность и введите его снова, или нажмите кнопку ниже:",
-            reply_markup=get_cancel_keyboard(),
+            "❌ Неверный номер телефона. Проверьте правильность номера и отправьте его снова:",
+            reply_markup=get_phone_keyboard(),
         )
     except FloodWaitError as e:
+        await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
-        await cleanup_session(user_id)
-        await state.clear()
         await wait_msg.edit_text(
-            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.\n\n"
-            "Вы можете начать заново позже, нажав кнопку ниже:",
-            reply_markup=get_cancel_keyboard(),
+            f"⏳ Слишком много попыток для этого номера. Telegram просит подождать {e.seconds} сек.",
+            reply_markup=get_phone_keyboard(),
         )
     except Exception as e:
+        logger.error(f"Ошибка при отправке кода для {user_id}: {e}")
+        await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
-        await cleanup_session(user_id)
-        await state.clear()
-        if phone_banned_err is not None and isinstance(e, phone_banned_err):
-            err_text = "❌ Этот номер телефона заблокирован в Telegram."
-        elif phone_flood_err is not None and isinstance(e, phone_flood_err):
-            err_text = "⏳ Слишком много запросов кода на этот номер. Попробуйте позже."
-        elif send_unavailable_err is not None and isinstance(e, send_unavailable_err):
-            err_text = (
-                "❌ Telegram отклонил отправку кода на этот номер (способ доставки недоступен для текущего IP/клиента).\n"
-                "Попробуйте позже или используйте мобильный/резидентный прокси (<code>PROXY_URL</code>)."
-            )
-        else:
-            logger.error(f"Ошибка при запросе кода для {user_id}: {e}")
-            err_text = f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>"
-
-        await wait_msg.edit_text(err_text, reply_markup=get_cancel_keyboard())
+        await wait_msg.edit_text(
+            f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_phone_keyboard(),
+        )
 
 
 @router.callback_query(AuthStates.waiting_for_code, F.data == "resend_sms")
@@ -3464,237 +3424,106 @@ async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
         return
     user_id = callback.from_user.id
 
-    status, record = get_user_access_status(user_id, callback.from_user.username)
-    if status not in ("owner", "active"):
-        await state.clear()
-        await cleanup_session(user_id)
-        await deny_access_callback(callback, status, record)
-        return
-
     session_data = active_sessions.get(user_id)
     if not session_data:
-        await state.clear()
-        await enter_menu_mode(state)
         await callback.answer("⚠️ Сессия истекла.", show_alert=True)
-        return
-
-    timeout = session_data.get("timeout") or 0
-    sent_at = session_data.get("sent_at") or 0
-    remaining = int(timeout - (time.time() - sent_at))
-    if remaining > 0:
-        await callback.answer(
-            f"⏳ Подождите еще {remaining} сек. перед запросом SMS.",
-            show_alert=True,
-        )
         return
 
     client: TelegramClient = session_data["client"]
     phone: str = session_data["phone"]
     phone_code_hash: str = session_data["phone_code_hash"]
 
-    await callback.answer("📲 Запрашиваю SMS...")
-
     try:
-        new_sent_code = await client(
-            ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash)
+        sent_code = await client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash))
+        session_data["phone_code_hash"] = sent_code.phone_code_hash
+        text, has_next, is_sms = format_sent_code_info(
+            sent_code, phone, session_data.get("api_profile", "desktop")
         )
-        logger.info(
-            f"ResendCodeRequest {phone} [{session_data.get('api_profile')}]: "
-            f"type={type(getattr(new_sent_code, 'type', None)).__name__}, "
-            f"next_type={type(getattr(new_sent_code, 'next_type', None)).__name__ if getattr(new_sent_code, 'next_type', None) else None}, "
-            f"timeout={getattr(new_sent_code, 'timeout', None)}"
-        )
-
-        session_data["phone_code_hash"] = new_sent_code.phone_code_hash
-        session_data["next_type"] = getattr(new_sent_code, "next_type", None)
-        session_data["timeout"] = getattr(new_sent_code, "timeout", None) or 0
-        session_data["sent_at"] = time.time()
-
-        has_next = session_data["next_type"] is not None
-        _, is_sms = describe_sent_code(new_sent_code)
-
-        await callback.message.edit_text(
-            build_code_prompt_text(phone, new_sent_code, session_data.get("api_profile", "desktop")),
-            reply_markup=get_code_keyboard(has_next_type=has_next, is_sms_already=is_sms),
-        )
+        await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
+        await callback.answer("📲 Запрос на повторную отправку кода отправлен!")
     except FloodWaitError as e:
-        await callback.message.answer(
-            f"⏳ Telegram просит подождать {e.seconds} сек. перед следующим запросом.",
-            reply_markup=get_cancel_keyboard(),
-        )
+        await callback.answer(f"⏳ Подождите {e.seconds} сек.", show_alert=True)
     except Exception as e:
-        send_unavailable_err = getattr(telethon_errors, "SendCodeUnavailableError", None)
-        if send_unavailable_err is not None and isinstance(e, send_unavailable_err):
-            session_data["next_type"] = None
-            await callback.message.edit_text(
-                "⚠️ <b>Для этого клиента SMS недоступна.</b>\n\n"
-                "Нажмите кнопку <b>«📱 Не приходит SMS? Другой клиент»</b> ниже, чтобы запросить код через другой клиент Telegram (iOS / macOS / Android):",
-                reply_markup=get_code_keyboard(has_next_type=False, is_sms_already=False),
-            )
-        else:
-            logger.error(f"Ошибка ResendCodeRequest для {user_id}: {e}")
-            await callback.message.answer(
-                f"❌ Не удалось повторно запросить SMS: <code>{html.escape(str(e))}</code>",
-                reply_markup=get_code_keyboard(
-                    has_next_type=session_data.get("next_type") is not None,
-                    is_sms_already=False,
-                ),
-            )
+        logger.warning(f"ResendCodeRequest error for {phone}: {e}")
+        await callback.answer(
+            "⚠️ Не удалось переотправить SMS. Попробуйте «Другой клиент» или QR-код.",
+            show_alert=True,
+        )
 
 
 @router.callback_query(AuthStates.waiting_for_code, F.data == "switch_api_send_code")
-async def process_switch_api(callback: CallbackQuery, state: FSMContext):
+async def process_switch_api_send_code(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
         return
     user_id = callback.from_user.id
 
-    status, record = get_user_access_status(user_id, callback.from_user.username)
-    if status not in ("owner", "active"):
-        await state.clear()
-        await cleanup_session(user_id)
-        await deny_access_callback(callback, status, record)
-        return
-
     session_data = active_sessions.get(user_id)
-    if not session_data:
-        await state.clear()
-        await enter_menu_mode(state)
+    if not session_data or not session_data.get("phone"):
         await callback.answer("⚠️ Сессия истекла.", show_alert=True)
         return
 
-    old_client: TelegramClient = session_data["client"]
+    phone: str = session_data["phone"]
     temp_dir: str = session_data["temp_dir"]
-    clean_phone: str = session_data["phone"]
-    digits_phone = clean_phone.replace("+", "")
-    current_profile = session_data.get("api_profile", "desktop")
+    cur_profile = session_data.get("api_profile", "desktop")
+    cycle = ["desktop", "ios", "macos", "android"]
+    next_profile = cycle[(cycle.index(cur_profile) + 1) % len(cycle)] if cur_profile in cycle else "ios"
+
+    await callback.answer(f"🔄 Переключаюсь на профиль {next_profile.upper()}...")
+    await safe_disconnect_client(session_data.get("client"))
+
+    new_profile, new_api = create_api_profile(next_profile)
+    clean_phone = phone.replace("+", "")
+    new_session_path = os.path.join(temp_dir, f"{clean_phone}_{new_profile}_{int(time.time())}")
+    new_client = TelegramClient(new_session_path, api=new_api, proxy=get_telethon_proxy())
 
     try:
-        idx = API_PROFILES.index(current_profile)
-    except ValueError:
-        idx = 0
-    next_profile = API_PROFILES[(idx + 1) % len(API_PROFILES)]
+        await new_client.connect()
+        sent_code = await new_client.send_code_request(phone)
+        session_data["client"] = new_client
+        session_data["api"] = new_api
+        session_data["api_profile"] = new_profile
+        session_data["session_path"] = new_session_path
+        session_data["phone_code_hash"] = sent_code.phone_code_hash
 
-    await callback.answer(f"🔄 Пробую {API_PROFILE_LABELS.get(next_profile, next_profile)}...")
-    try:
-        await callback.message.edit_text(
-            f"⏳ Переключаюсь на <code>{API_PROFILE_LABELS.get(next_profile, next_profile)}</code> и запрашиваю код для <code>{html.escape(clean_phone)}</code>..."
-        )
-    except Exception:
-        pass
-
-    try:
-        await old_client.disconnect()
-    except Exception:
-        pass
-
-    try:
-        client, sent_code, actual_profile, api_params, session_path = (
-            await open_client_and_send_code(temp_dir, digits_phone, clean_phone, next_profile)
-        )
-        has_next = getattr(sent_code, "next_type", None) is not None
-        _, is_sms = describe_sent_code(sent_code)
-
-        session_data.update(
-            {
-                "client": client,
-                "phone_code_hash": sent_code.phone_code_hash,
-                "api": api_params,
-                "api_profile": actual_profile,
-                "session_path": session_path,
-                "next_type": getattr(sent_code, "next_type", None),
-                "timeout": getattr(sent_code, "timeout", None) or 0,
-                "sent_at": time.time(),
-            }
-        )
-
-        await callback.message.edit_text(
-            build_code_prompt_text(clean_phone, sent_code, actual_profile),
-            reply_markup=get_code_keyboard(has_next_type=has_next, is_sms_already=is_sms),
-        )
+        text, has_next, is_sms = format_sent_code_info(sent_code, phone, new_profile)
+        await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
     except FloodWaitError as e:
-        await cleanup_session(user_id)
-        await state.clear()
-        await callback.message.edit_text(
-            f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.",
-            reply_markup=get_cancel_keyboard(),
+        await safe_disconnect_client(new_client)
+        await callback.message.answer(
+            f"⏳ Telegram просит подождать {e.seconds} сек. перед следующей попыткой.",
+            reply_markup=get_phone_keyboard(),
         )
     except Exception as e:
-        logger.error(f"Ошибка переключения API ({next_profile}) для {user_id}: {e}")
-        await cleanup_session(user_id)
-        await state.clear()
-        await callback.message.edit_text(
-            f"❌ Ошибка при запросе кода через {API_PROFILE_LABELS.get(next_profile, next_profile)}: <code>{html.escape(str(e))}</code>",
-            reply_markup=get_cancel_keyboard(),
+        logger.error(f"Ошибка переключения API ({new_profile}) для {phone}: {e}")
+        await safe_disconnect_client(new_client)
+        await callback.message.answer(
+            f"❌ Ошибка при запросе через {new_profile}: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_phone_keyboard(),
         )
 
 
 # --- ВХОД ПО QR-КОДУ ---
 
 
-def generate_qr_png_bytes(url: str) -> bytes:
-    """Генерирует PNG-изображение QR-кода в памяти."""
-    try:
-        import qrcode
-    except ImportError as exc:
-        raise RuntimeError(
-            "Библиотека qrcode не установлена. Добавьте 'qrcode[pil]' в requirements.txt."
-        ) from exc
-
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
-        box_size=10,
-        border=4,
-    )
-    qr.add_data(url)
-    qr.make(fit=True)
-
-    buf = io.BytesIO()
-    try:
-        img = qr.make_image(fill_color="black", back_color="white")
-        img.save(buf, format="PNG")
-    except Exception:
-        from qrcode.image.pure import PyPNGImage
-
-        img = qr.make_image(image_factory=PyPNGImage)
-        img.save(buf)
-    return buf.getvalue()
-
-
-def build_qr_caption(attempt: int = 1, max_attempts: int = 5) -> str:
-    return (
-        "📷 <b>Вход по QR-коду</b>\n\n"
-        "1. Откройте <b>Telegram</b> на телефоне\n"
-        "2. Перейдите: <b>Настройки → Устройства → Подключить устройство</b>\n"
-        "3. Наведите камеру на этот QR-код\n\n"
-        f"⏳ <i>Код обновляется автоматически (~30 сек., попытка {attempt}/{max_attempts}).</i>"
-    )
-
-
 async def qr_login_waiter(user_id: int, state: FSMContext, max_attempts: int = 5) -> None:
-    """Фоново ожидает сканирования QR-кода, обновляет его при истечении и обрабатывает 2FA."""
     session_data = active_sessions.get(user_id)
     if not session_data:
         return
 
     client: TelegramClient = session_data["client"]
-    qr_login = session_data["qr_login"]
-    qr_msg: Message = session_data["qr_msg"]
+    qr_login = session_data.get("qr_login")
+    qr_msg: Message = session_data.get("qr_msg")
+    if not qr_login or not qr_msg:
+        return
 
     try:
         for attempt in range(1, max_attempts + 1):
             try:
-                me = await qr_login.wait(timeout=30)
+                await qr_login.wait(timeout=30)
+
                 current = active_sessions.get(user_id)
                 if not current or current.get("client") is not client:
                     return
-
-                clean_phone = (
-                    str(me.phone).lstrip("+")
-                    if getattr(me, "phone", None)
-                    else str(getattr(me, "id", user_id))
-                )
-                current["phone"] = clean_phone
 
                 try:
                     await qr_msg.edit_reply_markup(reply_markup=None)
@@ -3851,10 +3680,7 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
 
     except Exception as e:
         logger.error(f"Ошибка запуска QR-входа для {user_id}: {e}")
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
         await enter_menu_mode(state)
         err_text = f"❌ Не удалось создать QR-код: <code>{html.escape(str(e))}</code>"
@@ -4097,7 +3923,7 @@ async def generate_and_send_files(
     await status_msg.edit_text("✅ Авторизация успешна!\n⚙️ Подготавливаю файлы...")
 
     try:
-        me = await client.get_me()
+        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
         raw_phone = session_data.get("phone") or (getattr(me, "phone", None) if me else None)
         clean_phone = (
             str(raw_phone).replace("+", "")
@@ -4105,7 +3931,6 @@ async def generate_and_send_files(
             else str(getattr(me, "id", user_id))
         )
 
-        # 1. Если нужен .session + .json (или оба формата)
         if chosen_format in ("session", "both"):
             json_data = {
                 "session_file": clean_phone,
@@ -4131,23 +3956,21 @@ async def generate_and_send_files(
             with open(json_path, "w", encoding="utf-8") as f:
                 json.dump(json_data, f, ensure_ascii=False, indent=4)
 
-        # 2. Если нужен TDATA (или оба формата)
         if chosen_format in ("tdata", "both"):
             tdata_path = os.path.join(temp_dir, "tdata")
-            tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
+            tdesk: TDesktop = await asyncio.wait_for(
+                client.ToTDesktop(flag=UseCurrentSession), timeout=20.0
+            )
             tdesk.SaveTData(tdata_path)
 
-        # Отключаем клиента, чтобы файл .session корректно сохранился и освободился
-        await client.disconnect()
+        await safe_disconnect_client(client, save_session=True)
 
-        # Приводим имя файла .session к <clean_phone>.session (если использовался другой профиль/имя)
         session_base = session_data.get("session_path") or os.path.join(temp_dir, clean_phone)
         actual_session_file = f"{session_base}.session"
         target_session_file = os.path.join(temp_dir, f"{clean_phone}.session")
         if os.path.exists(actual_session_file) and os.path.abspath(actual_session_file) != os.path.abspath(target_session_file):
             shutil.move(actual_session_file, target_session_file)
 
-        # Удаляем старые временные .session файлы от предыдущих попыток переключения API
         for fname in os.listdir(temp_dir):
             if fname.endswith((".session", ".session-journal")) and fname != f"{clean_phone}.session":
                 try:
@@ -4168,7 +3991,6 @@ async def generate_and_send_files(
         done_markup = get_format_keyboard(user_id) if still_active else None
         next_hint = "\n\nЧтобы создать еще один, нажмите кнопку ниже:" if still_active else ""
 
-        # Отправка в зависимости от выбранного формата
         if chosen_format == "tdata":
             archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
             zip_path = shutil.make_archive(
@@ -4198,7 +4020,6 @@ async def generate_and_send_files(
             )
 
         elif chosen_format == "both":
-            # Упаковываем всё содержимое temp_dir (и папку tdata, и .session + .json) в один общий архив
             archive_base = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}")
             zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir)
             try:
@@ -4396,21 +4217,18 @@ async def process_support_exit_menu(callback: CallbackQuery, state: FSMContext):
         await enter_menu_mode(state)
         text = (
             "👋 <b>Главное меню</b>\n\n"
-            "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
+            "Выберите формат или откройте конвертер файлов:"
         )
         try:
             await callback.message.edit_text(text, reply_markup=get_format_keyboard(user_id))
         except Exception:
             await callback.message.answer(text, reply_markup=get_format_keyboard(user_id))
     else:
+        text = build_denial_text(user_id, status, record)
         try:
-            await callback.message.edit_reply_markup(reply_markup=None)
+            await callback.message.edit_text(text, reply_markup=get_support_only_keyboard())
         except Exception:
-            pass
-        await callback.message.answer(
-            build_denial_text(user_id, status, record),
-            reply_markup=get_support_only_keyboard(),
-        )
+            await callback.message.answer(text, reply_markup=get_support_only_keyboard())
     await callback.answer()
 
 
@@ -4433,42 +4251,29 @@ async def process_user_close_ticket(callback: CallbackQuery, state: FSMContext):
         ticket["status"] = "closed"
         ticket["updated_at"] = time.time()
         save_tickets_db()
-
-        uname = f"@{ticket['username']}" if ticket.get("username") else f"ID {user_id}"
         try:
             await callback.bot.send_message(
                 chat_id=OWNER_ID,
-                text=f"🔒 Пользователь ({html.escape(uname)}) закрыл <b>Тикет #{ticket['ticket_id']}</b>.",
+                text=f"🔒 Пользователь закрыл <b>Тикет #{ticket['ticket_id']}</b> (ID: <code>{user_id}</code>).",
                 reply_markup=get_admin_back_keyboard("admin_tickets_open", "🎫 Открытые тикеты"),
             )
         except Exception:
             pass
 
     await state.clear()
-    status, record = get_user_access_status(user_id, callback.from_user.username)
-    closed_msg = f"🔒 <b>Тикет #{ticket['ticket_id']} закрыт.</b>\n\nЕсли появятся новые вопросы, вы всегда можете открыть новый тикет в поддержке."
-    if status in ("owner", "active"):
+    allow_menu = is_user_allowed(user_id, callback.from_user.username)
+    if allow_menu:
         await enter_menu_mode(state)
-        try:
-            await callback.message.edit_text(
-                closed_msg + "\n\nВыберите следующее действие:",
-                reply_markup=get_format_keyboard(user_id),
-            )
-        except Exception:
-            await callback.message.answer(
-                closed_msg + "\n\nВыберите следующее действие:",
-                reply_markup=get_format_keyboard(user_id),
-            )
+        await callback.message.answer(
+            f"🔒 <b>Тикет #{ticket['ticket_id']} закрыт.</b>\n\nЕсли появится новый вопрос — кнопка «💬 Поддержка» всегда доступна ниже.",
+            reply_markup=get_format_keyboard(user_id),
+        )
     else:
-        try:
-            await callback.message.edit_text(
-                closed_msg, reply_markup=get_support_only_keyboard()
-            )
-        except Exception:
-            await callback.message.answer(
-                closed_msg, reply_markup=get_support_only_keyboard()
-            )
-    await callback.answer(f"Тикет #{ticket['ticket_id']} закрыт")
+        await callback.message.answer(
+            f"🔒 <b>Тикет #{ticket['ticket_id']} закрыт.</b>",
+            reply_markup=get_support_only_keyboard(),
+        )
+    await callback.answer("Тикет закрыт")
 
 
 @router.message(SupportStates.in_ticket)
@@ -4476,189 +4281,158 @@ async def process_user_ticket_message(message: Message, state: FSMContext):
     if not message.from_user:
         return
     user_id = message.from_user.id
+    username = message.from_user.username
+    full_name = message.from_user.full_name or "Пользователь"
+
     if user_id == OWNER_ID:
-        await state.clear()
         await enter_menu_mode(state)
         return
 
-    username = message.from_user.username
-    full_name = message.from_user.full_name or "Пользователь"
-    data = await state.get_data()
-    ticket_id = data.get("ticket_id")
-    ticket = find_ticket_by_id(int(ticket_id)) if ticket_id else None
-    if not ticket or ticket.get("status") != "open" or int(ticket.get("user_id", 0)) != user_id:
-        ticket = find_open_ticket_by_user(user_id)
-
-    is_new = False
-    if ticket is None:
-        ticket = create_support_ticket(user_id, username, full_name)
-        is_new = True
+    open_ticket = find_open_ticket_by_user(user_id)
+    is_new_ticket = open_ticket is None
+    if open_ticket is None:
+        open_ticket = create_support_ticket(user_id, username, full_name)
     else:
         if username:
-            ticket["username"] = username.lstrip("@").lower()
-        ticket["full_name"] = full_name
-        ticket["updated_at"] = time.time()
+            open_ticket["username"] = username.lstrip("@").lower()
+        open_ticket["full_name"] = full_name
 
-    await state.update_data(ticket_id=ticket["ticket_id"])
-    t_id = int(ticket["ticket_id"])
+    ticket_id = int(open_ticket["ticket_id"])
+    open_ticket["updated_at"] = time.time()
+    await state.update_data(ticket_id=ticket_id)
 
-    uname_part = f"@{html.escape(username)}" if username else "без username"
+    uname_disp = f"@{html.escape(username.lstrip('@'))}" if username else "без username"
     access_summary = format_user_access_summary(user_id, username)
-    title = f"🆕 <b>Новый тикет #{t_id}</b>" if is_new else f"📩 <b>Сообщение в Тикет #{t_id}</b>"
     header = (
-        f"{title}\n"
-        f"👤 От: <b>{html.escape(full_name)}</b> ({uname_part} | ID: <code>{user_id}</code>)\n"
-        f"🔑 Доступ: <i>{html.escape(access_summary)}</i>"
+        f"🆕 <b>Новый Тикет #{ticket_id}</b>\n" if is_new_ticket else f"💬 <b>Новое сообщение в Тикет #{ticket_id}</b>\n"
+    ) + (
+        f"👤 Пользователь: {html.escape(full_name)} ({uname_disp})\n"
+        f"🆔 ID: <code>{user_id}</code> | Доступ: <i>{html.escape(access_summary)}</i>"
     )
 
     is_plain_text = bool(
         message.text and not message.photo and not message.document and not message.video
         and not message.voice and not message.audio and not message.sticker
     )
-    hist_text = message.text if is_plain_text else f"[Вложение] {message.caption or ''}".strip()
-    append_ticket_message(ticket, "user", hist_text)
+    msg_hist_text = message.text if is_plain_text else f"[Вложение] {message.caption or ''}".strip()
+    append_ticket_message(open_ticket, "user", msg_hist_text)
 
     try:
         if is_plain_text:
-            sent_hdr = await message.bot.send_message(
+            sent_to_owner = await message.bot.send_message(
                 chat_id=OWNER_ID,
-                text=f"{header}\n\n💬 <b>Сообщение:</b>\n{html.escape(message.text)}",
-                reply_markup=get_owner_ticket_keyboard(t_id),
+                text=f"{header}\n\n📩 <b>Сообщение:</b>\n{html.escape(message.text)}",
+                reply_markup=get_owner_ticket_keyboard(ticket_id),
             )
-            ticket.setdefault("owner_msg_ids", []).append(sent_hdr.message_id)
+            open_ticket.setdefault("owner_msg_ids", []).append(sent_to_owner.message_id)
         else:
-            sent_hdr = await message.bot.send_message(
-                chat_id=OWNER_ID,
-                text=f"{header}\n\n📎 <i>Вложение от пользователя ниже:</i>",
-                reply_markup=get_owner_ticket_keyboard(t_id),
-            )
-            ticket.setdefault("owner_msg_ids", []).append(sent_hdr.message_id)
+            hdr_msg = await message.bot.send_message(chat_id=OWNER_ID, text=header)
             copied = await message.copy_to(
                 chat_id=OWNER_ID,
-                reply_to_message_id=sent_hdr.message_id,
+                reply_to_message_id=hdr_msg.message_id,
+                reply_markup=get_owner_ticket_keyboard(ticket_id),
             )
-            ticket["owner_msg_ids"].append(copied.message_id)
+            open_ticket.setdefault("owner_msg_ids", []).extend([hdr_msg.message_id, copied.message_id])
 
-        ticket["owner_msg_ids"] = ticket["owner_msg_ids"][-30:]
         save_tickets_db()
-
-        allow_menu = is_user_allowed(user_id, username)
-        confirm_text = (
-            f"✅ <b>Тикет #{t_id} создан!</b> Ваше сообщение отправлено в поддержку. "
-            "Можете дополнить его или дождаться ответа прямо в этом чате."
-            if is_new
-            else f"✅ Сообщение добавлено в <b>Тикет #{t_id}</b> и отправлено в поддержку."
-        )
-        await message.answer(
-            confirm_text,
-            reply_markup=get_user_ticket_keyboard(t_id, allow_menu=allow_menu),
-        )
     except Exception as e:
-        logger.error(f"Ошибка пересылки тикета #{t_id} владельцу {OWNER_ID}: {e}")
+        logger.error(f"Ошибка пересылки тикета #{ticket_id} владельцу {OWNER_ID}: {e}")
         await message.answer(
-            "❌ Не удалось доставить сообщение администратору. Попробуйте позже.",
-            reply_markup=get_user_ticket_keyboard(t_id, allow_menu=is_user_allowed(user_id, username)),
+            "❌ Не удалось доставить сообщение администратору. Попробуйте чуть позже.",
+            reply_markup=get_user_ticket_keyboard(ticket_id, allow_menu=is_user_allowed(user_id, username)),
         )
+        return
+
+    allow_menu = is_user_allowed(user_id, username)
+    confirm_text = (
+        f"✅ <b>Тикет #{ticket_id} создан и отправлен поддержке!</b>\n"
+        "Ожидайте ответа здесь — вы можете дописать ещё детали или прикрепить файлы."
+        if is_new_ticket
+        else f"✅ Сообщение добавлено в <b>Тикет #{ticket_id}</b> и отправлено поддержке."
+    )
+    await message.answer(
+        confirm_text,
+        reply_markup=get_user_ticket_keyboard(ticket_id, allow_menu=allow_menu),
+    )
 
 
-def build_tickets_list_view(filter_status: str = "open") -> Tuple[str, InlineKeyboardMarkup]:
+def build_tickets_list_view(status_filter: str = "open") -> Tuple[str, InlineKeyboardMarkup]:
     all_t = tickets_db.get("tickets", [])
-    open_cnt = sum(1 for t in all_t if t.get("status") == "open")
-    closed_cnt = len(all_t) - open_cnt
-
-    if filter_status == "open":
-        filtered = [t for t in all_t if t.get("status") == "open"]
-        title = f"🟢 <b>Открытые тикеты ({len(filtered)}):</b>"
-        empty_msg = "🟢 <b>Открытых тикетов поддержки нет.</b>"
-        refresh_cb = "admin_tickets_open"
-        switch_btn = InlineKeyboardButton(
-            text=f"📁 Закрытые ({closed_cnt})", callback_data="admin_tickets_closed"
-        )
-    else:
+    if status_filter == "closed":
         filtered = [t for t in all_t if t.get("status") != "open"]
-        title = f"📁 <b>Закрытые тикеты ({len(filtered)}):</b>"
-        empty_msg = "📁 <b>Закрытых тикетов пока нет.</b>"
-        refresh_cb = "admin_tickets_closed"
-        switch_btn = InlineKeyboardButton(
-            text=f"🟢 Открытые ({open_cnt})", callback_data="admin_tickets_open"
-        )
+        title = f"📁 <b>Закрытые тикеты ({len(filtered)})</b>"
+    else:
+        filtered = [t for t in all_t if t.get("status") == "open"]
+        title = f"🟢 <b>Открытые тикеты ({len(filtered)})</b>"
 
-    buttons: List[List[InlineKeyboardButton]] = []
+    rows: List[List[InlineKeyboardButton]] = []
     if not filtered:
-        buttons.append([switch_btn, InlineKeyboardButton(text="🔄 Обновить", callback_data=refresh_cb)])
-        buttons.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
-        return empty_msg, InlineKeyboardMarkup(inline_keyboard=buttons)
-
-    lines = []
-    for t in reversed(filtered[-10:]):
-        t_id = int(t["ticket_id"])
-        u_id = int(t["user_id"])
-        uname_raw = t.get("username")
-        uname = f"@{html.escape(uname_raw)}" if uname_raw else "без username"
-        short_who = f"@{uname_raw}" if uname_raw else str(u_id)
-        fname = html.escape(t.get("full_name") or "Пользователь")
-        updated = format_timestamp(float(t.get("updated_at") or t.get("created_at") or time.time()))
-        lines.append(
-            f"• <b>Тикет #{t_id}</b> — {fname} ({uname}, <code>{u_id}</code>) | {updated}"
-        )
-        if filter_status == "open":
-            buttons.append(
+        body = "\n\n<i>Тикетов в этом разделе пока нет.</i>"
+    else:
+        lines = [""]
+        for t in reversed(filtered[-15:]):
+            t_id = int(t["ticket_id"])
+            t_uid = t.get("user_id")
+            t_uname = f"@{t['username']}" if t.get("username") else (t.get("full_name") or f"ID {t_uid}")
+            msgs = t.get("messages") or []
+            last_preview = msgs[-1]["text"][:45].replace("\n", " ") if msgs else "без текста"
+            lines.append(
+                f"• <b>#{t_id}</b> — {html.escape(str(t_uname))} (<code>{t_uid}</code>)\n"
+                f"  <i>{html.escape(last_preview)}</i>"
+            )
+            rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"🎫 #{t_id} • {short_who}", callback_data=f"admin_ticket_view_{t_id}"
-                    ),
-                    InlineKeyboardButton(
-                        text="💬 Ответить", callback_data=f"ticket_reply_{t_id}"
-                    ),
-                    InlineKeyboardButton(
-                        text="🔒", callback_data=f"owner_close_ticket_{t_id}"
-                    ),
+                        text=f"🎫 #{t_id} • {str(t_uname)[:24]}",
+                        callback_data=f"admin_ticket_view_{t_id}",
+                    )
                 ]
             )
-        else:
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"📁 #{t_id} • {short_who}", callback_data=f"admin_ticket_view_{t_id}"
-                    ),
-                    InlineKeyboardButton(
-                        text="🔓 Открыть", callback_data=f"owner_reopen_ticket_{t_id}"
-                    ),
-                ]
-            )
+        body = "\n".join(lines)
 
-    buttons.append([switch_btn, InlineKeyboardButton(text="🔄 Обновить", callback_data=refresh_cb)])
-    buttons.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
-    return title + "\n\n" + "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+    other_cb = "admin_tickets_closed" if status_filter == "open" else "admin_tickets_open"
+    other_txt = "📁 Закрытые" if status_filter == "open" else "🟢 Открытые"
+    self_cb = "admin_tickets_open" if status_filter == "open" else "admin_tickets_closed"
+
+    rows.append(
+        [
+            InlineKeyboardButton(text=other_txt, callback_data=other_cb),
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=self_cb),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🛠 В админ-панель", callback_data="admin_panel"),
+        ]
+    )
+    return title + body, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_ticket_card_view(ticket: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
     t_id = int(ticket["ticket_id"])
-    u_id = int(ticket["user_id"])
+    t_uid = ticket.get("user_id")
+    t_uname = f"@{html.escape(ticket['username'])}" if ticket.get("username") else "без username"
+    t_name = html.escape(ticket.get("full_name") or "Пользователь")
     is_open = ticket.get("status") == "open"
-    status_lbl = "🟢 Открыт" if is_open else "🔒 Закрыт"
-    uname = f"@{html.escape(ticket['username'])}" if ticket.get("username") else "без username"
-    fname = html.escape(ticket.get("full_name") or "Пользователь")
-    access_summary = format_user_access_summary(u_id, ticket.get("username"))
-    updated = format_timestamp(float(ticket.get("updated_at") or ticket.get("created_at") or time.time()))
+    status_badge = "🟢 Открыт" if is_open else "🔒 Закрыт"
+    created_s = format_timestamp(ticket.get("created_at", time.time()))
 
     msgs = ticket.get("messages") or []
-    if msgs:
-        hist_lines = []
-        for m in msgs[-8:]:
-            who = "👤 Юзер" if m.get("sender") == "user" else "👨‍💻 Поддержка"
-            hist_lines.append(f"<b>{who}:</b> {html.escape(str(m.get('text') or ''))}")
-        history_block = "\n\n📜 <b>История переписки:</b>\n" + "\n".join(hist_lines)
-    else:
-        history_block = "\n\n📜 <i>История сообщений пуста.</i>"
+    hist_lines: List[str] = []
+    for m in msgs[-10:]:
+        who = "👤 Пользователь" if m.get("sender") == "user" else "👨‍💻 Поддержка"
+        hist_lines.append(f"{who}: {html.escape(m.get('text', ''))}")
+    history_block = "\n".join(hist_lines) if hist_lines else "<i>Сообщений в текстовой истории нет (возможно, только медиа без подписи).</i>"
 
     text = (
-        f"🎫 <b>Карточка Тикета #{t_id}</b> [{status_lbl}]\n"
-        f"👤 Пользователь: <b>{fname}</b> ({uname} | ID: <code>{u_id}</code>)\n"
-        f"🔑 Доступ: <i>{html.escape(access_summary)}</i>\n"
-        f"🕒 Обновлён: <code>{updated}</code>"
-        f"{history_block}"
+        f"🎫 <b>Карточка Тикета #{t_id}</b> ({status_badge})\n\n"
+        f"👤 {t_name} ({t_uname})\n"
+        f"🆔 ID: <code>{t_uid}</code>\n"
+        f"🕒 Создан: <code>{created_s}</code>\n\n"
+        f"💬 <b>История переписки:</b>\n{history_block}"
     )
+    if len(text) > 3950:
+        text = text[:3900] + "\n..."
 
     rows: List[List[InlineKeyboardButton]] = []
     if is_open:
@@ -4985,7 +4759,6 @@ async def license_expiration_watcher(bot: Bot) -> None:
                 if uid is None:
                     continue
 
-                # 1. Проверяем сгорание лимитных конвертаций по времени (если нет активной подписки)
                 q_exp = rec.get("quota_expires_at")
                 q_rem = int(rec.get("quota_remaining") or 0)
                 if (
@@ -5010,7 +4783,6 @@ async def license_expiration_watcher(bot: Bot) -> None:
                     except Exception as e:
                         logger.warning(f"Ошибка уведомления {uid} о сгорании конвертаций: {e}")
 
-                # 2. Проверяем истечение безлимитной подписки (если нет активного лимита конвертаций)
                 exp = rec.get("expires_at")
                 if (
                     exp is not None
