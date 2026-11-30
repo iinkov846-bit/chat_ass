@@ -68,11 +68,18 @@ if not BOT_TOKEN or not OWNER_ID:
 # Хранилище лицензий: список словарей вида:
 # {
 #   "user_id": Optional[int],
-#   "username": Optional[str],  # в нижнем регистре, без @
-#   "granted_at": float,        # Unix timestamp выдачи/последнего продления
-#   "expires_at": float,        # Unix timestamp окончания лицензии
-#   "duration_label": str,      # Например, "1m", "9m"
-#   "notified_expired": bool,   # Отправлялось ли уведомление об истечении
+#   "username": Optional[str],          # в нижнем регистре, без @
+#   "granted_at": float,                # Unix timestamp выдачи/последнего продления
+#   "expires_at": Optional[float],      # Unix timestamp окончания безлимитной подписки (None если только лимитные конвертации)
+#   "duration_label": str,              # Например, "1m", "9m"
+#   "notified_expired": bool,           # Отправлялось ли уведомление об истечении подписки
+#   "quota_remaining": int,             # Остаток лимитных конвертаций
+#   "quota_expires_at": Optional[float],# Срок сгорания лимитных конвертаций (None = бессрочно)
+#   "quota_duration_label": str,        # Например, "2h", "3d"
+#   "notified_quota_expired": bool,     # Отправлялось ли уведомление о сгорании конвертаций по времени
+#   "notified_quota_exhausted": bool,   # Отправлялось ли уведомление о полном исчерпании конвертаций
+#   "ever_had_quota": bool,             # Были ли когда-либо выданы лимитные конвертации
+#   "converted_count": int,             # Сколько всего файлов/аккаунтов сконвертировано пользователем
 # }
 licenses_db: List[Dict[str, Any]] = []
 
@@ -181,31 +188,67 @@ def format_remaining(seconds: float) -> str:
     return " ".join(parts)
 
 
+def has_active_subscription(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
+    ts = now if now is not None else time.time()
+    exp = rec.get("expires_at")
+    return exp is not None and exp > ts
+
+
+def has_active_quota(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
+    ts = now if now is not None else time.time()
+    rem = int(rec.get("quota_remaining") or 0)
+    if rem <= 0:
+        return False
+    q_exp = rec.get("quota_expires_at")
+    return q_exp is None or q_exp > ts
+
+
+def is_record_active(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
+    return has_active_subscription(rec, now) or has_active_quota(rec, now)
+
+
 def build_export_payload() -> Dict[str, Any]:
-    """Формирует структуру базы данных с актуальным остатком времени для экспорта."""
+    """Формирует структуру базы данных с актуальным остатком времени, лимитами и статистикой конвертаций."""
     now = time.time()
     exported_records = []
     for rec in licenses_db:
-        remaining = max(0, int(rec["expires_at"] - now))
-        is_active = rec["expires_at"] > now
+        exp = rec.get("expires_at")
+        q_exp = rec.get("quota_expires_at")
+        sub_active = has_active_subscription(rec, now)
+        quota_active = has_active_quota(rec, now)
+        is_active = sub_active or quota_active
+
+        remaining = max(0, int(exp - now)) if exp is not None else 0
+        q_remaining_sec = max(0, int(q_exp - now)) if q_exp is not None else None
+
         exported_records.append(
             {
                 "user_id": rec.get("user_id"),
                 "username": rec.get("username"),
                 "granted_at": rec.get("granted_at"),
                 "granted_at_utc": format_timestamp(rec["granted_at"]) if rec.get("granted_at") else None,
-                "expires_at": rec["expires_at"],
-                "expires_at_utc": format_timestamp(rec["expires_at"]),
-                "remaining_seconds": remaining,
-                "remaining_human": format_remaining(rec["expires_at"] - now),
+                "expires_at": exp,
+                "expires_at_utc": format_timestamp(exp) if exp is not None else None,
+                "remaining_seconds": remaining if exp is not None else None,
+                "remaining_human": format_remaining(exp - now) if exp is not None else "нет подписки",
                 "status": "active" if is_active else "expired",
                 "duration_label": rec.get("duration_label", ""),
                 "notified_expired": bool(rec.get("notified_expired", False)),
+                "quota_remaining": int(rec.get("quota_remaining") or 0),
+                "quota_expires_at": q_exp,
+                "quota_expires_at_utc": format_timestamp(q_exp) if q_exp is not None else None,
+                "quota_remaining_seconds": q_remaining_sec,
+                "quota_duration_label": rec.get("quota_duration_label", ""),
+                "notified_quota_expired": bool(rec.get("notified_quota_expired", False)),
+                "notified_quota_exhausted": bool(rec.get("notified_quota_exhausted", False)),
+                "quota_burned": bool(rec.get("quota_burned", False)),
+                "ever_had_quota": bool(rec.get("ever_had_quota", False)),
+                "converted_count": int(rec.get("converted_count") or 0),
             }
         )
 
     return {
-        "version": 1,
+        "version": 2,
         "exported_at": now,
         "exported_at_utc": format_timestamp(now),
         "licenses": exported_records,
@@ -223,7 +266,7 @@ def save_licenses_db() -> None:
 
 
 def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
-    """Проверяет и нормализует загруженные записи лицензий."""
+    """Проверяет и нормализует загруженные записи лицензий (совместимо с v1 и v2)."""
     if isinstance(raw_data, dict):
         items = raw_data.get("licenses")
     elif isinstance(raw_data, list):
@@ -263,10 +306,22 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
             base = float(exported_at) if exported_at is not None else now
             expires_at = base + rem
 
-        if expires_at is None:
-            raise ValueError(f"В записи #{idx + 1} отсутствует expires_at.")
+        quota_remaining = int(item.get("quota_remaining") or 0)
+        quota_expires_at_raw = item.get("quota_expires_at")
+        if quota_expires_at_raw is None and item.get("quota_remaining_seconds") is not None:
+            q_rem_s = float(item["quota_remaining_seconds"])
+            base = float(exported_at) if exported_at is not None else now
+            quota_expires_at_raw = base + q_rem_s
 
-        expires_ts = float(expires_at)
+        quota_expires_ts = float(quota_expires_at_raw) if quota_expires_at_raw is not None else None
+        ever_had_quota = bool(
+            item.get("ever_had_quota", quota_remaining > 0 or quota_expires_ts is not None)
+        )
+
+        if expires_at is None and not ever_had_quota:
+            raise ValueError(f"В записи #{idx + 1} отсутствуют expires_at и параметры лимита.")
+
+        expires_ts = float(expires_at) if expires_at is not None else None
         granted_ts = float(item.get("granted_at") or now)
 
         normalized.append(
@@ -277,6 +332,14 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
                 "expires_at": expires_ts,
                 "duration_label": str(item.get("duration_label") or ""),
                 "notified_expired": bool(item.get("notified_expired", False)),
+                "quota_remaining": max(0, quota_remaining),
+                "quota_expires_at": quota_expires_ts,
+                "quota_duration_label": str(item.get("quota_duration_label") or ""),
+                "notified_quota_expired": bool(item.get("notified_quota_expired", False)),
+                "notified_quota_exhausted": bool(item.get("notified_quota_exhausted", False)),
+                "quota_burned": bool(item.get("quota_burned", False)),
+                "ever_had_quota": ever_had_quota,
+                "converted_count": max(0, int(item.get("converted_count") or 0)),
             }
         )
 
@@ -333,11 +396,31 @@ def bind_user_identity(
     if record.get("user_id") is None:
         existing_by_id = find_license_record(user_id=user_id, username=None)
         if existing_by_id and existing_by_id is not record:
-            if existing_by_id["expires_at"] > record["expires_at"]:
-                record["expires_at"] = existing_by_id["expires_at"]
-                record["granted_at"] = existing_by_id["granted_at"]
+            exp_cur = record.get("expires_at")
+            exp_other = existing_by_id.get("expires_at")
+            if exp_other is not None and (exp_cur is None or exp_other > exp_cur):
+                record["expires_at"] = exp_other
+                record["granted_at"] = existing_by_id.get("granted_at", record.get("granted_at"))
                 record["duration_label"] = existing_by_id.get("duration_label", "")
                 record["notified_expired"] = existing_by_id.get("notified_expired", False)
+
+            record["converted_count"] = int(record.get("converted_count") or 0) + int(
+                existing_by_id.get("converted_count") or 0
+            )
+
+            other_q = int(existing_by_id.get("quota_remaining") or 0)
+            if other_q > 0 and has_active_quota(existing_by_id):
+                record["quota_remaining"] = int(record.get("quota_remaining") or 0) + other_q
+                record["ever_had_quota"] = True
+                other_q_exp = existing_by_id.get("quota_expires_at")
+                cur_q_exp = record.get("quota_expires_at")
+                if other_q_exp is not None and (cur_q_exp is None or other_q_exp > cur_q_exp):
+                    record["quota_expires_at"] = other_q_exp
+                    record["quota_duration_label"] = existing_by_id.get("quota_duration_label", "")
+                record["notified_quota_expired"] = False
+                record["notified_quota_exhausted"] = False
+                record["quota_burned"] = False
+
             licenses_db.remove(existing_by_id)
         record["user_id"] = user_id
         changed = True
@@ -355,10 +438,12 @@ def get_user_access_status(
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     """
     Проверяет статус доступа пользователя:
-    - "owner"   — владелец бота
-    - "active"  — есть активная лицензия
-    - "expired" — лицензия была, но истекла
-    - "none"    — лицензии никогда не было
+    - "owner"           — владелец бота
+    - "active"          — есть активная подписка или активные лимитные конвертации
+    - "quota_expired"   — неиспользованные лимитные конвертации сгорели по времени
+    - "quota_exhausted" — все выданные лимитные конвертации использованы (0 осталось)
+    - "expired"         — временная подписка истекла
+    - "none"            — лицензии никогда не было
     """
     if user_id == OWNER_ID:
         return "owner", None
@@ -368,10 +453,31 @@ def get_user_access_status(
         return "none", None
 
     bind_user_identity(record, user_id, username)
+    now = time.time()
 
-    if record["expires_at"] > time.time():
+    if has_active_subscription(record, now) or has_active_quota(record, now):
         return "active", record
-    return "expired", record
+
+    q_exp = record.get("quota_expires_at")
+    q_rem = int(record.get("quota_remaining") or 0)
+    ever_q = bool(record.get("ever_had_quota", False))
+
+    if ever_q and q_exp is not None and q_exp <= now and (
+        q_rem > 0 or record.get("quota_burned") or record.get("notified_quota_expired")
+    ):
+        if q_rem > 0 or not record.get("quota_burned"):
+            record["quota_remaining"] = 0
+            record["quota_burned"] = True
+            save_licenses_db()
+        return "quota_expired", record
+
+    if ever_q and q_rem <= 0:
+        return "quota_exhausted", record
+
+    if record.get("expires_at") is not None and record["expires_at"] <= now:
+        return "expired", record
+
+    return "none", None
 
 
 def is_user_allowed(user_id: int, username: Optional[str]) -> bool:
@@ -401,6 +507,29 @@ def build_expired_text(user_id: int, record: Dict[str, Any]) -> str:
     )
 
 
+def build_quota_expired_text(user_id: int, record: Dict[str, Any], burned: Optional[int] = None) -> str:
+    q_exp = record.get("quota_expires_at")
+    exp_str = f"<code>{format_timestamp(q_exp)}</code>" if q_exp is not None else "по истечении времени"
+    burned_line = f" (сгорело неиспользованных: <b>{burned}</b>)" if burned else ""
+    return (
+        "⌛️ <b>Ваши конвертации закончились (истёк срок)!</b>\n\n"
+        f"Время действия лимитных конвертаций истекло {exp_str}{burned_line}.\n"
+        f"Чтобы получить новые конвертации или подписку, обратитесь к администратору "
+        f"({html.escape(ADMIN_CONTACT)}) и отправьте ему ваш ID:\n\n"
+        f"Ваш ID: <code>{user_id}</code>"
+    )
+
+
+def build_quota_exhausted_text(user_id: int) -> str:
+    return (
+        "📭 <b>Все ваши конвертации использованы!</b>\n\n"
+        "Доступный лимит конвертаций полностью исчерпан (осталось: <b>0</b>).\n"
+        f"Чтобы пополнить лимит конвертаций или оформить безлимитную подписку, обратитесь к администратору "
+        f"({html.escape(ADMIN_CONTACT)}) и отправьте ему ваш ID:\n\n"
+        f"Ваш ID: <code>{user_id}</code>"
+    )
+
+
 def build_no_access_text(user_id: int) -> str:
     return (
         "⛔️ <b>У вас нет доступа к этому боту.</b>\n\n"
@@ -410,47 +539,105 @@ def build_no_access_text(user_id: int) -> str:
     )
 
 
+def build_denial_text(user_id: int, status: str, record: Optional[Dict[str, Any]]) -> str:
+    if status == "quota_expired" and record is not None:
+        return build_quota_expired_text(user_id, record)
+    if status == "quota_exhausted":
+        return build_quota_exhausted_text(user_id)
+    if status == "expired" and record is not None:
+        return build_expired_text(user_id, record)
+    return build_no_access_text(user_id)
+
+
+def mark_denial_notified(status: str, record: Optional[Dict[str, Any]]) -> None:
+    if record is None:
+        return
+    changed = False
+    if status == "expired" and not record.get("notified_expired"):
+        record["notified_expired"] = True
+        changed = True
+    elif status == "quota_expired" and not record.get("notified_quota_expired"):
+        record["notified_quota_expired"] = True
+        changed = True
+    elif status == "quota_exhausted" and not record.get("notified_quota_exhausted"):
+        record["notified_quota_exhausted"] = True
+        changed = True
+    if changed:
+        save_licenses_db()
+
+
 async def deny_access_message(
     message: Message, status: str, record: Optional[Dict[str, Any]]
 ) -> None:
-    """Отправляет пользователю сообщение об отсутствии или истечении лицензии."""
+    """Отправляет пользователю сообщение об отсутствии, исчерпании или истечении лицензии."""
     if not message.from_user:
         return
     user_id = message.from_user.id
-    if status == "expired" and record is not None:
-        if not record.get("notified_expired"):
-            record["notified_expired"] = True
-            save_licenses_db()
-        await message.answer(build_expired_text(user_id, record))
-    else:
-        await message.answer(build_no_access_text(user_id))
+    mark_denial_notified(status, record)
+    await message.answer(build_denial_text(user_id, status, record))
 
 
 async def deny_access_callback(
     callback: CallbackQuery, status: str, record: Optional[Dict[str, Any]]
 ) -> None:
-    """Отправляет пользователю уведомление при нажатии inline-кнопки без активной лицензии."""
+    """Отправляет пользователю уведомление при нажатии inline-кнопки без активного доступа."""
     user_id = callback.from_user.id
-    if status == "expired" and record is not None:
-        if not record.get("notified_expired"):
-            record["notified_expired"] = True
-            save_licenses_db()
-        await callback.answer(
-            f"⌛️ Лицензия закончилась! Обратитесь к {ADMIN_CONTACT} для продления.",
-            show_alert=True,
-        )
-        if callback.message:
-            await callback.message.answer(build_expired_text(user_id, record))
+    mark_denial_notified(status, record)
+
+    if status == "quota_expired":
+        alert = f"⌛️ Срок конвертаций истёк! Обратитесь к {ADMIN_CONTACT}."
+    elif status == "quota_exhausted":
+        alert = f"📭 Все конвертации использованы! Обратитесь к {ADMIN_CONTACT}."
+    elif status == "expired":
+        alert = f"⌛️ Лицензия закончилась! Обратитесь к {ADMIN_CONTACT} для продления."
     else:
-        await callback.answer("⛔️ У вас нет доступа.", show_alert=True)
-        if callback.message:
-            await callback.message.answer(build_no_access_text(user_id))
+        alert = "⛔️ У вас нет доступа."
+
+    await callback.answer(alert, show_alert=True)
+    if callback.message:
+        await callback.message.answer(build_denial_text(user_id, status, record))
+
+
+def record_user_conversion(
+    user_id: int, username: Optional[str], count: int = 1
+) -> Tuple[bool, Optional[str]]:
+    """
+    Увеличивает счётчик сконвертированных файлов и списывает лимитные конвертации (если нет безлимита).
+    Возвращает (still_has_access, exhausted_notice_text_or_None).
+    """
+    if count <= 0:
+        return True, None
+    if user_id == OWNER_ID:
+        return True, None
+
+    rec = find_license_record(user_id=user_id, username=username)
+    if not rec:
+        return False, build_no_access_text(user_id)
+
+    rec["converted_count"] = int(rec.get("converted_count") or 0) + count
+    now = time.time()
+
+    if has_active_subscription(rec, now):
+        save_licenses_db()
+        return True, None
+
+    cur_q = int(rec.get("quota_remaining") or 0)
+    new_q = max(0, cur_q - count)
+    rec["quota_remaining"] = new_q
+
+    if new_q == 0 and rec.get("ever_had_quota"):
+        rec["notified_quota_exhausted"] = True
+        save_licenses_db()
+        return False, build_quota_exhausted_text(user_id)
+
+    save_licenses_db()
+    return new_q > 0, None
 
 
 def create_database_zip() -> Tuple[str, int, int, int]:
     """
     Создаёт .zip архив с локальной базой данных (licenses.json) и текстовым отчётом
-    (licenses_report.txt) с остатком времени каждого пользователя.
+    (licenses_report.txt) с остатком времени, лимитом и числом конвертаций каждого пользователя.
     Возвращает (zip_path, total, active_count, expired_count).
     """
     now = time.time()
@@ -462,8 +649,8 @@ def create_database_zip() -> Tuple[str, int, int, int]:
 
     report_lines = [
         f"Экспорт базы лицензий: {payload['exported_at_utc']}",
-        f"Всего записей: {len(records)} | Активных: {active_count} | Истекших: {expired_count}",
-        "=" * 70,
+        f"Всего записей: {len(records)} | Активных: {active_count} | Неактивных: {expired_count}",
+        "=" * 80,
         "",
     ]
 
@@ -473,11 +660,14 @@ def create_database_zip() -> Tuple[str, int, int, int]:
         for i, rec in enumerate(records, start=1):
             uid_str = str(rec["user_id"]) if rec["user_id"] is not None else "-"
             uname_str = f"@{rec['username']}" if rec["username"] else "-"
-            status_str = "АКТИВНА" if rec["status"] == "active" else "ИСТЕКЛА"
+            status_str = "АКТИВНА" if rec["status"] == "active" else "НЕАКТИВНА"
+            q_rem = rec.get("quota_remaining", 0)
+            q_exp = rec.get("quota_expires_at_utc") or "бессрочно"
+            conv_cnt = rec.get("converted_count", 0)
+            sub_info = f"Подписка: {rec['remaining_human']} (до {rec['expires_at_utc']})" if rec.get("expires_at") else "Подписка: нет"
             report_lines.append(
-                f"{i}. ID: {uid_str} | Username: {uname_str} | "
-                f"Статус: {status_str} | Осталось: {rec['remaining_human']} | "
-                f"До: {rec['expires_at_utc']}"
+                f"{i}. ID: {uid_str} | Username: {uname_str} | Статус: {status_str} | "
+                f"{sub_info} | Лимит: {q_rem} шт. ({q_exp}) | Сконвертировано: {conv_cnt} шт."
             )
 
     stamp = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -525,7 +715,7 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     save_licenses_db()
 
     now = time.time()
-    active_count = sum(1 for rec in licenses_db if rec["expires_at"] > now)
+    active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
     expired_count = len(licenses_db) - active_count
     return len(licenses_db), active_count, expired_count
 
@@ -742,14 +932,19 @@ async def cmd_license(message: Message):
     if len(args) < 2:
         await message.answer(
             "⚙️ <b>Управление доступом и лицензиями:</b>\n\n"
-            "<code>/license add ID_или_@username &lt;время&gt;</code> — выдать или продлить доступ\n"
+            "<code>/license add ID_или_@username &lt;время&gt;</code> — безлимитная подписка\n"
             "<i>Примеры:</i>\n"
             "• <code>/license add 123456789 1m</code> (1 месяц)\n"
-            "• <code>/license add @username 9m</code> (9 месяцев)\n"
-            "• <code>/license add @username 14d</code> (14 дней)\n\n"
+            "• <code>/license add @username 9m</code> (9 месяцев)\n\n"
+            "<code>/license amount ID_или_@username &lt;кол-во&gt;</code> — лимитные конвертации (бессрочно)\n"
+            "<code>/license amount ID_или_@username &lt;кол-во&gt; &lt;время&gt;</code> — лимитные конвертации на время\n"
+            "<i>Примеры:</i>\n"
+            "• <code>/license amount @username 5</code> (5 конвертаций без срока)\n"
+            "• <code>/license amount @username 5 2h</code> (5 конвертаций на 2 часа)\n"
+            "• <code>/license amount 123456789 10 3d</code> (10 конвертаций на 3 дня)\n\n"
             "<code>/license del ID_или_@username</code> — забрать доступ\n"
-            "<code>/license list</code> — список лицензий и остаток времени\n"
-            "<code>/license clean</code> — удалить истекшие лицензии"
+            "<code>/license list</code> — список лицензий, остаток и статистика конвертаций\n"
+            "<code>/license clean</code> — удалить неактивные лицензии"
         )
         return
 
@@ -763,37 +958,73 @@ async def cmd_license(message: Message):
 
         lines = []
         active_cnt = 0
-        for rec in sorted(licenses_db, key=lambda r: r["expires_at"], reverse=True):
+        total_converted = 0
+
+        def _sort_key(r: Dict[str, Any]) -> Tuple[int, float]:
+            act = 1 if is_record_active(r, now) else 0
+            exp_val = r.get("expires_at") or r.get("quota_expires_at") or 0.0
+            return (act, float(exp_val))
+
+        for rec in sorted(licenses_db, key=_sort_key, reverse=True):
             label = format_target_label(rec)
-            rem_sec = rec["expires_at"] - now
-            if rem_sec > 0:
+            converted = int(rec.get("converted_count") or 0)
+            total_converted += converted
+
+            if has_active_subscription(rec, now):
                 active_cnt += 1
+                rem_sec = rec["expires_at"] - now
                 lines.append(
-                    f"✅ {label} — осталось <b>{format_remaining(rem_sec)}</b> "
-                    f"(до <code>{format_timestamp(rec['expires_at'])}</code>)"
+                    f"✅ {label} — Безлимит, осталось <b>{format_remaining(rem_sec)}</b> "
+                    f"(до <code>{format_timestamp(rec['expires_at'])}</code>) | "
+                    f"Сконвертировано: <b>{converted}</b>"
+                )
+            elif has_active_quota(rec, now):
+                active_cnt += 1
+                q_rem = int(rec.get("quota_remaining") or 0)
+                q_exp = rec.get("quota_expires_at")
+                if q_exp is not None:
+                    q_info = f"сгорят через <b>{format_remaining(q_exp - now)}</b>"
+                else:
+                    q_info = "бессрочно"
+                lines.append(
+                    f"🎟 {label} — Лимит: <b>{q_rem}</b> конв. ({q_info}) | "
+                    f"Сконвертировано: <b>{converted}</b>"
                 )
             else:
+                q_exp = rec.get("quota_expires_at")
+                exp = rec.get("expires_at")
+                q_rem_val = int(rec.get("quota_remaining") or 0)
+                if rec.get("ever_had_quota") and q_exp is not None and q_exp <= now and (
+                    q_rem_val > 0 or rec.get("quota_burned") or rec.get("notified_quota_expired")
+                ):
+                    reason = f"конвертации сгорели <code>{format_timestamp(q_exp)}</code>"
+                elif rec.get("ever_had_quota") and q_rem_val <= 0:
+                    reason = "конвертации исчерпаны (0)"
+                elif exp is not None:
+                    reason = f"подписка истекла <code>{format_timestamp(exp)}</code>"
+                else:
+                    reason = "неактивна"
                 lines.append(
-                    f"⌛️ {label} — <b>истекла</b> "
-                    f"(<code>{format_timestamp(rec['expires_at'])}</code>)"
+                    f"⌛️ {label} — {reason} | Сконвертировано: <b>{converted}</b>"
                 )
 
         header = (
             f"📋 <b>Список лицензий ({len(licenses_db)}):</b>\n"
-            f"Активных: <b>{active_cnt}</b> | Истекших: <b>{len(licenses_db) - active_cnt}</b>\n\n"
+            f"Активных: <b>{active_cnt}</b> | Неактивных: <b>{len(licenses_db) - active_cnt}</b> | "
+            f"Всего конвертаций: <b>{total_converted}</b>\n\n"
         )
         text = header + "\n".join(lines)
         if len(text) > 3900:
-            text = header + "\n".join(lines[:40]) + f"\n\n...и еще {len(lines) - 40} (полный список в /database down)"
+            text = header + "\n".join(lines[:35]) + f"\n\n...и еще {len(lines) - 35} (полный список в /database down)"
         await message.answer(text)
         return
 
     if action == "clean":
         before = len(licenses_db)
-        licenses_db[:] = [rec for rec in licenses_db if rec["expires_at"] > now]
+        licenses_db[:] = [rec for rec in licenses_db if is_record_active(rec, now)]
         removed = before - len(licenses_db)
         save_licenses_db()
-        await message.answer(f"🧹 Удалено истекших лицензий: <b>{removed}</b>.")
+        await message.answer(f"🧹 Удалено неактивных лицензий: <b>{removed}</b>.")
         return
 
     if len(args) < 3:
@@ -819,7 +1050,7 @@ async def cmd_license(message: Message):
 
         duration_arg = args[3].strip()
         existing = find_license_record(user_id=uid, username=uname)
-        base_ts = existing["expires_at"] if existing and existing["expires_at"] > now else now
+        base_ts = existing["expires_at"] if existing and has_active_subscription(existing, now) else now
         new_expires_at, norm_label = parse_duration(duration_arg, base_ts=base_ts)
 
         if new_expires_at is None or norm_label is None:
@@ -831,7 +1062,7 @@ async def cmd_license(message: Message):
             return
 
         if existing:
-            was_active = existing["expires_at"] > now
+            was_active = has_active_subscription(existing, now)
             existing["granted_at"] = now
             existing["expires_at"] = new_expires_at
             existing["duration_label"] = norm_label
@@ -850,6 +1081,14 @@ async def cmd_license(message: Message):
                 "expires_at": new_expires_at,
                 "duration_label": norm_label,
                 "notified_expired": False,
+                "quota_remaining": 0,
+                "quota_expires_at": None,
+                "quota_duration_label": "",
+                "notified_quota_expired": False,
+                "notified_quota_exhausted": False,
+                "quota_burned": False,
+                "ever_had_quota": False,
+                "converted_count": 0,
             }
             licenses_db.append(new_rec)
             target_label = format_target_label(new_rec)
@@ -858,9 +1097,99 @@ async def cmd_license(message: Message):
         save_licenses_db()
         remaining_str = format_remaining(new_expires_at - now)
         await message.answer(
-            f"✅ Лицензия для {target_label} {verb} (+<code>{norm_label}</code>).\n"
+            f"✅ Безлимитная лицензия для {target_label} {verb} (+<code>{norm_label}</code>).\n"
             f"⏳ Осталось: <b>{remaining_str}</b>\n"
             f"📅 Действует до: <code>{format_timestamp(new_expires_at)}</code>"
+        )
+
+    elif action == "amount":
+        if len(args) < 4 or not args[3].isdigit() or int(args[3]) <= 0:
+            await message.answer(
+                "⚠️ Укажите положительное количество конвертаций.\n"
+                "Примеры:\n"
+                "• <code>/license amount ID_или_@username 5</code> (бессрочно)\n"
+                "• <code>/license amount ID_или_@username 5 2h</code> (на 2 часа)\n"
+                "• <code>/license amount ID_или_@username 10 3d</code> (на 3 дня)"
+            )
+            return
+
+        amount_val = int(args[3])
+        duration_arg = args[4].strip() if len(args) >= 5 else None
+
+        existing = find_license_record(user_id=uid, username=uname)
+
+        new_q_exp: Optional[float] = None
+        norm_q_label = ""
+        if duration_arg is not None:
+            q_base = (
+                existing["quota_expires_at"]
+                if existing and has_active_quota(existing, now) and existing.get("quota_expires_at")
+                else now
+            )
+            new_q_exp, norm_q_label = parse_duration(duration_arg, base_ts=q_base)
+            if new_q_exp is None or norm_q_label is None:
+                await message.answer(
+                    "⚠️ Неверный формат времени для лимита.\n"
+                    "Примеры: <code>2h</code> (2 часа), <code>3d</code> (3 дня), <code>1w</code> (неделя), <code>1m</code> (месяц)."
+                )
+                return
+
+        if existing:
+            prev_active_q = int(existing.get("quota_remaining") or 0) if has_active_quota(existing, now) else 0
+            existing["quota_remaining"] = prev_active_q + amount_val
+            if duration_arg is not None:
+                existing["quota_expires_at"] = new_q_exp
+                existing["quota_duration_label"] = norm_q_label
+            elif prev_active_q == 0:
+                existing["quota_expires_at"] = None
+                existing["quota_duration_label"] = ""
+
+            existing["notified_quota_expired"] = False
+            existing["notified_quota_exhausted"] = False
+            existing["quota_burned"] = False
+            existing["ever_had_quota"] = True
+            if uid is not None and existing.get("user_id") is None:
+                existing["user_id"] = uid
+            if uname is not None and not existing.get("username"):
+                existing["username"] = uname
+            target_label = format_target_label(existing)
+            total_q = existing["quota_remaining"]
+            final_q_exp = existing.get("quota_expires_at")
+        else:
+            new_rec = {
+                "user_id": uid,
+                "username": uname,
+                "granted_at": now,
+                "expires_at": None,
+                "duration_label": "",
+                "notified_expired": False,
+                "quota_remaining": amount_val,
+                "quota_expires_at": new_q_exp,
+                "quota_duration_label": norm_q_label,
+                "notified_quota_expired": False,
+                "notified_quota_exhausted": False,
+                "quota_burned": False,
+                "ever_had_quota": True,
+                "converted_count": 0,
+            }
+            licenses_db.append(new_rec)
+            target_label = format_target_label(new_rec)
+            total_q = amount_val
+            final_q_exp = new_q_exp
+
+        save_licenses_db()
+        if final_q_exp is not None:
+            exp_note = (
+                f"⏳ Срок действия: <b>{format_remaining(final_q_exp - now)}</b> "
+                f"(до <code>{format_timestamp(final_q_exp)}</code>)"
+            )
+        else:
+            exp_note = "⏳ Срок действия: <b>бессрочно</b>"
+
+        await message.answer(
+            f"🎟 Пользователю {target_label} выдано конвертаций: +<b>{amount_val}</b>.\n"
+            f"📦 Доступно сейчас: <b>{total_q}</b> шт.\n"
+            f"{exp_note}"
         )
 
     elif action == "del":
@@ -873,7 +1202,7 @@ async def cmd_license(message: Message):
         else:
             await message.answer("ℹ️ Пользователь не найден в базе лицензий.")
     else:
-        await message.answer("⚠️ Неизвестная подкоманда. Используйте add, del, list или clean.")
+        await message.answer("⚠️ Неизвестная подкоманда. Используйте add, amount, del, list или clean.")
 
 
 async def handle_uploaded_db_document(message: Message, state: FSMContext, document_msg: Message) -> None:
@@ -1052,7 +1381,7 @@ async def cmd_cancel(message: Message, state: FSMContext):
             "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
             reply_markup=get_format_keyboard(),
         )
-    elif status == "expired" and record is not None:
+    elif status in ("expired", "quota_expired", "quota_exhausted"):
         await deny_access_message(message, status, record)
     else:
         await message.answer("❌ Операция отменена.")
@@ -1077,11 +1406,26 @@ async def cmd_start(message: Message, state: FSMContext):
     await enter_menu_mode(state)
     license_info = ""
     if status == "active" and record is not None:
-        rem = format_remaining(record["expires_at"] - time.time())
-        license_info = (
-            f"\n\n⏳ Ваша лицензия активна ещё: <b>{rem}</b> "
-            f"(до <code>{format_timestamp(record['expires_at'])}</code>)"
-        )
+        now = time.time()
+        converted = int(record.get("converted_count") or 0)
+        if has_active_subscription(record, now):
+            rem = format_remaining(record["expires_at"] - now)
+            license_info = (
+                f"\n\n⏳ Ваша подписка активна ещё: <b>{rem}</b> (безлимит)\n"
+                f"📅 До: <code>{format_timestamp(record['expires_at'])}</code>\n"
+                f"📊 Сконвертировано файлов: <b>{converted}</b>"
+            )
+        else:
+            q_rem = int(record.get("quota_remaining") or 0)
+            q_exp = record.get("quota_expires_at")
+            if q_exp is not None:
+                q_line = (
+                    f"🎟 Доступно конвертаций: <b>{q_rem}</b> "
+                    f"(сгорят через <b>{format_remaining(q_exp - now)}</b>, до <code>{format_timestamp(q_exp)}</code>)"
+                )
+            else:
+                q_line = f"🎟 Доступно конвертаций: <b>{q_rem}</b> (бессрочно)"
+            license_info = f"\n\n{q_line}\n📊 Сконвертировано файлов: <b>{converted}</b>"
 
     await message.answer(
         "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
@@ -1431,23 +1775,37 @@ async def process_converter_direction(callback: CallbackQuery, state: FSMContext
 
 
 async def run_session_to_tdata_conversion(
-    message: Message, state: FSMContext, user_id: int, session_path: str, json_path: Optional[str], work_dir: str
+    message: Message,
+    state: FSMContext,
+    user_id: int,
+    session_path: str,
+    json_path: Optional[str],
+    work_dir: str,
+    username: Optional[str] = None,
 ) -> None:
     wait_msg = await message.answer("⏳ Конвертирую <code>.session + .json</code> в <code>TData</code>...")
     try:
         zip_path, base_label = await convert_session_pair_to_tdata(
             session_path=session_path, json_path=json_path, work_dir=work_dir
         )
+        still_active, notice_text = record_user_conversion(user_id, username, count=1)
         await message.answer_document(
             document=FSInputFile(zip_path, filename=f"{base_label}_tdata.zip"),
             caption=(
                 f"🎉 <b>Готово!</b> Файл <code>.session</code> конвертирован в <code>TData</code> "
-                f"(<code>{html.escape(base_label)}</code>).\n\n"
-                "Выберите следующее действие:"
+                f"(<code>{html.escape(base_label)}</code>)."
+                + ("\n\nВыберите следующее действие:" if still_active else "")
             ),
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard() if still_active else None,
         )
         await wait_msg.delete()
+        await cleanup_convert_session(user_id)
+        if still_active:
+            await enter_menu_mode(state)
+        else:
+            await state.clear()
+            if notice_text:
+                await message.answer(notice_text)
     except Exception as e:
         logger.error(f"Ошибка конвертации .session -> TData для {user_id}: {e}")
         await cleanup_convert_session(user_id)
@@ -1458,8 +1816,6 @@ async def run_session_to_tdata_conversion(
             reply_markup=get_format_keyboard(),
         )
         return
-    await cleanup_convert_session(user_id)
-    await enter_menu_mode(state)
 
 
 @router.message(ConvertStates.waiting_for_session_files)
@@ -1546,7 +1902,8 @@ async def process_session_to_tdata_files(message: Message, state: FSMContext):
                 return
 
             await run_session_to_tdata_conversion(
-                message, state, user_id, chosen_session, chosen_json, temp_dir
+                message, state, user_id, chosen_session, chosen_json, temp_dir,
+                username=message.from_user.username,
             )
             return
 
@@ -1561,7 +1918,8 @@ async def process_session_to_tdata_files(message: Message, state: FSMContext):
         if session_path and json_path:
             conv_data["converting"] = True
             await run_session_to_tdata_conversion(
-                message, state, user_id, session_path, json_path, temp_dir
+                message, state, user_id, session_path, json_path, temp_dir,
+                username=message.from_user.username,
             )
             return
 
@@ -1616,6 +1974,7 @@ async def process_session_only_callback(callback: CallbackQuery, state: FSMConte
         conv_data["session_path"],
         conv_data.get("json_path"),
         conv_data["temp_dir"],
+        username=callback.from_user.username,
     )
 
 
@@ -1626,6 +1985,7 @@ async def send_converted_tdata_accounts(
     selected_indices: List[int],
     accounts: List[Any],
     work_dir: str,
+    username: Optional[str] = None,
 ) -> None:
     wait_msg = await target_message.answer(
         f"⏳ Конвертирую выбранные аккаунты ({len(selected_indices)}) в <code>.session + .json</code>..."
@@ -1636,6 +1996,10 @@ async def send_converted_tdata_accounts(
         for idx in selected_indices:
             res = await convert_single_tdata_account(accounts[idx], idx, work_dir)
             converted_results.append(res)
+
+        still_active, notice_text = record_user_conversion(
+            user_id, username, count=len(converted_results)
+        )
 
         if len(converted_results) <= 4:
             for i, (sess_file, json_file, label) in enumerate(converted_results):
@@ -1649,13 +2013,13 @@ async def send_converted_tdata_accounts(
                 if is_last:
                     caption = (
                         f"🎉 <b>Готово!</b> Конвертация <code>TData ➤ .session + .json</code> завершена.\n"
-                        f"Последний аккаунт: <code>{html.escape(label)}</code>.\n\n"
-                        "Выберите следующее действие:"
+                        f"Последний аккаунт: <code>{html.escape(label)}</code>."
+                        + ("\n\nВыберите следующее действие:" if still_active else "")
                     )
                 await target_message.answer_document(
                     document=FSInputFile(json_file, filename=os.path.basename(json_file)),
                     caption=caption,
-                    reply_markup=get_format_keyboard() if is_last else None,
+                    reply_markup=(get_format_keyboard() if (is_last and still_active) else None),
                 )
         else:
             pack_dir = os.path.join(work_dir, "sessions_pack")
@@ -1669,23 +2033,29 @@ async def send_converted_tdata_accounts(
             await target_message.answer_document(
                 document=FSInputFile(zip_path, filename="converted_sessions.zip"),
                 caption=(
-                    f"🎉 <b>Готово!</b> Конвертировано аккаунтов: <b>{len(converted_results)}</b>.\n\n"
-                    "Выберите следующее действие:"
+                    f"🎉 <b>Готово!</b> Конвертировано аккаунтов: <b>{len(converted_results)}</b>."
+                    + ("\n\nВыберите следующее действие:" if still_active else "")
                 ),
-                reply_markup=get_format_keyboard(),
+                reply_markup=get_format_keyboard() if still_active else None,
             )
 
         await wait_msg.delete()
+        await cleanup_convert_session(user_id)
+        if still_active:
+            await enter_menu_mode(state)
+        else:
+            await state.clear()
+            if notice_text:
+                await target_message.answer(notice_text)
     except Exception as e:
         logger.error(f"Ошибка конвертации TData -> .session + .json для {user_id}: {e}")
+        await cleanup_convert_session(user_id)
+        await enter_menu_mode(state)
         await wait_msg.edit_text(
             f"❌ Ошибка при конвертации <code>TData</code>: <code>{html.escape(str(e))}</code>\n\n"
             "Выберите действие:",
             reply_markup=get_format_keyboard(),
         )
-    finally:
-        await cleanup_convert_session(user_id)
-        await enter_menu_mode(state)
 
 
 @router.message(ConvertStates.waiting_for_tdata_zip)
@@ -1751,7 +2121,8 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
         if len(accounts) == 1:
             await wait_msg.delete()
             await send_converted_tdata_accounts(
-                message, state, user_id, [0], accounts, temp_dir
+                message, state, user_id, [0], accounts, temp_dir,
+                username=message.from_user.username,
             )
             return
 
@@ -1866,6 +2237,16 @@ async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContex
         await callback.answer("⚠️ Некорректный выбор.", show_alert=True)
         return
 
+    # Если у пользователя лимитный тариф (без активной подписки), проверяем достаточность остатка
+    if status == "active" and record is not None and not has_active_subscription(record):
+        q_rem = int(record.get("quota_remaining") or 0)
+        if len(selected_indices) > q_rem:
+            await callback.answer(
+                f"⚠️ Недостаточно конвертаций! Осталось: {q_rem}, выбрано: {len(selected_indices)}.",
+                show_alert=True,
+            )
+            return
+
     await callback.answer()
     try:
         await callback.message.delete()
@@ -1873,7 +2254,8 @@ async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContex
         pass
 
     await send_converted_tdata_accounts(
-        callback.message, state, user_id, selected_indices, accounts, conv_data["temp_dir"]
+        callback.message, state, user_id, selected_indices, accounts, conv_data["temp_dir"],
+        username=callback.from_user.username,
     )
 
 
@@ -2894,6 +3276,17 @@ async def generate_and_send_files(
 
         await status_msg.edit_text("📤 Отправляю файлы...")
 
+        uname_for_record = (
+            message.from_user.username
+            if message.from_user and message.from_user.id == user_id
+            else None
+        )
+        still_active, notice_text = record_user_conversion(
+            user_id, uname_for_record, count=1
+        )
+        done_markup = get_format_keyboard() if still_active else None
+        next_hint = "\n\nЧтобы создать еще один, нажмите кнопку ниже:" if still_active else ""
+
         # Отправка в зависимости от выбранного формата
         if chosen_format == "tdata":
             archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
@@ -2903,10 +3296,9 @@ async def generate_and_send_files(
             await message.answer_document(
                 document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata.zip"),
                 caption=(
-                    f"🎉 <b>Готово!</b> Архив <code>tdata</code> для номера <code>+{clean_phone}</code>.\n\n"
-                    "Чтобы создать еще один, нажмите кнопку ниже:"
+                    f"🎉 <b>Готово!</b> Архив <code>tdata</code> для номера <code>+{clean_phone}</code>.{next_hint}"
                 ),
-                reply_markup=get_format_keyboard(),
+                reply_markup=done_markup,
             )
 
         elif chosen_format == "session":
@@ -2919,10 +3311,9 @@ async def generate_and_send_files(
             await message.answer_document(
                 document=FSInputFile(json_file, filename=f"{clean_phone}.json"),
                 caption=(
-                    f"🎉 <b>Готово!</b> Файлы <code>.session</code> и <code>.json</code> для номера <code>+{clean_phone}</code>.\n\n"
-                    "Чтобы создать еще один, нажмите кнопку ниже:"
+                    f"🎉 <b>Готово!</b> Файлы <code>.session</code> и <code>.json</code> для номера <code>+{clean_phone}</code>.{next_hint}"
                 ),
-                reply_markup=get_format_keyboard(),
+                reply_markup=done_markup,
             )
 
         elif chosen_format == "both":
@@ -2934,27 +3325,32 @@ async def generate_and_send_files(
                     document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata_and_session.zip"),
                     caption=(
                         f"🎉 <b>Готово!</b> Внутри архива находятся папка <code>tdata</code>, а также файлы "
-                        f"<code>{clean_phone}.session</code> и <code>{clean_phone}.json</code>.\n\n"
-                        "Чтобы создать еще один, нажмите кнопку ниже:"
+                        f"<code>{clean_phone}.session</code> и <code>{clean_phone}.json</code>.{next_hint}"
                     ),
-                    reply_markup=get_format_keyboard(),
+                    reply_markup=done_markup,
                 )
             finally:
                 if os.path.exists(zip_path):
                     os.remove(zip_path)
 
         await status_msg.delete()
+        await cleanup_session(user_id)
+        if still_active:
+            await enter_menu_mode(state)
+        else:
+            await state.clear()
+            if notice_text:
+                await message.answer(notice_text)
 
     except Exception as e:
         logger.error(f"Ошибка генерации файлов для {user_id}: {e}")
+        await cleanup_session(user_id)
+        await enter_menu_mode(state)
         await status_msg.edit_text(
             f"❌ Ошибка при создании файлов: <code>{html.escape(str(e))}</code>\n\n"
             "Попробуйте начать заново:",
             reply_markup=get_format_keyboard(),
         )
-    finally:
-        await cleanup_session(user_id)
-        await enter_menu_mode(state)
 
 
 # --- ОБРАБОТКА ВСЕХ ОСТАЛЬНЫХ СООБЩЕНИЙ ---
@@ -2978,11 +3374,11 @@ async def fallback_handler(message: Message, state: FSMContext):
         )
 
 
-# --- ФОНОВАЯ ПРОВЕРКА ИСТЕЧЕНИЯ ЛИЦЕНЗИЙ ---
+# --- ФОНОВАЯ ПРОВЕРКА ИСТЕЧЕНИЯ ЛИЦЕНЗИЙ И ЛИМИТОВ ---
 
 
 async def license_expiration_watcher(bot: Bot) -> None:
-    """Периодически проверяет истекшие лицензии и отправляет напоминание пользователям."""
+    """Периодически проверяет истекшие подписки и сгоревшие по времени конвертации."""
     while True:
         try:
             now = time.time()
@@ -2990,11 +3386,44 @@ async def license_expiration_watcher(bot: Bot) -> None:
 
             for rec in list(licenses_db):
                 uid = rec.get("user_id")
+                if uid is None:
+                    continue
+
+                # 1. Проверяем сгорание лимитных конвертаций по времени (если нет активной подписки)
+                q_exp = rec.get("quota_expires_at")
+                q_rem = int(rec.get("quota_remaining") or 0)
                 if (
-                    uid is not None
-                    and rec["expires_at"] <= now
+                    not has_active_subscription(rec, now)
+                    and q_exp is not None
+                    and q_exp <= now
+                    and q_rem > 0
+                    and not rec.get("notified_quota_expired", False)
+                ):
+                    burned = q_rem
+                    rec["quota_remaining"] = 0
+                    rec["quota_burned"] = True
+                    rec["notified_quota_expired"] = True
+                    changed = True
+                    try:
+                        await bot.send_message(
+                            chat_id=uid,
+                            text=build_quota_expired_text(uid, rec, burned=burned),
+                        )
+                    except (TelegramForbiddenError, TelegramBadRequest) as e:
+                        logger.info(f"Не удалось отправить уведомление о сгорании конвертаций {uid}: {e}")
+                    except Exception as e:
+                        logger.warning(f"Ошибка уведомления {uid} о сгорании конвертаций: {e}")
+
+                # 2. Проверяем истечение безлимитной подписки (если нет активного лимита конвертаций)
+                exp = rec.get("expires_at")
+                if (
+                    exp is not None
+                    and exp <= now
+                    and not has_active_quota(rec, now)
                     and not rec.get("notified_expired", False)
                 ):
+                    rec["notified_expired"] = True
+                    changed = True
                     try:
                         await bot.send_message(
                             chat_id=uid,
@@ -3005,9 +3434,6 @@ async def license_expiration_watcher(bot: Bot) -> None:
                     except Exception as e:
                         logger.warning(f"Ошибка уведомления {uid} об истечении лицензии: {e}")
 
-                    rec["notified_expired"] = True
-                    changed = True
-
             if changed:
                 save_licenses_db()
         except asyncio.CancelledError:
@@ -3015,7 +3441,7 @@ async def license_expiration_watcher(bot: Bot) -> None:
         except Exception as e:
             logger.error(f"Ошибка в фоновой проверке лицензий: {e}")
 
-        await asyncio.sleep(60)
+        await asyncio.sleep(30)
 
 
 async def main():
