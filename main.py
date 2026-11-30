@@ -115,6 +115,12 @@ class ConvertStates(StatesGroup):
 
 class AdminStates(StatesGroup):
     waiting_for_db_zip = State()
+    waiting_lic_add_target = State()
+    waiting_lic_add_duration = State()
+    waiting_lic_amount_target = State()
+    waiting_lic_amount_count = State()
+    waiting_lic_amount_duration = State()
+    waiting_lic_del_target = State()
 
 
 class SupportStates(StatesGroup):
@@ -815,10 +821,18 @@ def create_support_ticket(user_id: int, username: Optional[str], full_name: str)
         "created_at": now,
         "updated_at": now,
         "owner_msg_ids": [],
+        "messages": [],
     }
     tickets_db.setdefault("tickets", []).append(ticket)
     save_tickets_db()
     return ticket
+
+
+def append_ticket_message(ticket: Dict[str, Any], sender: str, text: str) -> None:
+    msgs = ticket.setdefault("messages", [])
+    msgs.append({"sender": sender, "text": text[:600], "ts": time.time()})
+    if len(msgs) > 20:
+        ticket["messages"] = msgs[-20:]
 
 
 def find_ticket_by_owner_message(replied_msg: Message) -> Optional[Dict[str, Any]]:
@@ -846,34 +860,145 @@ def is_owner_ticket_reply(message: Message) -> bool:
 # --- КЛАВИАТУРЫ ---
 
 
-def get_format_keyboard() -> InlineKeyboardMarkup:
+def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📄 .session + .json", callback_data="fmt_session"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📦 Оба формата сразу", callback_data="fmt_both"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔄 Конвертер файлов", callback_data="open_converter"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="💬 Поддержка", callback_data="open_support"
+            )
+        ],
+    ]
+    if user_id == OWNER_ID:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🛠 Админ-панель", callback_data="admin_panel"
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
+    open_cnt = sum(1 for t in tickets_db.get("tickets", []) if t.get("status") == "open")
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
+                    text=f"🎫 Тикеты поддержки ({open_cnt})", callback_data="admin_tickets_open"
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="📄 .session + .json", callback_data="fmt_session"
+                    text="🗄 База данных (скачать / загрузить)", callback_data="admin_database"
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="📦 Оба формата сразу", callback_data="fmt_both"
+                    text="📋 Список лицензий", callback_data="admin_licenses_list"
+                ),
+                InlineKeyboardButton(
+                    text="🧹 Очистить неакт.", callback_data="admin_licenses_clean"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="➕ Выдать подписку", callback_data="admin_lic_add_start"
+                ),
+                InlineKeyboardButton(
+                    text="🎟 Выдать лимит", callback_data="admin_lic_amount_start"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗑 Забрать доступ", callback_data="admin_lic_del_start"
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🔄 Конвертер файлов", callback_data="open_converter"
+                    text="⬅️ В главное меню", callback_data="cancel_action"
+                )
+            ],
+        ]
+    )
+
+
+def get_database_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⬇️ Скачать базу (.zip)", callback_data="admin_db_download"
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="💬 Поддержка", callback_data="open_support"
+                    text="⬆️ Загрузить базу (.zip)", callback_data="admin_db_upload"
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text="🛠 Админ-панель", callback_data="admin_panel"
+                ),
+                InlineKeyboardButton(
+                    text="⬅️ В меню", callback_data="cancel_action"
+                ),
+            ],
+        ]
+    )
+
+
+def get_support_admin_keyboard(open_count: int, closed_count: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🟢 Открытые тикеты ({open_count})", callback_data="admin_tickets_open"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"📁 Закрытые тикеты ({closed_count})", callback_data="admin_tickets_closed"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🛠 Админ-панель", callback_data="admin_panel"
+                ),
+                InlineKeyboardButton(
+                    text="⬅️ В меню", callback_data="cancel_action"
+                ),
+            ],
+        ]
+    )
+
+
+def get_admin_back_keyboard(back_cb: str = "admin_panel", back_text: str = "🛠 В админ-панель") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=back_text, callback_data=back_cb)
+            ]
         ]
     )
 
@@ -949,7 +1074,15 @@ def get_owner_ticket_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="🔒 Закрыть тикет", callback_data=f"owner_close_ticket_{ticket_id}"
                 ),
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📄 Открыть карточку", callback_data=f"admin_ticket_view_{ticket_id}"
+                ),
+                InlineKeyboardButton(
+                    text="🛠 Админ-панель", callback_data="admin_panel"
+                ),
+            ],
         ]
     )
 
@@ -1136,7 +1269,284 @@ async def enter_menu_mode(state: FSMContext):
     await state.set_state(AuthStates.choosing_format)
 
 
-# --- КОМАНДЫ АДМИНИСТРАТОРА (/license и /database) ---
+# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ АДМИН-ПАНЕЛИ, ЛИЦЕНЗИЙ И БД ---
+
+
+def parse_target_str(target: str) -> Tuple[Optional[int], Optional[str]]:
+    clean = target.strip()
+    if clean.isdigit():
+        return int(clean), None
+    uname = clean.lstrip("@").lower()
+    return None, (uname if uname else None)
+
+
+def build_licenses_list_text() -> str:
+    if not licenses_db:
+        return "📋 <b>Список лицензий пуст.</b>"
+
+    now = time.time()
+    lines = []
+    active_cnt = 0
+    total_converted = 0
+
+    def _sort_key(r: Dict[str, Any]) -> Tuple[int, float]:
+        act = 1 if is_record_active(r, now) else 0
+        exp_val = r.get("expires_at") or r.get("quota_expires_at") or 0.0
+        return (act, float(exp_val))
+
+    for rec in sorted(licenses_db, key=_sort_key, reverse=True):
+        label = format_target_label(rec)
+        converted = int(rec.get("converted_count") or 0)
+        total_converted += converted
+
+        if has_active_subscription(rec, now):
+            active_cnt += 1
+            rem_sec = rec["expires_at"] - now
+            lines.append(
+                f"✅ {label} — Безлимит, осталось <b>{format_remaining(rem_sec)}</b> "
+                f"(до <code>{format_timestamp(rec['expires_at'])}</code>) | "
+                f"Сконвертировано: <b>{converted}</b>"
+            )
+        elif has_active_quota(rec, now):
+            active_cnt += 1
+            q_rem = int(rec.get("quota_remaining") or 0)
+            q_exp = rec.get("quota_expires_at")
+            if q_exp is not None:
+                q_info = f"сгорят через <b>{format_remaining(q_exp - now)}</b>"
+            else:
+                q_info = "бессрочно"
+            lines.append(
+                f"🎟 {label} — Лимит: <b>{q_rem}</b> конв. ({q_info}) | "
+                f"Сконвертировано: <b>{converted}</b>"
+            )
+        else:
+            q_exp = rec.get("quota_expires_at")
+            exp = rec.get("expires_at")
+            q_rem_val = int(rec.get("quota_remaining") or 0)
+            if rec.get("ever_had_quota") and q_exp is not None and q_exp <= now and (
+                q_rem_val > 0 or rec.get("quota_burned") or rec.get("notified_quota_expired")
+            ):
+                reason = f"конвертации сгорели <code>{format_timestamp(q_exp)}</code>"
+            elif rec.get("ever_had_quota") and q_rem_val <= 0:
+                reason = "конвертации исчерпаны (0)"
+            elif exp is not None:
+                reason = f"подписка истекла <code>{format_timestamp(exp)}</code>"
+            else:
+                reason = "неактивна"
+            lines.append(
+                f"⌛️ {label} — {reason} | Сконвертировано: <b>{converted}</b>"
+            )
+
+    header = (
+        f"📋 <b>Список лицензий ({len(licenses_db)}):</b>\n"
+        f"Активных: <b>{active_cnt}</b> | Неактивных: <b>{len(licenses_db) - active_cnt}</b> | "
+        f"Всего конвертаций: <b>{total_converted}</b>\n\n"
+    )
+    text = header + "\n".join(lines)
+    if len(text) > 3900:
+        text = header + "\n".join(lines[:35]) + f"\n\n...и еще {len(lines) - 35} (полный список в /database down)"
+    return text
+
+
+def grant_subscription_to_target(
+    uid: Optional[int], uname: Optional[str], duration_arg: str
+) -> Tuple[bool, str]:
+    now = time.time()
+    existing = find_license_record(user_id=uid, username=uname)
+    base_ts = existing["expires_at"] if existing and has_active_subscription(existing, now) else now
+    new_expires_at, norm_label = parse_duration(duration_arg, base_ts=base_ts)
+
+    if new_expires_at is None or norm_label is None:
+        return False, (
+            "⚠️ Неверный формат времени.\n"
+            "Используйте число и единицу: <code>1m</code> (месяц), <code>9m</code> (9 месяцев), "
+            "<code>14d</code> (дни), <code>2w</code> (недели), <code>12h</code> (часы), <code>1y</code> (год)."
+        )
+
+    if existing:
+        was_active = has_active_subscription(existing, now)
+        existing["granted_at"] = now
+        existing["expires_at"] = new_expires_at
+        existing["duration_label"] = norm_label
+        existing["notified_expired"] = False
+        if uid is not None and existing.get("user_id") is None:
+            existing["user_id"] = uid
+        if uname is not None and not existing.get("username"):
+            existing["username"] = uname
+        target_label = format_target_label(existing)
+        verb = "продлена" if was_active else "обновлена"
+    else:
+        new_rec = {
+            "user_id": uid,
+            "username": uname,
+            "granted_at": now,
+            "expires_at": new_expires_at,
+            "duration_label": norm_label,
+            "notified_expired": False,
+            "quota_remaining": 0,
+            "quota_expires_at": None,
+            "quota_duration_label": "",
+            "notified_quota_expired": False,
+            "notified_quota_exhausted": False,
+            "quota_burned": False,
+            "ever_had_quota": False,
+            "converted_count": 0,
+        }
+        licenses_db.append(new_rec)
+        target_label = format_target_label(new_rec)
+        verb = "выдана"
+
+    save_licenses_db()
+    remaining_str = format_remaining(new_expires_at - now)
+    return True, (
+        f"✅ Безлимитная лицензия для {target_label} {verb} (+<code>{norm_label}</code>).\n"
+        f"⏳ Осталось: <b>{remaining_str}</b>\n"
+        f"📅 Действует до: <code>{format_timestamp(new_expires_at)}</code>"
+    )
+
+
+def grant_quota_to_target(
+    uid: Optional[int], uname: Optional[str], amount_val: int, duration_arg: Optional[str]
+) -> Tuple[bool, str]:
+    now = time.time()
+    existing = find_license_record(user_id=uid, username=uname)
+
+    new_q_exp: Optional[float] = None
+    norm_q_label = ""
+    if duration_arg is not None:
+        q_base = (
+            existing["quota_expires_at"]
+            if existing and has_active_quota(existing, now) and existing.get("quota_expires_at")
+            else now
+        )
+        new_q_exp, norm_q_label = parse_duration(duration_arg, base_ts=q_base)
+        if new_q_exp is None or norm_q_label is None:
+            return False, (
+                "⚠️ Неверный формат времени для лимита.\n"
+                "Примеры: <code>2h</code> (2 часа), <code>3d</code> (3 дня), <code>1w</code> (неделя), <code>1m</code> (месяц)."
+            )
+
+    if existing:
+        prev_active_q = int(existing.get("quota_remaining") or 0) if has_active_quota(existing, now) else 0
+        existing["quota_remaining"] = prev_active_q + amount_val
+        if duration_arg is not None:
+            existing["quota_expires_at"] = new_q_exp
+            existing["quota_duration_label"] = norm_q_label
+        elif prev_active_q == 0:
+            existing["quota_expires_at"] = None
+            existing["quota_duration_label"] = ""
+
+        existing["notified_quota_expired"] = False
+        existing["notified_quota_exhausted"] = False
+        existing["quota_burned"] = False
+        existing["ever_had_quota"] = True
+        if uid is not None and existing.get("user_id") is None:
+            existing["user_id"] = uid
+        if uname is not None and not existing.get("username"):
+            existing["username"] = uname
+        target_label = format_target_label(existing)
+        total_q = existing["quota_remaining"]
+        final_q_exp = existing.get("quota_expires_at")
+    else:
+        new_rec = {
+            "user_id": uid,
+            "username": uname,
+            "granted_at": now,
+            "expires_at": None,
+            "duration_label": "",
+            "notified_expired": False,
+            "quota_remaining": amount_val,
+            "quota_expires_at": new_q_exp,
+            "quota_duration_label": norm_q_label,
+            "notified_quota_expired": False,
+            "notified_quota_exhausted": False,
+            "quota_burned": False,
+            "ever_had_quota": True,
+            "converted_count": 0,
+        }
+        licenses_db.append(new_rec)
+        target_label = format_target_label(new_rec)
+        total_q = amount_val
+        final_q_exp = new_q_exp
+
+    save_licenses_db()
+    if final_q_exp is not None:
+        exp_note = (
+            f"⏳ Срок действия: <b>{format_remaining(final_q_exp - now)}</b> "
+            f"(до <code>{format_timestamp(final_q_exp)}</code>)"
+        )
+    else:
+        exp_note = "⏳ Срок действия: <b>бессрочно</b>"
+
+    return True, (
+        f"🎟 Пользователю {target_label} выдано конвертаций: +<b>{amount_val}</b>.\n"
+        f"📦 Доступно сейчас: <b>{total_q}</b> шт.\n"
+        f"{exp_note}"
+    )
+
+
+def build_admin_panel_text() -> str:
+    now = time.time()
+    total_lic = len(licenses_db)
+    active_lic = sum(1 for r in licenses_db if is_record_active(r, now))
+    total_conv = sum(int(r.get("converted_count") or 0) for r in licenses_db)
+    all_tickets = tickets_db.get("tickets", [])
+    open_t = sum(1 for t in all_tickets if t.get("status") == "open")
+    closed_t = len(all_tickets) - open_t
+    return (
+        "🛠 <b>Панель администратора</b>\n\n"
+        f"👥 Лицензий: <b>{total_lic}</b> (активных: <b>{active_lic}</b>)\n"
+        f"📊 Всего конвертаций: <b>{total_conv}</b>\n"
+        f"🎫 Тикеты: <b>{open_t}</b> открытых / <b>{closed_t}</b> закрытых\n\n"
+        "Выберите раздел или действие:"
+    )
+
+
+def build_database_menu_text() -> str:
+    now = time.time()
+    total_lic = len(licenses_db)
+    active_lic = sum(1 for r in licenses_db if is_record_active(r, now))
+    total_t = len(tickets_db.get("tickets", []))
+    return (
+        "🗄 <b>Управление базой данных</b>\n\n"
+        f"📦 Лицензий в БД: <b>{total_lic}</b> (активных: <b>{active_lic}</b>)\n"
+        f"🎫 Тикетов в БД: <b>{total_t}</b>\n\n"
+        "Вы можете скачать резервную копию (<code>.zip</code>) или загрузить ранее сохранённый архив:"
+    )
+
+
+# --- КОМАНДЫ АДМИНИСТРАТОРА (/admin, /license, /database) ---
+
+
+@router.message(Command("admin"), StateFilter("*"))
+async def cmd_admin(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(build_admin_panel_text(), reply_markup=get_admin_panel_keyboard())
+
+
+@router.callback_query(F.data == "admin_panel", StateFilter("*"))
+async def process_admin_panel(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    text = build_admin_panel_text()
+    kb = get_admin_panel_keyboard()
+    if callback.message.document or callback.message.photo:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
 
 
 @router.message(Command("license"), StateFilter("*"))
@@ -1160,7 +1570,8 @@ async def cmd_license(message: Message):
             "• <code>/license amount 123456789 10 3d</code> (10 конвертаций на 3 дня)\n\n"
             "<code>/license del ID_или_@username</code> — забрать доступ\n"
             "<code>/license list</code> — список лицензий, остаток и статистика конвертаций\n"
-            "<code>/license clean</code> — удалить неактивные лицензии"
+            "<code>/license clean</code> — удалить неактивные лицензии",
+            reply_markup=get_admin_back_keyboard(),
         )
         return
 
@@ -1168,71 +1579,21 @@ async def cmd_license(message: Message):
     now = time.time()
 
     if action == "list":
-        if not licenses_db:
-            await message.answer("📋 <b>Список лицензий пуст.</b>")
-            return
-
-        lines = []
-        active_cnt = 0
-        total_converted = 0
-
-        def _sort_key(r: Dict[str, Any]) -> Tuple[int, float]:
-            act = 1 if is_record_active(r, now) else 0
-            exp_val = r.get("expires_at") or r.get("quota_expires_at") or 0.0
-            return (act, float(exp_val))
-
-        for rec in sorted(licenses_db, key=_sort_key, reverse=True):
-            label = format_target_label(rec)
-            converted = int(rec.get("converted_count") or 0)
-            total_converted += converted
-
-            if has_active_subscription(rec, now):
-                active_cnt += 1
-                rem_sec = rec["expires_at"] - now
-                lines.append(
-                    f"✅ {label} — Безлимит, осталось <b>{format_remaining(rem_sec)}</b> "
-                    f"(до <code>{format_timestamp(rec['expires_at'])}</code>) | "
-                    f"Сконвертировано: <b>{converted}</b>"
-                )
-            elif has_active_quota(rec, now):
-                active_cnt += 1
-                q_rem = int(rec.get("quota_remaining") or 0)
-                q_exp = rec.get("quota_expires_at")
-                if q_exp is not None:
-                    q_info = f"сгорят через <b>{format_remaining(q_exp - now)}</b>"
-                else:
-                    q_info = "бессрочно"
-                lines.append(
-                    f"🎟 {label} — Лимит: <b>{q_rem}</b> конв. ({q_info}) | "
-                    f"Сконвертировано: <b>{converted}</b>"
-                )
-            else:
-                q_exp = rec.get("quota_expires_at")
-                exp = rec.get("expires_at")
-                q_rem_val = int(rec.get("quota_remaining") or 0)
-                if rec.get("ever_had_quota") and q_exp is not None and q_exp <= now and (
-                    q_rem_val > 0 or rec.get("quota_burned") or rec.get("notified_quota_expired")
-                ):
-                    reason = f"конвертации сгорели <code>{format_timestamp(q_exp)}</code>"
-                elif rec.get("ever_had_quota") and q_rem_val <= 0:
-                    reason = "конвертации исчерпаны (0)"
-                elif exp is not None:
-                    reason = f"подписка истекла <code>{format_timestamp(exp)}</code>"
-                else:
-                    reason = "неактивна"
-                lines.append(
-                    f"⌛️ {label} — {reason} | Сконвертировано: <b>{converted}</b>"
-                )
-
-        header = (
-            f"📋 <b>Список лицензий ({len(licenses_db)}):</b>\n"
-            f"Активных: <b>{active_cnt}</b> | Неактивных: <b>{len(licenses_db) - active_cnt}</b> | "
-            f"Всего конвертаций: <b>{total_converted}</b>\n\n"
+        await message.answer(
+            build_licenses_list_text(),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🧹 Очистить неактивные", callback_data="admin_licenses_clean"
+                        ),
+                        InlineKeyboardButton(
+                            text="🛠 Админ-панель", callback_data="admin_panel"
+                        ),
+                    ]
+                ]
+            ),
         )
-        text = header + "\n".join(lines)
-        if len(text) > 3900:
-            text = header + "\n".join(lines[:35]) + f"\n\n...и еще {len(lines) - 35} (полный список в /database down)"
-        await message.answer(text)
         return
 
     if action == "clean":
@@ -1240,19 +1601,18 @@ async def cmd_license(message: Message):
         licenses_db[:] = [rec for rec in licenses_db if is_record_active(rec, now)]
         removed = before - len(licenses_db)
         save_licenses_db()
-        await message.answer(f"🧹 Удалено неактивных лицензий: <b>{removed}</b>.")
+        await message.answer(
+            f"🧹 Удалено неактивных лицензий: <b>{removed}</b>.",
+            reply_markup=get_admin_back_keyboard(),
+        )
         return
 
     if len(args) < 3:
         await message.answer("⚠️ Укажите ID или @username после команды.")
         return
 
-    target = args[2].strip()
-    is_id = target.isdigit()
-    uid = int(target) if is_id else None
-    uname = None if is_id else target.lstrip("@").lower()
-
-    if not is_id and not uname:
+    uid, uname = parse_target_str(args[2])
+    if uid is None and not uname:
         await message.answer("⚠️ Некорректный ID или @username.")
         return
 
@@ -1264,59 +1624,8 @@ async def cmd_license(message: Message):
             )
             return
 
-        duration_arg = args[3].strip()
-        existing = find_license_record(user_id=uid, username=uname)
-        base_ts = existing["expires_at"] if existing and has_active_subscription(existing, now) else now
-        new_expires_at, norm_label = parse_duration(duration_arg, base_ts=base_ts)
-
-        if new_expires_at is None or norm_label is None:
-            await message.answer(
-                "⚠️ Неверный формат времени.\n"
-                "Используйте число и единицу: <code>1m</code> (месяц), <code>9m</code> (9 месяцев), "
-                "<code>14d</code> (дни), <code>2w</code> (недели), <code>12h</code> (часы), <code>1y</code> (год)."
-            )
-            return
-
-        if existing:
-            was_active = has_active_subscription(existing, now)
-            existing["granted_at"] = now
-            existing["expires_at"] = new_expires_at
-            existing["duration_label"] = norm_label
-            existing["notified_expired"] = False
-            if uid is not None and existing.get("user_id") is None:
-                existing["user_id"] = uid
-            if uname is not None and not existing.get("username"):
-                existing["username"] = uname
-            target_label = format_target_label(existing)
-            verb = "продлена" if was_active else "обновлена"
-        else:
-            new_rec = {
-                "user_id": uid,
-                "username": uname,
-                "granted_at": now,
-                "expires_at": new_expires_at,
-                "duration_label": norm_label,
-                "notified_expired": False,
-                "quota_remaining": 0,
-                "quota_expires_at": None,
-                "quota_duration_label": "",
-                "notified_quota_expired": False,
-                "notified_quota_exhausted": False,
-                "quota_burned": False,
-                "ever_had_quota": False,
-                "converted_count": 0,
-            }
-            licenses_db.append(new_rec)
-            target_label = format_target_label(new_rec)
-            verb = "выдана"
-
-        save_licenses_db()
-        remaining_str = format_remaining(new_expires_at - now)
-        await message.answer(
-            f"✅ Безлимитная лицензия для {target_label} {verb} (+<code>{norm_label}</code>).\n"
-            f"⏳ Осталось: <b>{remaining_str}</b>\n"
-            f"📅 Действует до: <code>{format_timestamp(new_expires_at)}</code>"
-        )
+        _, resp_text = grant_subscription_to_target(uid, uname, args[3].strip())
+        await message.answer(resp_text)
 
     elif action == "amount":
         if len(args) < 4 or not args[3].isdigit() or int(args[3]) <= 0:
@@ -1331,82 +1640,8 @@ async def cmd_license(message: Message):
 
         amount_val = int(args[3])
         duration_arg = args[4].strip() if len(args) >= 5 else None
-
-        existing = find_license_record(user_id=uid, username=uname)
-
-        new_q_exp: Optional[float] = None
-        norm_q_label = ""
-        if duration_arg is not None:
-            q_base = (
-                existing["quota_expires_at"]
-                if existing and has_active_quota(existing, now) and existing.get("quota_expires_at")
-                else now
-            )
-            new_q_exp, norm_q_label = parse_duration(duration_arg, base_ts=q_base)
-            if new_q_exp is None or norm_q_label is None:
-                await message.answer(
-                    "⚠️ Неверный формат времени для лимита.\n"
-                    "Примеры: <code>2h</code> (2 часа), <code>3d</code> (3 дня), <code>1w</code> (неделя), <code>1m</code> (месяц)."
-                )
-                return
-
-        if existing:
-            prev_active_q = int(existing.get("quota_remaining") or 0) if has_active_quota(existing, now) else 0
-            existing["quota_remaining"] = prev_active_q + amount_val
-            if duration_arg is not None:
-                existing["quota_expires_at"] = new_q_exp
-                existing["quota_duration_label"] = norm_q_label
-            elif prev_active_q == 0:
-                existing["quota_expires_at"] = None
-                existing["quota_duration_label"] = ""
-
-            existing["notified_quota_expired"] = False
-            existing["notified_quota_exhausted"] = False
-            existing["quota_burned"] = False
-            existing["ever_had_quota"] = True
-            if uid is not None and existing.get("user_id") is None:
-                existing["user_id"] = uid
-            if uname is not None and not existing.get("username"):
-                existing["username"] = uname
-            target_label = format_target_label(existing)
-            total_q = existing["quota_remaining"]
-            final_q_exp = existing.get("quota_expires_at")
-        else:
-            new_rec = {
-                "user_id": uid,
-                "username": uname,
-                "granted_at": now,
-                "expires_at": None,
-                "duration_label": "",
-                "notified_expired": False,
-                "quota_remaining": amount_val,
-                "quota_expires_at": new_q_exp,
-                "quota_duration_label": norm_q_label,
-                "notified_quota_expired": False,
-                "notified_quota_exhausted": False,
-                "quota_burned": False,
-                "ever_had_quota": True,
-                "converted_count": 0,
-            }
-            licenses_db.append(new_rec)
-            target_label = format_target_label(new_rec)
-            total_q = amount_val
-            final_q_exp = new_q_exp
-
-        save_licenses_db()
-        if final_q_exp is not None:
-            exp_note = (
-                f"⏳ Срок действия: <b>{format_remaining(final_q_exp - now)}</b> "
-                f"(до <code>{format_timestamp(final_q_exp)}</code>)"
-            )
-        else:
-            exp_note = "⏳ Срок действия: <b>бессрочно</b>"
-
-        await message.answer(
-            f"🎟 Пользователю {target_label} выдано конвертаций: +<b>{amount_val}</b>.\n"
-            f"📦 Доступно сейчас: <b>{total_q}</b> шт.\n"
-            f"{exp_note}"
-        )
+        _, resp_text = grant_quota_to_target(uid, uname, amount_val, duration_arg)
+        await message.answer(resp_text)
 
     elif action == "del":
         existing = find_license_record(user_id=uid, username=uname)
@@ -1421,6 +1656,34 @@ async def cmd_license(message: Message):
         await message.answer("⚠️ Неизвестная подкоманда. Используйте add, amount, del, list или clean.")
 
 
+async def send_database_backup_to_owner(target_message: Message) -> None:
+    zip_path: Optional[str] = None
+    try:
+        zip_path, total, active_cnt, expired_cnt = create_database_zip()
+        zip_filename = os.path.basename(zip_path)
+        await target_message.answer_document(
+            document=FSInputFile(zip_path, filename=zip_filename),
+            caption=(
+                "🗄 <b>Резервная копия базы данных</b>\n\n"
+                f"📦 Всего записей: <b>{total}</b>\n"
+                f"✅ Активных: <b>{active_cnt}</b>\n"
+                f"⌛️ Истекших: <b>{expired_cnt}</b>\n"
+                f"🎫 Тикетов: <b>{len(tickets_db.get('tickets', []))}</b>\n\n"
+                "Для восстановления после перезагрузки нажмите «⬆️ Загрузить базу (.zip)» или используйте <code>/database upload</code>."
+            ),
+            reply_markup=get_database_keyboard(),
+        )
+    except Exception as e:
+        logger.error(f"Ошибка выгрузки базы данных: {e}")
+        await target_message.answer(
+            f"❌ Ошибка при создании архива БД: <code>{html.escape(str(e))}</code>",
+            reply_markup=get_database_keyboard(),
+        )
+    finally:
+        if zip_path and os.path.exists(zip_path):
+            os.remove(zip_path)
+
+
 async def handle_uploaded_db_document(message: Message, state: FSMContext, document_msg: Message) -> None:
     """Скачивает и применяет .zip архив базы данных лицензий."""
     if not document_msg.document:
@@ -1431,7 +1694,7 @@ async def handle_uploaded_db_document(message: Message, state: FSMContext, docum
     if not filename.lower().endswith(".zip"):
         await message.answer(
             "⚠️ Пожалуйста, отправьте файл в формате <code>.zip</code>, полученный командой <code>/database down</code>.",
-            reply_markup=get_cancel_keyboard(),
+            reply_markup=get_admin_back_keyboard("admin_database", "⬅️ Назад к БД"),
         )
         return
 
@@ -1444,21 +1707,23 @@ async def handle_uploaded_db_document(message: Message, state: FSMContext, docum
         await state.clear()
         await enter_menu_mode(state)
         await wait_msg.edit_text(
-            "✅ <b>База данных лицензий успешно загружена!</b>\n\n"
+            "✅ <b>База данных успешно загружена!</b>\n\n"
             f"📦 Всего записей: <b>{total}</b>\n"
             f"✅ Активных лицензий: <b>{active_cnt}</b>\n"
-            f"⌛️ Истекших лицензий: <b>{expired_cnt}</b>"
+            f"⌛️ Истекших лицензий: <b>{expired_cnt}</b>\n"
+            f"🎫 Тикетов в базе: <b>{len(tickets_db.get('tickets', []))}</b>",
+            reply_markup=get_database_keyboard(),
         )
     except zipfile.BadZipFile:
         await wait_msg.edit_text(
             "❌ Файл поврежден или не является корректным <code>.zip</code> архивом.",
-            reply_markup=get_cancel_keyboard(),
+            reply_markup=get_admin_back_keyboard("admin_database", "⬅️ Назад к БД"),
         )
     except Exception as e:
         logger.error(f"Ошибка загрузки базы данных: {e}")
         await wait_msg.edit_text(
             f"❌ Не удалось загрузить базу данных: <code>{html.escape(str(e))}</code>",
-            reply_markup=get_cancel_keyboard(),
+            reply_markup=get_admin_back_keyboard("admin_database", "⬅️ Назад к БД"),
         )
     finally:
         if os.path.exists(tmp_zip):
@@ -1474,35 +1739,15 @@ async def cmd_database(message: Message, state: FSMContext):
     args = raw_text.split()
     if len(args) < 2:
         await message.answer(
-            "🗄 <b>Управление базой данных лицензий:</b>\n\n"
-            "<code>/database down</code> — скачать актуальную базу данных в <code>.zip</code>\n"
-            "<code>/database upload</code> — загрузить <code>.zip</code> файл базы данных после перезагрузки"
+            build_database_menu_text(),
+            reply_markup=get_database_keyboard(),
         )
         return
 
     action = args[1].lower()
 
     if action == "down":
-        zip_path: Optional[str] = None
-        try:
-            zip_path, total, active_cnt, expired_cnt = create_database_zip()
-            zip_filename = os.path.basename(zip_path)
-            await message.answer_document(
-                document=FSInputFile(zip_path, filename=zip_filename),
-                caption=(
-                    "🗄 <b>Резервная копия базы данных лицензий</b>\n\n"
-                    f"📦 Всего записей: <b>{total}</b>\n"
-                    f"✅ Активных: <b>{active_cnt}</b>\n"
-                    f"⌛️ Истекших: <b>{expired_cnt}</b>\n\n"
-                    "Для восстановления после перезагрузки используйте <code>/database upload</code> и отправьте этот архив."
-                ),
-            )
-        except Exception as e:
-            logger.error(f"Ошибка выгрузки базы данных: {e}")
-            await message.answer(f"❌ Ошибка при создании архива БД: <code>{html.escape(str(e))}</code>")
-        finally:
-            if zip_path and os.path.exists(zip_path):
-                os.remove(zip_path)
+        await send_database_backup_to_owner(message)
         return
 
     if action == "upload":
@@ -1517,12 +1762,66 @@ async def cmd_database(message: Message, state: FSMContext):
         await state.set_state(AdminStates.waiting_for_db_zip)
         await message.answer(
             "📤 <b>Загрузка базы данных</b>\n\n"
-            "Отправьте <code>.zip</code> файл базы данных, который ранее был выгружен командой <code>/database down</code>:",
-            reply_markup=get_cancel_keyboard(),
+            "Отправьте <code>.zip</code> файл базы данных, который ранее был выгружен кнопкой скачивания или командой <code>/database down</code>:",
+            reply_markup=get_admin_back_keyboard("admin_database", "❌ Отмена"),
         )
         return
 
-    await message.answer("⚠️ Неизвестная подкоманда. Используйте <code>down</code> или <code>upload</code>.")
+    await message.answer(
+        "⚠️ Неизвестная подкоманда. Выберите действие кнопками ниже:",
+        reply_markup=get_database_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "admin_database", StateFilter("*"))
+async def process_admin_database_menu(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    text = build_database_menu_text()
+    kb = get_database_keyboard()
+    if callback.message.document or callback.message.photo:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_db_download", StateFilter("*"))
+async def process_admin_db_download(callback: CallbackQuery):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await callback.answer("📦 Формирую архив базы данных...")
+    await send_database_backup_to_owner(callback.message)
+
+
+@router.callback_query(F.data == "admin_db_upload", StateFilter("*"))
+async def process_admin_db_upload_btn(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await cleanup_session(callback.from_user.id)
+    await state.set_state(AdminStates.waiting_for_db_zip)
+    text = (
+        "📤 <b>Загрузка базы данных</b>\n\n"
+        "Отправьте <code>.zip</code> файл базы данных (ранее выгруженный кнопкой скачивания или командой <code>/database down</code>):"
+    )
+    kb = get_admin_back_keyboard("admin_database", "❌ Отмена")
+    if callback.message.document or callback.message.photo:
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
 
 
 @router.message(AdminStates.waiting_for_db_zip)
@@ -1535,11 +1834,377 @@ async def process_db_zip_upload(message: Message, state: FSMContext):
         await message.answer(
             "⚠️ Ожидается файл <code>.zip</code> с базой данных.\n"
             "Отправьте документ или нажмите кнопку отмены ниже:",
-            reply_markup=get_cancel_keyboard(),
+            reply_markup=get_admin_back_keyboard("admin_database", "❌ Отмена"),
         )
         return
 
     await handle_uploaded_db_document(message, state, message)
+
+
+# --- КЛИКАБЕЛЬНОЕ УПРАВЛЕНИЕ ЛИЦЕНЗИЯМИ В АДМИН-ПАНЕЛИ ---
+
+
+@router.callback_query(F.data == "admin_licenses_list", StateFilter("*"))
+async def process_admin_licenses_list(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await enter_menu_mode(state)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🧹 Очистить неактивные", callback_data="admin_licenses_clean"
+                ),
+                InlineKeyboardButton(
+                    text="🔄 Обновить", callback_data="admin_licenses_list"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="➕ Выдать подписку", callback_data="admin_lic_add_start"
+                ),
+                InlineKeyboardButton(
+                    text="🎟 Выдать лимит", callback_data="admin_lic_amount_start"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🛠 Назад в админ-панель", callback_data="admin_panel"
+                )
+            ],
+        ]
+    )
+    text = build_licenses_list_text()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            await callback.answer("Актуально")
+            return
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_licenses_clean", StateFilter("*"))
+async def process_admin_licenses_clean(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    now = time.time()
+    before = len(licenses_db)
+    licenses_db[:] = [rec for rec in licenses_db if is_record_active(rec, now)]
+    removed = before - len(licenses_db)
+    save_licenses_db()
+    await callback.answer(f"🧹 Удалено неактивных: {removed}", show_alert=True)
+    await process_admin_panel(callback, state)
+
+
+@router.callback_query(F.data == "admin_lic_add_start", StateFilter("*"))
+async def process_admin_lic_add_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_lic_add_target)
+    text = (
+        "➕ <b>Выдача безлимитной подписки</b>\n\n"
+        "Отправьте <code>ID</code> или <code>@username</code> пользователя:"
+    )
+    kb = get_admin_back_keyboard("admin_panel", "❌ Отмена")
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_lic_add_target)
+async def process_admin_lic_add_target(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    uid, uname = parse_target_str(message.text or "")
+    if uid is None and not uname:
+        await message.answer(
+            "⚠️ Некорректный ID или @username. Попробуйте ещё раз:",
+            reply_markup=get_admin_back_keyboard("admin_panel", "❌ Отмена"),
+        )
+        return
+    await state.update_data(lic_uid=uid, lic_uname=uname)
+    await state.set_state(AdminStates.waiting_lic_add_duration)
+    target_disp = str(uid) if uid is not None else f"@{uname}"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="1 день", callback_data="admin_lic_add_dur_1d"),
+                InlineKeyboardButton(text="7 дней", callback_data="admin_lic_add_dur_7d"),
+                InlineKeyboardButton(text="14 дней", callback_data="admin_lic_add_dur_14d"),
+            ],
+            [
+                InlineKeyboardButton(text="1 мес.", callback_data="admin_lic_add_dur_1m"),
+                InlineKeyboardButton(text="3 мес.", callback_data="admin_lic_add_dur_3m"),
+                InlineKeyboardButton(text="9 мес.", callback_data="admin_lic_add_dur_9m"),
+                InlineKeyboardButton(text="1 год", callback_data="admin_lic_add_dur_1y"),
+            ],
+            [
+                InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")
+            ],
+        ]
+    )
+    await message.answer(
+        f"👤 Получатель: <code>{html.escape(target_disp)}</code>\n\n"
+        "Выберите срок подписки кнопкой или введите вручную (например: <code>2w</code>, <code>12h</code>, <code>6m</code>):",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(AdminStates.waiting_lic_add_duration, F.data.startswith("admin_lic_add_dur_"))
+async def process_admin_lic_add_dur_btn(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    dur = callback.data.replace("admin_lic_add_dur_", "")
+    data = await state.get_data()
+    ok, resp_text = grant_subscription_to_target(data.get("lic_uid"), data.get("lic_uname"), dur)
+    await state.clear()
+    await enter_menu_mode(state)
+    await callback.message.edit_text(resp_text, reply_markup=get_admin_panel_keyboard())
+    await callback.answer("Готово" if ok else "Ошибка")
+
+
+@router.message(AdminStates.waiting_lic_add_duration)
+async def process_admin_lic_add_dur_text(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    data = await state.get_data()
+    ok, resp_text = grant_subscription_to_target(
+        data.get("lic_uid"), data.get("lic_uname"), (message.text or "").strip()
+    )
+    if not ok:
+        await message.answer(resp_text, reply_markup=get_admin_back_keyboard("admin_panel", "❌ Отмена"))
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(resp_text, reply_markup=get_admin_panel_keyboard())
+
+
+@router.callback_query(F.data == "admin_lic_amount_start", StateFilter("*"))
+async def process_admin_lic_amount_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_lic_amount_target)
+    text = (
+        "🎟 <b>Выдача лимитных конвертаций</b>\n\n"
+        "Отправьте <code>ID</code> или <code>@username</code> пользователя:"
+    )
+    kb = get_admin_back_keyboard("admin_panel", "❌ Отмена")
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_lic_amount_target)
+async def process_admin_lic_amount_target(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    uid, uname = parse_target_str(message.text or "")
+    if uid is None and not uname:
+        await message.answer(
+            "⚠️ Некорректный ID или @username. Попробуйте ещё раз:",
+            reply_markup=get_admin_back_keyboard("admin_panel", "❌ Отмена"),
+        )
+        return
+    await state.update_data(lic_uid=uid, lic_uname=uname)
+    await state.set_state(AdminStates.waiting_lic_amount_count)
+    target_disp = str(uid) if uid is not None else f"@{uname}"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="1", callback_data="admin_lic_amt_cnt_1"),
+                InlineKeyboardButton(text="3", callback_data="admin_lic_amt_cnt_3"),
+                InlineKeyboardButton(text="5", callback_data="admin_lic_amt_cnt_5"),
+                InlineKeyboardButton(text="10", callback_data="admin_lic_amt_cnt_10"),
+                InlineKeyboardButton(text="25", callback_data="admin_lic_amt_cnt_25"),
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")],
+        ]
+    )
+    await message.answer(
+        f"👤 Получатель: <code>{html.escape(target_disp)}</code>\n\n"
+        "Выберите количество конвертаций кнопкой или введите число вручную:",
+        reply_markup=kb,
+    )
+
+
+def get_amount_duration_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="♾ Бессрочно (без сгорания)", callback_data="admin_lic_amt_dur_none"
+                )
+            ],
+            [
+                InlineKeyboardButton(text="2 часа", callback_data="admin_lic_amt_dur_2h"),
+                InlineKeyboardButton(text="12 часов", callback_data="admin_lic_amt_dur_12h"),
+                InlineKeyboardButton(text="1 день", callback_data="admin_lic_amt_dur_1d"),
+            ],
+            [
+                InlineKeyboardButton(text="3 дня", callback_data="admin_lic_amt_dur_3d"),
+                InlineKeyboardButton(text="7 дней", callback_data="admin_lic_amt_dur_7d"),
+                InlineKeyboardButton(text="1 мес.", callback_data="admin_lic_amt_dur_1m"),
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")],
+        ]
+    )
+
+
+@router.callback_query(AdminStates.waiting_lic_amount_count, F.data.startswith("admin_lic_amt_cnt_"))
+async def process_admin_lic_amt_cnt_btn(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    cnt_str = callback.data.replace("admin_lic_amt_cnt_", "")
+    if not cnt_str.isdigit() or int(cnt_str) <= 0:
+        await callback.answer("⚠️ Некорректное число.", show_alert=True)
+        return
+    await state.update_data(lic_amount=int(cnt_str))
+    await state.set_state(AdminStates.waiting_lic_amount_duration)
+    await callback.message.edit_text(
+        f"🎟 Количество конвертаций: <b>{cnt_str}</b>\n\n"
+        "Выберите срок действия (после которого неиспользованные конвертации сгорят) или введите вручную (например <code>6h</code>):",
+        reply_markup=get_amount_duration_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_lic_amount_count)
+async def process_admin_lic_amt_cnt_text(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer(
+            "⚠️ Введите положительное целое число (например, <code>5</code>):",
+            reply_markup=get_admin_back_keyboard("admin_panel", "❌ Отмена"),
+        )
+        return
+    await state.update_data(lic_amount=int(raw))
+    await state.set_state(AdminStates.waiting_lic_amount_duration)
+    await message.answer(
+        f"🎟 Количество конвертаций: <b>{raw}</b>\n\n"
+        "Выберите срок действия (после которого неиспользованные конвертации сгорят) или введите вручную (например <code>6h</code>):",
+        reply_markup=get_amount_duration_keyboard(),
+    )
+
+
+@router.callback_query(AdminStates.waiting_lic_amount_duration, F.data.startswith("admin_lic_amt_dur_"))
+async def process_admin_lic_amt_dur_btn(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    dur_raw = callback.data.replace("admin_lic_amt_dur_", "")
+    duration_arg = None if dur_raw == "none" else dur_raw
+    data = await state.get_data()
+    ok, resp_text = grant_quota_to_target(
+        data.get("lic_uid"), data.get("lic_uname"), int(data.get("lic_amount") or 1), duration_arg
+    )
+    await state.clear()
+    await enter_menu_mode(state)
+    await callback.message.edit_text(resp_text, reply_markup=get_admin_panel_keyboard())
+    await callback.answer("Готово" if ok else "Ошибка")
+
+
+@router.message(AdminStates.waiting_lic_amount_duration)
+async def process_admin_lic_amt_dur_text(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    raw = (message.text or "").strip()
+    duration_arg = None if raw.lower() in ("none", "бессрочно", "-") else raw
+    data = await state.get_data()
+    ok, resp_text = grant_quota_to_target(
+        data.get("lic_uid"), data.get("lic_uname"), int(data.get("lic_amount") or 1), duration_arg
+    )
+    if not ok:
+        await message.answer(resp_text, reply_markup=get_amount_duration_keyboard())
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(resp_text, reply_markup=get_admin_panel_keyboard())
+
+
+@router.callback_query(F.data == "admin_lic_del_start", StateFilter("*"))
+async def process_admin_lic_del_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_lic_del_target)
+    rows: List[List[InlineKeyboardButton]] = []
+    for rec in licenses_db[:8]:
+        r_uid = rec.get("user_id")
+        r_uname = rec.get("username")
+        if r_uid is not None:
+            cb_val = f"admin_lic_del_pick_id:{r_uid}"
+            disp = f"@{r_uname} ({r_uid})" if r_uname else str(r_uid)
+        elif r_uname:
+            cb_val = f"admin_lic_del_pick_un:{r_uname[:35]}"
+            disp = f"@{r_uname}"
+        else:
+            continue
+        rows.append([InlineKeyboardButton(text=f"🗑 {disp}", callback_data=cb_val)])
+    rows.append([InlineKeyboardButton(text="❌ Отмена", callback_data="admin_panel")])
+    text = (
+        "🗑 <b>Удаление доступа</b>\n\n"
+        "Выберите пользователя кнопкой ниже или отправьте его <code>ID</code> / <code>@username</code>:"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(AdminStates.waiting_lic_del_target, F.data.startswith("admin_lic_del_pick_"))
+async def process_admin_lic_del_pick(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    payload = callback.data.replace("admin_lic_del_pick_", "")
+    uid, uname = None, None
+    if payload.startswith("id:") and payload[3:].isdigit():
+        uid = int(payload[3:])
+    elif payload.startswith("un:"):
+        uname = payload[3:]
+    existing = find_license_record(user_id=uid, username=uname)
+    await state.clear()
+    await enter_menu_mode(state)
+    if existing:
+        label = format_target_label(existing)
+        licenses_db.remove(existing)
+        save_licenses_db()
+        msg_text = f"🗑 Лицензия пользователя {label} удалена."
+    else:
+        msg_text = "ℹ️ Пользователь не найден в базе лицензий."
+    await callback.message.edit_text(msg_text, reply_markup=get_admin_panel_keyboard())
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_lic_del_target)
+async def process_admin_lic_del_text(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    uid, uname = parse_target_str(message.text or "")
+    if uid is None and not uname:
+        await message.answer(
+            "⚠️ Некорректный ID или @username. Попробуйте ещё раз:",
+            reply_markup=get_admin_back_keyboard("admin_panel", "❌ Отмена"),
+        )
+        return
+    existing = find_license_record(user_id=uid, username=uname)
+    await state.clear()
+    await enter_menu_mode(state)
+    if existing:
+        label = format_target_label(existing)
+        licenses_db.remove(existing)
+        save_licenses_db()
+        msg_text = f"🗑 Лицензия пользователя {label} удалена."
+    else:
+        msg_text = "ℹ️ Пользователь не найден в базе лицензий."
+    await message.answer(msg_text, reply_markup=get_admin_panel_keyboard())
 
 
 # --- ОТМЕНА ДЕЙСТВИЯ (КНОПКА И КОМАНДА) ---
@@ -1571,9 +2236,9 @@ async def process_cancel_callback(callback: CallbackQuery, state: FSMContext):
                     await callback.message.edit_reply_markup(reply_markup=None)
                 except Exception:
                     pass
-                await callback.message.answer(cancel_text, reply_markup=get_format_keyboard())
+                await callback.message.answer(cancel_text, reply_markup=get_format_keyboard(user_id))
             else:
-                await callback.message.edit_text(cancel_text, reply_markup=get_format_keyboard())
+                await callback.message.edit_text(cancel_text, reply_markup=get_format_keyboard(user_id))
     except Exception:
         pass  # Игнорируем ошибку, если сообщение было удалено пользователем вручную
 
@@ -1595,7 +2260,7 @@ async def cmd_cancel(message: Message, state: FSMContext):
             "❌ Операция отменена, временные данные очищены.\n\n"
             "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
             "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
     elif status in ("expired", "quota_expired", "quota_exhausted"):
         await deny_access_message(message, status, record)
@@ -1647,7 +2312,7 @@ async def cmd_start(message: Message, state: FSMContext):
         "👋 <b>Добро пожаловать в конвертер аккаунтов Telegram!</b>\n\n"
         "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
         f"{license_info}",
-        reply_markup=get_format_keyboard(),
+        reply_markup=get_format_keyboard(user_id),
     )
 
 
@@ -2012,7 +2677,7 @@ async def run_session_to_tdata_conversion(
                 f"(<code>{html.escape(base_label)}</code>)."
                 + ("\n\nВыберите следующее действие:" if still_active else "")
             ),
-            reply_markup=get_format_keyboard() if still_active else None,
+            reply_markup=get_format_keyboard(user_id) if still_active else None,
         )
         await wait_msg.delete()
         await cleanup_convert_session(user_id)
@@ -2029,7 +2694,7 @@ async def run_session_to_tdata_conversion(
         await wait_msg.edit_text(
             f"❌ Ошибка при конвертации в <code>TData</code>: <code>{html.escape(str(e))}</code>\n\n"
             "Выберите действие:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
         return
 
@@ -2052,7 +2717,7 @@ async def process_session_to_tdata_files(message: Message, state: FSMContext):
         await enter_menu_mode(state)
         await message.answer(
             "⚠️ Сессия конвертера истекла. Выберите действие заново:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
         return
 
@@ -2235,7 +2900,7 @@ async def send_converted_tdata_accounts(
                 await target_message.answer_document(
                     document=FSInputFile(json_file, filename=os.path.basename(json_file)),
                     caption=caption,
-                    reply_markup=(get_format_keyboard() if (is_last and still_active) else None),
+                    reply_markup=(get_format_keyboard(user_id) if (is_last and still_active) else None),
                 )
         else:
             pack_dir = os.path.join(work_dir, "sessions_pack")
@@ -2252,7 +2917,7 @@ async def send_converted_tdata_accounts(
                     f"🎉 <b>Готово!</b> Конвертировано аккаунтов: <b>{len(converted_results)}</b>."
                     + ("\n\nВыберите следующее действие:" if still_active else "")
                 ),
-                reply_markup=get_format_keyboard() if still_active else None,
+                reply_markup=get_format_keyboard(user_id) if still_active else None,
             )
 
         await wait_msg.delete()
@@ -2270,7 +2935,7 @@ async def send_converted_tdata_accounts(
         await wait_msg.edit_text(
             f"❌ Ошибка при конвертации <code>TData</code>: <code>{html.escape(str(e))}</code>\n\n"
             "Выберите действие:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
 
 
@@ -2292,7 +2957,7 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
         await enter_menu_mode(state)
         await message.answer(
             "⚠️ Сессия конвертера истекла. Выберите действие заново:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
         return
 
@@ -2438,7 +3103,7 @@ async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContex
         await callback.answer("⚠️ Данные TData устарели.", show_alert=True)
         await callback.message.edit_text(
             "⚠️ Данные TData устарели. Выберите действие:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
         return
 
@@ -3055,7 +3720,7 @@ async def qr_login_waiter(user_id: int, state: FSMContext, max_attempts: int = 5
                     await qr_msg.answer(
                         "⌛️ Время действия QR-кода истекло.\n\n"
                         "Выберите формат и попробуйте снова:",
-                        reply_markup=get_format_keyboard(),
+                        reply_markup=get_format_keyboard(user_id),
                     )
                     return
 
@@ -3103,7 +3768,7 @@ async def qr_login_waiter(user_id: int, state: FSMContext, max_attempts: int = 5
         await enter_menu_mode(state)
         await qr_msg.answer(
             f"⏳ Слишком много попыток входа. Telegram просит подождать {e.seconds} сек.",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
     except Exception as e:
         logger.error(f"Ошибка QR-входа для {user_id}: {e}")
@@ -3111,7 +3776,7 @@ async def qr_login_waiter(user_id: int, state: FSMContext, max_attempts: int = 5
         await enter_menu_mode(state)
         await qr_msg.answer(
             f"❌ Ошибка при входе по QR-коду: <code>{html.escape(str(e))}</code>",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
 
 
@@ -3195,11 +3860,11 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
         err_text = f"❌ Не удалось создать QR-код: <code>{html.escape(str(e))}</code>"
         if wait_msg:
             try:
-                await wait_msg.edit_text(err_text, reply_markup=get_format_keyboard())
+                await wait_msg.edit_text(err_text, reply_markup=get_format_keyboard(user_id))
                 return
             except Exception:
                 pass
-        await callback.message.answer(err_text, reply_markup=get_format_keyboard())
+        await callback.message.answer(err_text, reply_markup=get_format_keyboard(user_id))
 
 
 @router.callback_query(AuthStates.waiting_for_qr, F.data == "refresh_qr")
@@ -3261,7 +3926,7 @@ async def process_refresh_qr(callback: CallbackQuery, state: FSMContext):
         await enter_menu_mode(state)
         await callback.message.answer(
             f"❌ Не удалось обновить QR-код: <code>{html.escape(str(e))}</code>",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
 
 
@@ -3375,7 +4040,7 @@ async def process_password(message: Message, state: FSMContext):
         await enter_menu_mode(state)
         await message.answer(
             "⚠️ Время сессии истекло или операция была отменена. Начните заново:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
         return
 
@@ -3500,7 +4165,7 @@ async def generate_and_send_files(
         still_active, notice_text = record_user_conversion(
             user_id, uname_for_record, count=1
         )
-        done_markup = get_format_keyboard() if still_active else None
+        done_markup = get_format_keyboard(user_id) if still_active else None
         next_hint = "\n\nЧтобы создать еще один, нажмите кнопку ниже:" if still_active else ""
 
         # Отправка в зависимости от выбранного формата
@@ -3565,7 +4230,7 @@ async def generate_and_send_files(
         await status_msg.edit_text(
             f"❌ Ошибка при создании файлов: <code>{html.escape(str(e))}</code>\n\n"
             "Попробуйте начать заново:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(user_id),
         )
 
 
@@ -3599,20 +4264,23 @@ async def show_support_prompt(
     edit: bool = False,
 ) -> None:
     if user_id == OWNER_ID:
-        open_tickets = [t for t in tickets_db.get("tickets", []) if t.get("status") == "open"]
+        all_t = tickets_db.get("tickets", [])
+        open_tickets = [t for t in all_t if t.get("status") == "open"]
+        closed_tickets = [t for t in all_t if t.get("status") != "open"]
         text = (
-            f"🎫 <b>Режим администратора поддержки</b>\n\n"
-            f"Открытых тикетов сейчас: <b>{len(open_tickets)}</b>.\n"
-            "Чтобы ответить пользователю, нажмите кнопку <b>«💬 Ответить»</b> под сообщением тикета, "
-            "ответьте (Reply) на сообщение тикета или используйте команду <code>/tickets</code>."
+            "🎫 <b>Режим администратора поддержки</b>\n\n"
+            f"🟢 Открытых тикетов: <b>{len(open_tickets)}</b>\n"
+            f"📁 Закрытых тикетов: <b>{len(closed_tickets)}</b>\n\n"
+            "Выберите список тикетов или перейдите в админ-панель:"
         )
+        kb = get_support_admin_keyboard(len(open_tickets), len(closed_tickets))
         if edit:
             try:
-                await target_message.edit_text(text)
+                await target_message.edit_text(text, reply_markup=kb)
                 return
             except Exception:
                 pass
-        await target_message.answer(text)
+        await target_message.answer(text, reply_markup=kb)
         return
 
     open_ticket = find_open_ticket_by_user(user_id)
@@ -3731,9 +4399,9 @@ async def process_support_exit_menu(callback: CallbackQuery, state: FSMContext):
             "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
         )
         try:
-            await callback.message.edit_text(text, reply_markup=get_format_keyboard())
+            await callback.message.edit_text(text, reply_markup=get_format_keyboard(user_id))
         except Exception:
-            await callback.message.answer(text, reply_markup=get_format_keyboard())
+            await callback.message.answer(text, reply_markup=get_format_keyboard(user_id))
     else:
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
@@ -3771,6 +4439,7 @@ async def process_user_close_ticket(callback: CallbackQuery, state: FSMContext):
             await callback.bot.send_message(
                 chat_id=OWNER_ID,
                 text=f"🔒 Пользователь ({html.escape(uname)}) закрыл <b>Тикет #{ticket['ticket_id']}</b>.",
+                reply_markup=get_admin_back_keyboard("admin_tickets_open", "🎫 Открытые тикеты"),
             )
         except Exception:
             pass
@@ -3783,12 +4452,12 @@ async def process_user_close_ticket(callback: CallbackQuery, state: FSMContext):
         try:
             await callback.message.edit_text(
                 closed_msg + "\n\nВыберите следующее действие:",
-                reply_markup=get_format_keyboard(),
+                reply_markup=get_format_keyboard(user_id),
             )
         except Exception:
             await callback.message.answer(
                 closed_msg + "\n\nВыберите следующее действие:",
-                reply_markup=get_format_keyboard(),
+                reply_markup=get_format_keyboard(user_id),
             )
     else:
         try:
@@ -3842,8 +4511,15 @@ async def process_user_ticket_message(message: Message, state: FSMContext):
         f"🔑 Доступ: <i>{html.escape(access_summary)}</i>"
     )
 
+    is_plain_text = bool(
+        message.text and not message.photo and not message.document and not message.video
+        and not message.voice and not message.audio and not message.sticker
+    )
+    hist_text = message.text if is_plain_text else f"[Вложение] {message.caption or ''}".strip()
+    append_ticket_message(ticket, "user", hist_text)
+
     try:
-        if message.text and not message.photo and not message.document and not message.video and not message.voice and not message.audio and not message.sticker:
+        if is_plain_text:
             sent_hdr = await message.bot.send_message(
                 chat_id=OWNER_ID,
                 text=f"{header}\n\n💬 <b>Сообщение:</b>\n{html.escape(message.text)}",
@@ -3885,42 +4561,175 @@ async def process_user_ticket_message(message: Message, state: FSMContext):
         )
 
 
-@router.message(Command("tickets"), StateFilter("*"))
-async def cmd_tickets(message: Message):
-    if not message.from_user or message.from_user.id != OWNER_ID:
-        return
+def build_tickets_list_view(filter_status: str = "open") -> Tuple[str, InlineKeyboardMarkup]:
+    all_t = tickets_db.get("tickets", [])
+    open_cnt = sum(1 for t in all_t if t.get("status") == "open")
+    closed_cnt = len(all_t) - open_cnt
 
-    open_tickets = [t for t in tickets_db.get("tickets", []) if t.get("status") == "open"]
-    if not open_tickets:
-        await message.answer("🎫 <b>Открытых тикетов поддержки нет.</b>")
-        return
+    if filter_status == "open":
+        filtered = [t for t in all_t if t.get("status") == "open"]
+        title = f"🟢 <b>Открытые тикеты ({len(filtered)}):</b>"
+        empty_msg = "🟢 <b>Открытых тикетов поддержки нет.</b>"
+        refresh_cb = "admin_tickets_open"
+        switch_btn = InlineKeyboardButton(
+            text=f"📁 Закрытые ({closed_cnt})", callback_data="admin_tickets_closed"
+        )
+    else:
+        filtered = [t for t in all_t if t.get("status") != "open"]
+        title = f"📁 <b>Закрытые тикеты ({len(filtered)}):</b>"
+        empty_msg = "📁 <b>Закрытых тикетов пока нет.</b>"
+        refresh_cb = "admin_tickets_closed"
+        switch_btn = InlineKeyboardButton(
+            text=f"🟢 Открытые ({open_cnt})", callback_data="admin_tickets_open"
+        )
+
+    buttons: List[List[InlineKeyboardButton]] = []
+    if not filtered:
+        buttons.append([switch_btn, InlineKeyboardButton(text="🔄 Обновить", callback_data=refresh_cb)])
+        buttons.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
+        return empty_msg, InlineKeyboardMarkup(inline_keyboard=buttons)
 
     lines = []
-    buttons: List[List[InlineKeyboardButton]] = []
-    for t in open_tickets[-15:]:
+    for t in reversed(filtered[-10:]):
         t_id = int(t["ticket_id"])
         u_id = int(t["user_id"])
-        uname = f"@{html.escape(t['username'])}" if t.get("username") else "без username"
+        uname_raw = t.get("username")
+        uname = f"@{html.escape(uname_raw)}" if uname_raw else "без username"
+        short_who = f"@{uname_raw}" if uname_raw else str(u_id)
         fname = html.escape(t.get("full_name") or "Пользователь")
         updated = format_timestamp(float(t.get("updated_at") or t.get("created_at") or time.time()))
         lines.append(
             f"• <b>Тикет #{t_id}</b> — {fname} ({uname}, <code>{u_id}</code>) | {updated}"
         )
-        buttons.append(
+        if filter_status == "open":
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🎫 #{t_id} • {short_who}", callback_data=f"admin_ticket_view_{t_id}"
+                    ),
+                    InlineKeyboardButton(
+                        text="💬 Ответить", callback_data=f"ticket_reply_{t_id}"
+                    ),
+                    InlineKeyboardButton(
+                        text="🔒", callback_data=f"owner_close_ticket_{t_id}"
+                    ),
+                ]
+            )
+        else:
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"📁 #{t_id} • {short_who}", callback_data=f"admin_ticket_view_{t_id}"
+                    ),
+                    InlineKeyboardButton(
+                        text="🔓 Открыть", callback_data=f"owner_reopen_ticket_{t_id}"
+                    ),
+                ]
+            )
+
+    buttons.append([switch_btn, InlineKeyboardButton(text="🔄 Обновить", callback_data=refresh_cb)])
+    buttons.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
+    return title + "\n\n" + "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def build_ticket_card_view(ticket: Dict[str, Any]) -> Tuple[str, InlineKeyboardMarkup]:
+    t_id = int(ticket["ticket_id"])
+    u_id = int(ticket["user_id"])
+    is_open = ticket.get("status") == "open"
+    status_lbl = "🟢 Открыт" if is_open else "🔒 Закрыт"
+    uname = f"@{html.escape(ticket['username'])}" if ticket.get("username") else "без username"
+    fname = html.escape(ticket.get("full_name") or "Пользователь")
+    access_summary = format_user_access_summary(u_id, ticket.get("username"))
+    updated = format_timestamp(float(ticket.get("updated_at") or ticket.get("created_at") or time.time()))
+
+    msgs = ticket.get("messages") or []
+    if msgs:
+        hist_lines = []
+        for m in msgs[-8:]:
+            who = "👤 Юзер" if m.get("sender") == "user" else "👨‍💻 Поддержка"
+            hist_lines.append(f"<b>{who}:</b> {html.escape(str(m.get('text') or ''))}")
+        history_block = "\n\n📜 <b>История переписки:</b>\n" + "\n".join(hist_lines)
+    else:
+        history_block = "\n\n📜 <i>История сообщений пуста.</i>"
+
+    text = (
+        f"🎫 <b>Карточка Тикета #{t_id}</b> [{status_lbl}]\n"
+        f"👤 Пользователь: <b>{fname}</b> ({uname} | ID: <code>{u_id}</code>)\n"
+        f"🔑 Доступ: <i>{html.escape(access_summary)}</i>\n"
+        f"🕒 Обновлён: <code>{updated}</code>"
+        f"{history_block}"
+    )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    if is_open:
+        rows.append(
             [
-                InlineKeyboardButton(
-                    text=f"💬 Ответить #{t_id}", callback_data=f"ticket_reply_{t_id}"
-                ),
-                InlineKeyboardButton(
-                    text=f"🔒 Закрыть #{t_id}", callback_data=f"owner_close_ticket_{t_id}"
-                ),
+                InlineKeyboardButton(text="💬 Ответить", callback_data=f"ticket_reply_{t_id}"),
+                InlineKeyboardButton(text="🔒 Закрыть тикет", callback_data=f"owner_close_ticket_{t_id}"),
             ]
         )
+        back_cb = "admin_tickets_open"
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(text="🔓 Переоткрыть тикет", callback_data=f"owner_reopen_ticket_{t_id}")
+            ]
+        )
+        back_cb = "admin_tickets_closed"
 
-    await message.answer(
-        f"🎫 <b>Открытые тикеты ({len(open_tickets)}):</b>\n\n" + "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ К тикетам", callback_data=back_cb),
+            InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel"),
+        ]
     )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("tickets"), StateFilter("*"))
+async def cmd_tickets(message: Message):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+
+    text, kb = build_tickets_list_view("open")
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.in_(("admin_tickets_open", "admin_tickets_closed")), StateFilter("*"))
+async def process_admin_tickets_list_cb(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await enter_menu_mode(state)
+    flt = "open" if callback.data == "admin_tickets_open" else "closed"
+    text, kb = build_tickets_list_view(flt)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            await callback.answer("Актуально")
+            return
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_ticket_view_"), StateFilter("*"))
+async def process_admin_ticket_view(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    raw_id = callback.data.replace("admin_ticket_view_", "")
+    if not raw_id.isdigit():
+        await callback.answer("⚠️ Некорректный тикет.", show_alert=True)
+        return
+    ticket = find_ticket_by_id(int(raw_id))
+    if not ticket:
+        await callback.answer("⚠️ Тикет не найден.", show_alert=True)
+        return
+    text, kb = build_ticket_card_view(ticket)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("ticket_reply_"), StateFilter("*"))
@@ -3958,10 +4767,39 @@ async def process_owner_cancel_reply(callback: CallbackQuery, state: FSMContext)
     await enter_menu_mode(state)
     if callback.message:
         try:
-            await callback.message.edit_text("❌ Режим ответа на тикет отменён.")
+            await callback.message.edit_text(
+                "❌ Режим ответа на тикет отменён.",
+                reply_markup=get_admin_back_keyboard("admin_tickets_open", "🎫 К тикетам"),
+            )
         except Exception:
             pass
     await callback.answer("Отменено")
+
+
+@router.callback_query(F.data.startswith("owner_reopen_ticket_"), StateFilter("*"))
+async def process_owner_reopen_ticket(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    raw_id = callback.data.replace("owner_reopen_ticket_", "")
+    if not raw_id.isdigit():
+        await callback.answer("⚠️ Некорректный тикет.", show_alert=True)
+        return
+
+    ticket = find_ticket_by_id(int(raw_id))
+    if not ticket:
+        await callback.answer("⚠️ Тикет не найден.", show_alert=True)
+        return
+
+    ticket["status"] = "open"
+    ticket["updated_at"] = time.time()
+    save_tickets_db()
+
+    text, kb = build_ticket_card_view(ticket)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer(f"Тикет #{ticket['ticket_id']} переоткрыт")
 
 
 @router.callback_query(F.data.startswith("owner_close_ticket_"), StateFilter("*"))
@@ -3979,16 +4817,17 @@ async def process_owner_close_ticket(callback: CallbackQuery, state: FSMContext)
         return
 
     t_id = int(ticket["ticket_id"])
+    t_uid = int(ticket["user_id"])
     if ticket.get("status") == "open":
         ticket["status"] = "closed"
         ticket["updated_at"] = time.time()
         save_tickets_db()
         try:
             await callback.bot.send_message(
-                chat_id=int(ticket["user_id"]),
+                chat_id=t_uid,
                 text=f"🔒 <b>Тикет #{t_id} закрыт поддержкой.</b>\n\nЕсли у вас появится новый вопрос, нажмите кнопку «💬 Поддержка».",
-                reply_markup=get_format_keyboard()
-                if is_user_allowed(int(ticket["user_id"]), ticket.get("username"))
+                reply_markup=get_format_keyboard(t_uid)
+                if is_user_allowed(t_uid, ticket.get("username"))
                 else get_support_only_keyboard(),
             )
         except Exception:
@@ -3998,11 +4837,22 @@ async def process_owner_close_ticket(callback: CallbackQuery, state: FSMContext)
     if data.get("reply_ticket_id") == t_id:
         await enter_menu_mode(state)
 
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer(f"🔒 <b>Тикет #{t_id}</b> закрыт.")
+    msg_text = callback.message.text or ""
+    if msg_text.startswith("🟢 Открытые тикеты") or msg_text.startswith("🎫 Карточка Тикета"):
+        text, kb = build_tickets_list_view("open")
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            pass
+    else:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(
+            f"🔒 <b>Тикет #{t_id}</b> закрыт.",
+            reply_markup=get_admin_back_keyboard("admin_tickets_open", "🎫 Открытые тикеты"),
+        )
     await callback.answer(f"Тикет #{t_id} закрыт")
 
 
@@ -4014,10 +4864,17 @@ async def deliver_owner_reply_to_ticket(
     if ticket.get("status") != "open":
         ticket["status"] = "open"
     ticket["updated_at"] = time.time()
+
+    is_plain_text = bool(
+        message.text and not message.photo and not message.document and not message.video
+        and not message.voice and not message.audio and not message.sticker
+    )
+    hist_text = message.text if is_plain_text else f"[Вложение от поддержки] {message.caption or ''}".strip()
+    append_ticket_message(ticket, "admin", hist_text)
     save_tickets_db()
 
     try:
-        if message.text and not message.photo and not message.document and not message.video and not message.voice and not message.audio and not message.sticker:
+        if is_plain_text:
             await message.bot.send_message(
                 chat_id=target_uid,
                 text=(
@@ -4059,7 +4916,7 @@ async def process_owner_replying_state(message: Message, state: FSMContext):
     ticket = find_ticket_by_id(int(t_id)) if t_id else None
     if not ticket:
         await enter_menu_mode(state)
-        await message.answer("⚠️ Тикет не найден.")
+        await message.answer("⚠️ Тикет не найден.", reply_markup=get_admin_back_keyboard())
         return
 
     ok = await deliver_owner_reply_to_ticket(message, ticket)
@@ -4098,8 +4955,9 @@ async def process_owner_swipe_reply(message: Message, state: FSMContext):
 async def fallback_handler(message: Message, state: FSMContext):
     if not message.from_user:
         return
+    uid = message.from_user.id
     status, record = get_user_access_status(
-        message.from_user.id, message.from_user.username
+        uid, message.from_user.username
     )
     if status not in ("owner", "active"):
         await state.clear()
@@ -4108,7 +4966,7 @@ async def fallback_handler(message: Message, state: FSMContext):
         await enter_menu_mode(state)
         await message.answer(
             "ℹ️ Чтобы выбрать формат и начать работу, нажмите кнопку ниже:",
-            reply_markup=get_format_keyboard(),
+            reply_markup=get_format_keyboard(uid),
         )
 
 
