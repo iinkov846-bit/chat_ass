@@ -59,6 +59,7 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@admin")
 DATA_DIR = os.getenv("DATA_DIR", "data")
 DB_FILE = os.path.join(DATA_DIR, "licenses.json")
+TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
 if not BOT_TOKEN or not OWNER_ID:
@@ -82,6 +83,9 @@ if not BOT_TOKEN or not OWNER_ID:
 #   "converted_count": int,             # Сколько всего файлов/аккаунтов сконвертировано пользователем
 # }
 licenses_db: List[Dict[str, Any]] = []
+
+# Хранилище тикетов поддержки:
+tickets_db: Dict[str, Any] = {"next_id": 1, "tickets": []}
 
 # Временное хранилище активных клиентов Telethon:
 # {user_id: {"client": client, "temp_dir": path, "phone": phone, "format": str, "2fa": Optional[str], "api": ...}}
@@ -111,6 +115,11 @@ class ConvertStates(StatesGroup):
 
 class AdminStates(StatesGroup):
     waiting_for_db_zip = State()
+
+
+class SupportStates(StatesGroup):
+    in_ticket = State()
+    owner_replying = State()
 
 
 # --- РАБОТА С ВРЕМЕНЕМ И БАЗОЙ ДАННЫХ ЛИЦЕНЗИЙ ---
@@ -574,7 +583,10 @@ async def deny_access_message(
         return
     user_id = message.from_user.id
     mark_denial_notified(status, record)
-    await message.answer(build_denial_text(user_id, status, record))
+    await message.answer(
+        build_denial_text(user_id, status, record),
+        reply_markup=get_support_only_keyboard(),
+    )
 
 
 async def deny_access_callback(
@@ -595,7 +607,10 @@ async def deny_access_callback(
 
     await callback.answer(alert, show_alert=True)
     if callback.message:
-        await callback.message.answer(build_denial_text(user_id, status, record))
+        await callback.message.answer(
+            build_denial_text(user_id, status, record),
+            reply_markup=get_support_only_keyboard(),
+        )
 
 
 def record_user_conversion(
@@ -676,29 +691,34 @@ def create_database_zip() -> Tuple[str, int, int, int]:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("licenses.json", json.dumps(payload, ensure_ascii=False, indent=2))
         zf.writestr("licenses_report.txt", "\n".join(report_lines))
+        if tickets_db.get("tickets"):
+            zf.writestr("tickets.json", json.dumps(tickets_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
 
 
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
-    Извлекает licenses.json из загруженного .zip архива, проверяет данные
-    и заменяет текущую локальную базу данных.
+    Извлекает licenses.json (и при наличии tickets.json) из загруженного .zip архива,
+    проверяет данные и заменяет текущую локальную базу данных.
     Возвращает (total, active_count, expired_count).
     """
-    global licenses_db
+    global licenses_db, tickets_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
+        tickets_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
                 continue
             normalized_name = info.filename.replace("\\", "/")
             if normalized_name.startswith("__MACOSX/") or ".." in normalized_name.split("/"):
                 continue
-            if os.path.basename(normalized_name) == "licenses.json":
+            base_name = os.path.basename(normalized_name)
+            if base_name == "licenses.json" and json_member is None:
                 json_member = info.filename
-                break
+            elif base_name == "tickets.json" and tickets_member is None:
+                tickets_member = info.filename
 
         if not json_member:
             raise ValueError("Внутри .zip архива не найден файл licenses.json.")
@@ -707,6 +727,9 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
             raise ValueError("Файл licenses.json слишком большой.")
 
         raw_bytes = zf.read(json_member)
+        tickets_raw: Optional[bytes] = None
+        if tickets_member and zf.getinfo(tickets_member).file_size <= 20 * 1024 * 1024:
+            tickets_raw = zf.read(tickets_member)
 
     parsed_json = json.loads(raw_bytes.decode("utf-8"))
     restored = parse_and_validate_db_data(parsed_json)
@@ -714,10 +737,110 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     licenses_db = restored
     save_licenses_db()
 
+    if tickets_raw is not None:
+        try:
+            parsed_tickets = json.loads(tickets_raw.decode("utf-8"))
+            if isinstance(parsed_tickets, dict) and isinstance(parsed_tickets.get("tickets"), list):
+                tickets_db = {
+                    "next_id": int(parsed_tickets.get("next_id") or 1),
+                    "tickets": parsed_tickets["tickets"],
+                }
+                save_tickets_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить tickets.json из архива: {e}")
+
     now = time.time()
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
     expired_count = len(licenses_db) - active_count
     return len(licenses_db), active_count, expired_count
+
+
+# --- ХРАНЕНИЕ И ЛОГИКА ТИКЕТОВ ПОДДЕРЖКИ ---
+
+
+def save_tickets_db() -> None:
+    """Атомарно сохраняет тикеты поддержки на диск."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{TICKETS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(tickets_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, TICKETS_FILE)
+
+
+def load_tickets_db() -> None:
+    """Загружает тикеты поддержки с диска при старте."""
+    global tickets_db
+    if not os.path.exists(TICKETS_FILE):
+        tickets_db = {"next_id": 1, "tickets": []}
+        return
+    try:
+        with open(TICKETS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("tickets"), list):
+            tickets_db = {
+                "next_id": max(1, int(data.get("next_id") or 1)),
+                "tickets": data["tickets"],
+            }
+        else:
+            tickets_db = {"next_id": 1, "tickets": []}
+    except Exception as e:
+        logger.error(f"Ошибка загрузки базы тикетов {TICKETS_FILE}: {e}")
+        tickets_db = {"next_id": 1, "tickets": []}
+
+
+def find_ticket_by_id(ticket_id: int) -> Optional[Dict[str, Any]]:
+    for t in tickets_db.get("tickets", []):
+        if int(t.get("ticket_id", 0)) == ticket_id:
+            return t
+    return None
+
+
+def find_open_ticket_by_user(user_id: int) -> Optional[Dict[str, Any]]:
+    for t in reversed(tickets_db.get("tickets", [])):
+        if int(t.get("user_id", 0)) == user_id and t.get("status") == "open":
+            return t
+    return None
+
+
+def create_support_ticket(user_id: int, username: Optional[str], full_name: str) -> Dict[str, Any]:
+    ticket_id = int(tickets_db.get("next_id") or 1)
+    tickets_db["next_id"] = ticket_id + 1
+    now = time.time()
+    ticket = {
+        "ticket_id": ticket_id,
+        "user_id": user_id,
+        "username": username.lstrip("@").lower() if username else None,
+        "full_name": full_name,
+        "status": "open",
+        "created_at": now,
+        "updated_at": now,
+        "owner_msg_ids": [],
+    }
+    tickets_db.setdefault("tickets", []).append(ticket)
+    save_tickets_db()
+    return ticket
+
+
+def find_ticket_by_owner_message(replied_msg: Message) -> Optional[Dict[str, Any]]:
+    msg_id = replied_msg.message_id
+    for t in reversed(tickets_db.get("tickets", [])):
+        if msg_id in (t.get("owner_msg_ids") or []):
+            return t
+
+    text_or_caption = replied_msg.text or replied_msg.caption or ""
+    match = re.search(r"Тикет\s*#(\d+)", text_or_caption)
+    if match:
+        return find_ticket_by_id(int(match.group(1)))
+    return None
+
+
+def is_owner_ticket_reply(message: Message) -> bool:
+    return (
+        bool(message.from_user)
+        and message.from_user.id == OWNER_ID
+        and message.reply_to_message is not None
+        and find_ticket_by_owner_message(message.reply_to_message) is not None
+    )
 
 
 # --- КЛАВИАТУРЫ ---
@@ -746,6 +869,99 @@ def get_format_keyboard() -> InlineKeyboardMarkup:
                     text="🔄 Конвертер файлов", callback_data="open_converter"
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text="💬 Поддержка", callback_data="open_support"
+                )
+            ],
+        ]
+    )
+
+
+def get_support_only_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💬 Поддержка", callback_data="open_support"
+                )
+            ]
+        ]
+    )
+
+
+def get_user_ticket_keyboard(ticket_id: Optional[int], allow_menu: bool = True) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    if ticket_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔒 Закрыть тикет #{ticket_id}",
+                    callback_data=f"user_close_ticket_{ticket_id}",
+                )
+            ]
+        )
+    if allow_menu:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Выйти в меню", callback_data="support_exit_menu"
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить", callback_data="support_exit_menu"
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_user_ticket_reply_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"💬 Ответить в тикет #{ticket_id}",
+                    callback_data=f"user_open_ticket_{ticket_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🔒 Закрыть тикет #{ticket_id}",
+                    callback_data=f"user_close_ticket_{ticket_id}",
+                )
+            ],
+        ]
+    )
+
+
+def get_owner_ticket_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💬 Ответить", callback_data=f"ticket_reply_{ticket_id}"
+                ),
+                InlineKeyboardButton(
+                    text="🔒 Закрыть тикет", callback_data=f"owner_close_ticket_{ticket_id}"
+                ),
+            ]
+        ]
+    )
+
+
+def get_owner_cancel_reply_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить ответ", callback_data="owner_cancel_reply"
+                )
+            ]
         ]
     )
 
@@ -3353,6 +3569,528 @@ async def generate_and_send_files(
         )
 
 
+# --- СИСТЕМА ТИКЕТОВ ПОДДЕРЖКИ ---
+
+
+def format_user_access_summary(user_id: int, username: Optional[str]) -> str:
+    status, rec = get_user_access_status(user_id, username)
+    now = time.time()
+    if status == "owner":
+        return "владелец"
+    if status == "active" and rec is not None:
+        if has_active_subscription(rec, now):
+            return f"подписка ({format_remaining(rec['expires_at'] - now)})"
+        q_rem = int(rec.get("quota_remaining") or 0)
+        return f"лимит ({q_rem} конв.)"
+    if status == "expired":
+        return "подписка истекла"
+    if status == "quota_expired":
+        return "конвертации сгорели"
+    if status == "quota_exhausted":
+        return "конвертации исчерпаны"
+    return "нет доступа"
+
+
+async def show_support_prompt(
+    target_message: Message,
+    state: FSMContext,
+    user_id: int,
+    username: Optional[str],
+    edit: bool = False,
+) -> None:
+    if user_id == OWNER_ID:
+        open_tickets = [t for t in tickets_db.get("tickets", []) if t.get("status") == "open"]
+        text = (
+            f"🎫 <b>Режим администратора поддержки</b>\n\n"
+            f"Открытых тикетов сейчас: <b>{len(open_tickets)}</b>.\n"
+            "Чтобы ответить пользователю, нажмите кнопку <b>«💬 Ответить»</b> под сообщением тикета, "
+            "ответьте (Reply) на сообщение тикета или используйте команду <code>/tickets</code>."
+        )
+        if edit:
+            try:
+                await target_message.edit_text(text)
+                return
+            except Exception:
+                pass
+        await target_message.answer(text)
+        return
+
+    open_ticket = find_open_ticket_by_user(user_id)
+    ticket_id = int(open_ticket["ticket_id"]) if open_ticket else None
+    allow_menu = is_user_allowed(user_id, username)
+
+    await state.set_state(SupportStates.in_ticket)
+    await state.update_data(ticket_id=ticket_id)
+
+    if ticket_id is not None:
+        text = (
+            f"💬 <b>Поддержка — Тикет #{ticket_id}</b>\n\n"
+            "Ваш тикет уже открыт. Отправьте сюда сообщение, фото или файл — "
+            "бот сразу передаст их администратору, а ответ придёт в этот чат."
+        )
+    else:
+        text = (
+            "💬 <b>Поддержка</b>\n\n"
+            "Опишите ваш вопрос или проблему одним или несколькими сообщениями "
+            "(можно прикрепить скриншот или файл).\n\n"
+            "После отправки сообщения будет открыт тикет, и оно сразу поступит администратору."
+        )
+
+    kb = get_user_ticket_keyboard(ticket_id, allow_menu=allow_menu)
+    if edit:
+        try:
+            await target_message.edit_text(text, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    await target_message.answer(text, reply_markup=kb)
+
+
+@router.message(Command("support"), StateFilter("*"))
+async def cmd_support(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    await cleanup_session(user_id)
+    await show_support_prompt(
+        message, state, user_id, message.from_user.username, edit=False
+    )
+
+
+@router.callback_query(F.data == "open_support", StateFilter("*"))
+async def process_open_support(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    await cleanup_session(user_id)
+
+    is_media = bool(callback.message.photo or callback.message.document)
+    if is_media:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    await show_support_prompt(
+        callback.message,
+        state,
+        user_id,
+        callback.from_user.username,
+        edit=not is_media,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("user_open_ticket_"), StateFilter("*"))
+async def process_user_open_specific_ticket(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    raw_id = callback.data.replace("user_open_ticket_", "")
+    if not raw_id.isdigit():
+        await callback.answer("⚠️ Некорректный тикет.", show_alert=True)
+        return
+
+    ticket = find_ticket_by_id(int(raw_id))
+    if not ticket or int(ticket.get("user_id", 0)) != user_id:
+        await callback.answer("⚠️ Тикет не найден.", show_alert=True)
+        return
+
+    if ticket.get("status") != "open":
+        await callback.answer("🔒 Этот тикет уже закрыт.", show_alert=True)
+        await show_support_prompt(
+            callback.message, state, user_id, callback.from_user.username, edit=False
+        )
+        return
+
+    await cleanup_session(user_id)
+    await state.set_state(SupportStates.in_ticket)
+    await state.update_data(ticket_id=ticket["ticket_id"])
+    allow_menu = is_user_allowed(user_id, callback.from_user.username)
+    await callback.message.answer(
+        f"💬 <b>Тикет #{ticket['ticket_id']}</b>\n\n"
+        "Напишите ваше сообщение или отправьте файл для поддержки:",
+        reply_markup=get_user_ticket_keyboard(ticket["ticket_id"], allow_menu=allow_menu),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "support_exit_menu", StateFilter("*"))
+async def process_support_exit_menu(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    await state.clear()
+    await cleanup_session(user_id)
+
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status in ("owner", "active"):
+        await enter_menu_mode(state)
+        text = (
+            "👋 <b>Главное меню</b>\n\n"
+            "Выберите, в каком формате вы хотите получить ваш аккаунт после входа:"
+        )
+        try:
+            await callback.message.edit_text(text, reply_markup=get_format_keyboard())
+        except Exception:
+            await callback.message.answer(text, reply_markup=get_format_keyboard())
+    else:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(
+            build_denial_text(user_id, status, record),
+            reply_markup=get_support_only_keyboard(),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("user_close_ticket_"), StateFilter("*"))
+async def process_user_close_ticket(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    raw_id = callback.data.replace("user_close_ticket_", "")
+    if not raw_id.isdigit():
+        await callback.answer("⚠️ Некорректный тикет.", show_alert=True)
+        return
+
+    ticket = find_ticket_by_id(int(raw_id))
+    if not ticket or int(ticket.get("user_id", 0)) != user_id:
+        await callback.answer("⚠️ Тикет не найден.", show_alert=True)
+        return
+
+    if ticket.get("status") == "open":
+        ticket["status"] = "closed"
+        ticket["updated_at"] = time.time()
+        save_tickets_db()
+
+        uname = f"@{ticket['username']}" if ticket.get("username") else f"ID {user_id}"
+        try:
+            await callback.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"🔒 Пользователь ({html.escape(uname)}) закрыл <b>Тикет #{ticket['ticket_id']}</b>.",
+            )
+        except Exception:
+            pass
+
+    await state.clear()
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    closed_msg = f"🔒 <b>Тикет #{ticket['ticket_id']} закрыт.</b>\n\nЕсли появятся новые вопросы, вы всегда можете открыть новый тикет в поддержке."
+    if status in ("owner", "active"):
+        await enter_menu_mode(state)
+        try:
+            await callback.message.edit_text(
+                closed_msg + "\n\nВыберите следующее действие:",
+                reply_markup=get_format_keyboard(),
+            )
+        except Exception:
+            await callback.message.answer(
+                closed_msg + "\n\nВыберите следующее действие:",
+                reply_markup=get_format_keyboard(),
+            )
+    else:
+        try:
+            await callback.message.edit_text(
+                closed_msg, reply_markup=get_support_only_keyboard()
+            )
+        except Exception:
+            await callback.message.answer(
+                closed_msg, reply_markup=get_support_only_keyboard()
+            )
+    await callback.answer(f"Тикет #{ticket['ticket_id']} закрыт")
+
+
+@router.message(SupportStates.in_ticket)
+async def process_user_ticket_message(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    if user_id == OWNER_ID:
+        await state.clear()
+        await enter_menu_mode(state)
+        return
+
+    username = message.from_user.username
+    full_name = message.from_user.full_name or "Пользователь"
+    data = await state.get_data()
+    ticket_id = data.get("ticket_id")
+    ticket = find_ticket_by_id(int(ticket_id)) if ticket_id else None
+    if not ticket or ticket.get("status") != "open" or int(ticket.get("user_id", 0)) != user_id:
+        ticket = find_open_ticket_by_user(user_id)
+
+    is_new = False
+    if ticket is None:
+        ticket = create_support_ticket(user_id, username, full_name)
+        is_new = True
+    else:
+        if username:
+            ticket["username"] = username.lstrip("@").lower()
+        ticket["full_name"] = full_name
+        ticket["updated_at"] = time.time()
+
+    await state.update_data(ticket_id=ticket["ticket_id"])
+    t_id = int(ticket["ticket_id"])
+
+    uname_part = f"@{html.escape(username)}" if username else "без username"
+    access_summary = format_user_access_summary(user_id, username)
+    title = f"🆕 <b>Новый тикет #{t_id}</b>" if is_new else f"📩 <b>Сообщение в Тикет #{t_id}</b>"
+    header = (
+        f"{title}\n"
+        f"👤 От: <b>{html.escape(full_name)}</b> ({uname_part} | ID: <code>{user_id}</code>)\n"
+        f"🔑 Доступ: <i>{html.escape(access_summary)}</i>"
+    )
+
+    try:
+        if message.text and not message.photo and not message.document and not message.video and not message.voice and not message.audio and not message.sticker:
+            sent_hdr = await message.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"{header}\n\n💬 <b>Сообщение:</b>\n{html.escape(message.text)}",
+                reply_markup=get_owner_ticket_keyboard(t_id),
+            )
+            ticket.setdefault("owner_msg_ids", []).append(sent_hdr.message_id)
+        else:
+            sent_hdr = await message.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"{header}\n\n📎 <i>Вложение от пользователя ниже:</i>",
+                reply_markup=get_owner_ticket_keyboard(t_id),
+            )
+            ticket.setdefault("owner_msg_ids", []).append(sent_hdr.message_id)
+            copied = await message.copy_to(
+                chat_id=OWNER_ID,
+                reply_to_message_id=sent_hdr.message_id,
+            )
+            ticket["owner_msg_ids"].append(copied.message_id)
+
+        ticket["owner_msg_ids"] = ticket["owner_msg_ids"][-30:]
+        save_tickets_db()
+
+        allow_menu = is_user_allowed(user_id, username)
+        confirm_text = (
+            f"✅ <b>Тикет #{t_id} создан!</b> Ваше сообщение отправлено в поддержку. "
+            "Можете дополнить его или дождаться ответа прямо в этом чате."
+            if is_new
+            else f"✅ Сообщение добавлено в <b>Тикет #{t_id}</b> и отправлено в поддержку."
+        )
+        await message.answer(
+            confirm_text,
+            reply_markup=get_user_ticket_keyboard(t_id, allow_menu=allow_menu),
+        )
+    except Exception as e:
+        logger.error(f"Ошибка пересылки тикета #{t_id} владельцу {OWNER_ID}: {e}")
+        await message.answer(
+            "❌ Не удалось доставить сообщение администратору. Попробуйте позже.",
+            reply_markup=get_user_ticket_keyboard(t_id, allow_menu=is_user_allowed(user_id, username)),
+        )
+
+
+@router.message(Command("tickets"), StateFilter("*"))
+async def cmd_tickets(message: Message):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+
+    open_tickets = [t for t in tickets_db.get("tickets", []) if t.get("status") == "open"]
+    if not open_tickets:
+        await message.answer("🎫 <b>Открытых тикетов поддержки нет.</b>")
+        return
+
+    lines = []
+    buttons: List[List[InlineKeyboardButton]] = []
+    for t in open_tickets[-15:]:
+        t_id = int(t["ticket_id"])
+        u_id = int(t["user_id"])
+        uname = f"@{html.escape(t['username'])}" if t.get("username") else "без username"
+        fname = html.escape(t.get("full_name") or "Пользователь")
+        updated = format_timestamp(float(t.get("updated_at") or t.get("created_at") or time.time()))
+        lines.append(
+            f"• <b>Тикет #{t_id}</b> — {fname} ({uname}, <code>{u_id}</code>) | {updated}"
+        )
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=f"💬 Ответить #{t_id}", callback_data=f"ticket_reply_{t_id}"
+                ),
+                InlineKeyboardButton(
+                    text=f"🔒 Закрыть #{t_id}", callback_data=f"owner_close_ticket_{t_id}"
+                ),
+            ]
+        )
+
+    await message.answer(
+        f"🎫 <b>Открытые тикеты ({len(open_tickets)}):</b>\n\n" + "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+@router.callback_query(F.data.startswith("ticket_reply_"), StateFilter("*"))
+async def process_owner_ticket_reply_btn(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    raw_id = callback.data.replace("ticket_reply_", "")
+    if not raw_id.isdigit():
+        await callback.answer("⚠️ Некорректный тикет.", show_alert=True)
+        return
+
+    ticket = find_ticket_by_id(int(raw_id))
+    if not ticket:
+        await callback.answer("⚠️ Тикет не найден.", show_alert=True)
+        return
+    if ticket.get("status") != "open":
+        await callback.answer(f"🔒 Тикет #{ticket['ticket_id']} уже закрыт.", show_alert=True)
+        return
+
+    await state.set_state(SupportStates.owner_replying)
+    await state.update_data(reply_ticket_id=ticket["ticket_id"])
+    await callback.message.answer(
+        f"✍️ <b>Ответ в Тикет #{ticket['ticket_id']}</b> (пользователь <code>{ticket['user_id']}</code>).\n\n"
+        "Отправьте текст, фото или файл — бот передаст это пользователю:",
+        reply_markup=get_owner_cancel_reply_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "owner_cancel_reply", StateFilter("*"))
+async def process_owner_cancel_reply(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    if callback.message:
+        try:
+            await callback.message.edit_text("❌ Режим ответа на тикет отменён.")
+        except Exception:
+            pass
+    await callback.answer("Отменено")
+
+
+@router.callback_query(F.data.startswith("owner_close_ticket_"), StateFilter("*"))
+async def process_owner_close_ticket(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    raw_id = callback.data.replace("owner_close_ticket_", "")
+    if not raw_id.isdigit():
+        await callback.answer("⚠️ Некорректный тикет.", show_alert=True)
+        return
+
+    ticket = find_ticket_by_id(int(raw_id))
+    if not ticket:
+        await callback.answer("⚠️ Тикет не найден.", show_alert=True)
+        return
+
+    t_id = int(ticket["ticket_id"])
+    if ticket.get("status") == "open":
+        ticket["status"] = "closed"
+        ticket["updated_at"] = time.time()
+        save_tickets_db()
+        try:
+            await callback.bot.send_message(
+                chat_id=int(ticket["user_id"]),
+                text=f"🔒 <b>Тикет #{t_id} закрыт поддержкой.</b>\n\nЕсли у вас появится новый вопрос, нажмите кнопку «💬 Поддержка».",
+                reply_markup=get_format_keyboard()
+                if is_user_allowed(int(ticket["user_id"]), ticket.get("username"))
+                else get_support_only_keyboard(),
+            )
+        except Exception:
+            pass
+
+    data = await state.get_data()
+    if data.get("reply_ticket_id") == t_id:
+        await enter_menu_mode(state)
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(f"🔒 <b>Тикет #{t_id}</b> закрыт.")
+    await callback.answer(f"Тикет #{t_id} закрыт")
+
+
+async def deliver_owner_reply_to_ticket(
+    message: Message, ticket: Dict[str, Any]
+) -> bool:
+    t_id = int(ticket["ticket_id"])
+    target_uid = int(ticket["user_id"])
+    if ticket.get("status") != "open":
+        ticket["status"] = "open"
+    ticket["updated_at"] = time.time()
+    save_tickets_db()
+
+    try:
+        if message.text and not message.photo and not message.document and not message.video and not message.voice and not message.audio and not message.sticker:
+            await message.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    f"👨‍💻 <b>Ответ поддержки (Тикет #{t_id}):</b>\n\n"
+                    f"{html.escape(message.text)}"
+                ),
+                reply_markup=get_user_ticket_reply_keyboard(t_id),
+            )
+        else:
+            hdr = await message.bot.send_message(
+                chat_id=target_uid,
+                text=f"👨‍💻 <b>Ответ поддержки (Тикет #{t_id}):</b>",
+            )
+            await message.copy_to(
+                chat_id=target_uid,
+                reply_to_message_id=hdr.message_id,
+                reply_markup=get_user_ticket_reply_keyboard(t_id),
+            )
+        return True
+    except (TelegramForbiddenError, TelegramBadRequest) as e:
+        await message.answer(
+            f"❌ Не удалось доставить ответ по Тикету #{t_id} (пользователь заблокировал бота или чат недоступен): <code>{html.escape(str(e))}</code>"
+        )
+        return False
+    except Exception as e:
+        logger.error(f"Ошибка доставки ответа по тикету #{t_id}: {e}")
+        await message.answer(f"❌ Ошибка отправки ответа: <code>{html.escape(str(e))}</code>")
+        return False
+
+
+@router.message(SupportStates.owner_replying)
+async def process_owner_replying_state(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    t_id = data.get("reply_ticket_id")
+    ticket = find_ticket_by_id(int(t_id)) if t_id else None
+    if not ticket:
+        await enter_menu_mode(state)
+        await message.answer("⚠️ Тикет не найден.")
+        return
+
+    ok = await deliver_owner_reply_to_ticket(message, ticket)
+    await enter_menu_mode(state)
+    await state.update_data(reply_ticket_id=None)
+    if ok:
+        await message.answer(
+            f"✅ Ответ по <b>Тикету #{ticket['ticket_id']}</b> отправлен пользователю.",
+            reply_markup=get_owner_ticket_keyboard(int(ticket["ticket_id"])),
+        )
+
+
+@router.message(
+    is_owner_ticket_reply,
+    StateFilter(None, AuthStates.choosing_format, SupportStates.owner_replying),
+)
+async def process_owner_swipe_reply(message: Message, state: FSMContext):
+    if not message.reply_to_message:
+        return
+    ticket = find_ticket_by_owner_message(message.reply_to_message)
+    if not ticket:
+        return
+
+    ok = await deliver_owner_reply_to_ticket(message, ticket)
+    if ok:
+        await message.answer(
+            f"✅ Ответ по <b>Тикету #{ticket['ticket_id']}</b> отправлен пользователю.",
+            reply_markup=get_owner_ticket_keyboard(int(ticket["ticket_id"])),
+        )
+
+
 # --- ОБРАБОТКА ВСЕХ ОСТАЛЬНЫХ СООБЩЕНИЙ ---
 
 
@@ -3446,6 +4184,7 @@ async def license_expiration_watcher(bot: Bot) -> None:
 
 async def main():
     load_licenses_db()
+    load_tickets_db()
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
