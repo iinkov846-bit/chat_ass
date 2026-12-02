@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import calendar
 import html
 import io
@@ -7,12 +8,13 @@ import logging
 import os
 import re
 import shutil
+import struct
 import sys
 import time
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -43,6 +45,7 @@ from telethon.errors import (
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
 )
+from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.functions.auth import ResendCodeRequest
 
 # Настройка логирования для Railway
@@ -60,6 +63,7 @@ ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@admin")
 DATA_DIR = os.getenv("DATA_DIR", "data")
 DB_FILE = os.path.join(DATA_DIR, "licenses.json")
 TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
+PROXIES_FILE = os.path.join(DATA_DIR, "proxies.json")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
 if not BOT_TOKEN or not OWNER_ID:
@@ -71,6 +75,9 @@ licenses_db: List[Dict[str, Any]] = []
 
 # Хранилище тикетов поддержки
 tickets_db: Dict[str, Any] = {"next_id": 1, "tickets": []}
+
+# Хранилище персональных прокси пользователей
+user_proxies_db: Dict[str, Dict[str, Any]] = {}
 
 # Временное хранилище активных клиентов Telethon:
 active_sessions: Dict[int, Dict[str, Any]] = {}
@@ -109,6 +116,10 @@ class AdminStates(StatesGroup):
 class SupportStates(StatesGroup):
     in_ticket = State()
     owner_replying = State()
+
+
+class ProxyStates(StatesGroup):
+    waiting_for_proxy = State()
 
 
 # --- РАБОТА С ВРЕМЕНЕМ И БАЗОЙ ДАННЫХ ЛИЦЕНЗИЙ ---
@@ -675,20 +686,23 @@ def create_database_zip() -> Tuple[str, int, int, int]:
         zf.writestr("licenses_report.txt", "\n".join(report_lines))
         if tickets_db.get("tickets"):
             zf.writestr("tickets.json", json.dumps(tickets_db, ensure_ascii=False, indent=2))
+        if user_proxies_db:
+            zf.writestr("proxies.json", json.dumps(user_proxies_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
 
 
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
-    Извлекает licenses.json (и при наличии tickets.json) из загруженного .zip архива
+    Извлекает licenses.json (и при наличии tickets.json, proxies.json) из загруженного .zip архива
     и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db
+    global licenses_db, tickets_db, user_proxies_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
         tickets_member: Optional[str] = None
+        proxies_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -700,6 +714,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 json_member = info.filename
             elif base_name == "tickets.json" and tickets_member is None:
                 tickets_member = info.filename
+            elif base_name == "proxies.json" and proxies_member is None:
+                proxies_member = info.filename
 
         if not json_member:
             raise ValueError("Внутри .zip архива не найден файл licenses.json.")
@@ -711,6 +727,9 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         tickets_raw: Optional[bytes] = None
         if tickets_member and zf.getinfo(tickets_member).file_size <= 20 * 1024 * 1024:
             tickets_raw = zf.read(tickets_member)
+        proxies_raw: Optional[bytes] = None
+        if proxies_member and zf.getinfo(proxies_member).file_size <= 10 * 1024 * 1024:
+            proxies_raw = zf.read(proxies_member)
 
     parsed_json = json.loads(raw_bytes.decode("utf-8"))
     restored = parse_and_validate_db_data(parsed_json)
@@ -729,6 +748,23 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 save_tickets_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить tickets.json из архива: {e}")
+
+    if proxies_raw is not None:
+        try:
+            parsed_proxies = json.loads(proxies_raw.decode("utf-8"))
+            if isinstance(parsed_proxies, dict):
+                cleaned_proxies: Dict[str, Dict[str, Any]] = {}
+                for k, v in parsed_proxies.items():
+                    if str(k).isdigit() and isinstance(v, dict) and isinstance(v.get("url"), str):
+                        cleaned_proxies[str(k)] = {
+                            "url": v["url"],
+                            "enabled": bool(v.get("enabled", True)),
+                            "updated_at": float(v.get("updated_at") or time.time()),
+                        }
+                user_proxies_db = cleaned_proxies
+                save_proxies_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить proxies.json из архива: {e}")
 
     now = time.time()
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
@@ -839,17 +875,7 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(
-                text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📄 .session + .json", callback_data="fmt_session"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📦 Оба формата сразу", callback_data="fmt_both"
+                text="🔐 Получить сессию", callback_data="open_create_session"
             )
         ],
         [
@@ -859,7 +885,7 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(
-                text="💬 Поддержка", callback_data="open_support"
+                text="⚙️ Прокси и поддержка", callback_data="open_settings_hub"
             )
         ],
     ]
@@ -871,6 +897,91 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
                 )
             ]
         )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_session_formats_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📄 .session + .json", callback_data="fmt_session"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔑 StringSession (Telethon / Pyrogram)", callback_data="fmt_string"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📦 Все форматы сразу", callback_data="fmt_both"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ В главное меню", callback_data="cancel_action"
+                )
+            ],
+        ]
+    )
+
+
+def get_settings_hub_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🌐 Персональный прокси", callback_data="open_proxy_settings"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💬 Поддержка", callback_data="open_support"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ В главное меню", callback_data="cancel_action"
+                )
+            ],
+        ]
+    )
+
+
+def get_proxy_keyboard(has_proxy: bool, enabled: bool) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="✏️ Задать / изменить прокси" if has_proxy else "➕ Добавить прокси",
+                callback_data="proxy_set",
+            )
+        ]
+    ]
+    if has_proxy:
+        toggle_text = "⏸ Отключить прокси" if enabled else "▶️ Включить прокси"
+        rows.append(
+            [
+                InlineKeyboardButton(text=toggle_text, callback_data="proxy_toggle"),
+                InlineKeyboardButton(text="🧪 Проверить", callback_data="proxy_test"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(text="🗑 Удалить прокси", callback_data="proxy_delete")
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="open_settings_hub"),
+            InlineKeyboardButton(text="🏠 В меню", callback_data="cancel_action"),
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1089,6 +1200,16 @@ def get_converter_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=".session + .json ➤ StringSession", callback_data="conv_session_to_string"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="TData ➤ StringSession", callback_data="conv_tdata_to_string"
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="⬅️ Назад в главное меню", callback_data="cancel_action"
                 )
             ],
@@ -1205,39 +1326,402 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
 # --- ПРОКСИ, ПРОФИЛИ API, ТЕЛЕФОНЫ И QR-КОД ---
 
 
-def get_telethon_proxy() -> Optional[Dict[str, Any]]:
-    """Парсит PROXY_URL (если задан) в словарь настроек прокси для Telethon."""
-    if not PROXY_URL:
-        return None
+def save_proxies_db() -> None:
+    """Атомарно сохраняет персональные прокси пользователей на диск."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{PROXIES_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(user_proxies_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, PROXIES_FILE)
+
+
+def load_proxies_db() -> None:
+    """Загружает персональные прокси пользователей с диска."""
+    global user_proxies_db
+    if not os.path.exists(PROXIES_FILE):
+        user_proxies_db = {}
+        return
     try:
-        parsed = urlparse(PROXY_URL if "://" in PROXY_URL else f"socks5://{PROXY_URL}")
+        with open(PROXIES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cleaned: Dict[str, Dict[str, Any]] = {}
+            for k, v in data.items():
+                if str(k).isdigit() and isinstance(v, dict) and isinstance(v.get("url"), str):
+                    cleaned[str(k)] = {
+                        "url": v["url"],
+                        "enabled": bool(v.get("enabled", True)),
+                        "updated_at": float(v.get("updated_at") or time.time()),
+                    }
+            user_proxies_db = cleaned
+        else:
+            user_proxies_db = {}
+    except Exception as e:
+        logger.error(f"Ошибка загрузки базы прокси {PROXIES_FILE}: {e}")
+        user_proxies_db = {}
+
+
+def parse_proxy_string(raw: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """
+    Парсит строку прокси (URL или host:port[:user:pass]) и возвращает
+    (normalized_url, telethon_proxy_dict) либо (None, None).
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None, None
+
+    if "://" not in text:
+        parts = text.split(":")
+        if len(parts) == 2 and parts[1].isdigit():
+            text = f"socks5://{parts[0]}:{parts[1]}"
+        elif len(parts) == 4 and parts[1].isdigit():
+            text = f"socks5://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
+        elif len(parts) == 3 and parts[0].lower() in ("socks5", "socks4", "http", "https") and parts[2].isdigit():
+            text = f"{parts[0].lower()}://{parts[1]}:{parts[2]}"
+        elif len(parts) == 5 and parts[0].lower() in ("socks5", "socks4", "http", "https") and parts[2].isdigit():
+            text = f"{parts[0].lower()}://{parts[3]}:{parts[4]}@{parts[1]}:{parts[2]}"
+        else:
+            text = f"socks5://{text}"
+
+    try:
+        parsed = urlparse(text)
         scheme = (parsed.scheme or "socks5").lower()
         if scheme in ("socks5", "socks5h"):
             ptype = "socks5"
+            norm_scheme = "socks5"
         elif scheme in ("socks4", "socks4a"):
             ptype = "socks4"
+            norm_scheme = "socks4"
         elif scheme in ("http", "https"):
             ptype = "http"
+            norm_scheme = "http"
         else:
-            ptype = "socks5"
+            return None, None
 
-        if not parsed.hostname or not parsed.port:
-            return None
+        hostname = parsed.hostname
+        port = parsed.port
+        if not hostname or not port or not (1 <= int(port) <= 65535):
+            return None, None
+
+        username = unquote(parsed.username) if parsed.username is not None else None
+        password = unquote(parsed.password) if parsed.password is not None else None
 
         proxy_dict: Dict[str, Any] = {
             "proxy_type": ptype,
-            "addr": parsed.hostname,
-            "port": parsed.port,
+            "addr": hostname,
+            "port": int(port),
             "rdns": True,
         }
-        if parsed.username:
-            proxy_dict["username"] = parsed.username
-        if parsed.password:
-            proxy_dict["password"] = parsed.password
-        return proxy_dict
-    except Exception as e:
-        logger.warning(f"Некорректный PROXY_URL '{PROXY_URL}': {e}")
+        if username:
+            proxy_dict["username"] = username
+        if password:
+            proxy_dict["password"] = password
+
+        host_disp = f"[{hostname}]" if ":" in hostname else hostname
+        if username and password is not None:
+            norm_url = f"{norm_scheme}://{username}:{password}@{host_disp}:{int(port)}"
+        elif username:
+            norm_url = f"{norm_scheme}://{username}@{host_disp}:{int(port)}"
+        else:
+            norm_url = f"{norm_scheme}://{host_disp}:{int(port)}"
+
+        return norm_url, proxy_dict
+    except Exception:
+        return None, None
+
+
+def mask_proxy_url(url: str) -> str:
+    """Скрывает пароль в прокси-URL для безопасного отображения."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        host_disp = f"[{host}]" if ":" in host else host
+        port = parsed.port
+        scheme = parsed.scheme or "socks5"
+        if parsed.username is not None:
+            auth = f"{parsed.username}:***" if parsed.password is not None else parsed.username
+            return f"{scheme}://{auth}@{host_disp}:{port}"
+        return f"{scheme}://{host_disp}:{port}"
+    except Exception:
+        return "***"
+
+
+def get_user_proxy_record(user_id: int) -> Optional[Dict[str, Any]]:
+    return user_proxies_db.get(str(user_id))
+
+
+def get_telethon_proxy(user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """
+    Возвращает словарь настроек прокси для Telethon:
+    сначала проверяет включённый персональный прокси пользователя, иначе глобальный PROXY_URL.
+    """
+    if user_id is not None:
+        rec = user_proxies_db.get(str(user_id))
+        if rec and rec.get("enabled") and rec.get("url"):
+            _, pdict = parse_proxy_string(rec["url"])
+            if pdict is not None:
+                return pdict
+
+    if not PROXY_URL:
         return None
+    _, global_dict = parse_proxy_string(PROXY_URL)
+    if global_dict is None:
+        logger.warning(f"Некорректный PROXY_URL '{PROXY_URL}'")
+    return global_dict
+
+
+def get_proxy_status_label(user_id: Optional[int] = None) -> str:
+    if user_id is not None:
+        rec = user_proxies_db.get(str(user_id))
+        if rec and rec.get("url"):
+            masked = mask_proxy_url(rec["url"])
+            if rec.get("enabled"):
+                return f"🟢 Персональный (<code>{html.escape(masked)}</code>)"
+            return f"⏸ Персональный выкл. (<code>{html.escape(masked)}</code>)"
+    if PROXY_URL:
+        return "🌐 Серверный прокси (по умолчанию)"
+    return "🔗 Прямое подключение сервера"
+
+
+async def test_proxy_connection(
+    proxy_dict: Dict[str, Any], timeout: float = 8.0
+) -> Tuple[bool, str]:
+    """Проверяет доступность SOCKS4/SOCKS5/HTTP прокси и пытается определить внешний IP."""
+    host = str(proxy_dict["addr"])
+    port = int(proxy_dict["port"])
+    ptype = str(proxy_dict.get("proxy_type", "socks5")).lower()
+    username = proxy_dict.get("username")
+    password = proxy_dict.get("password")
+
+    started = time.monotonic()
+    writer: Optional[asyncio.StreamWriter] = None
+
+    async def _run_test() -> Tuple[bool, str]:
+        nonlocal writer
+        reader, writer = await asyncio.open_connection(host, port)
+
+        if ptype == "http":
+            auth_hdr = ""
+            if username is not None:
+                creds = f"{username}:{password or ''}".encode("utf-8")
+                token = base64.b64encode(creds).decode("ascii")
+                auth_hdr = f"Proxy-Authorization: Basic {token}\r\n"
+
+            req = (
+                "GET http://api.ipify.org/ HTTP/1.1\r\n"
+                "Host: api.ipify.org\r\n"
+                f"{auth_hdr}"
+                "Connection: close\r\n\r\n"
+            ).encode("utf-8")
+            writer.write(req)
+            await writer.drain()
+            raw_resp = await reader.read(4096)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if not raw_resp:
+                return False, "HTTP-прокси закрыл соединение без ответа."
+            resp_text = raw_resp.decode("utf-8", errors="ignore")
+            status_line = resp_text.splitlines()[0] if resp_text.splitlines() else ""
+            if " 407 " in status_line:
+                return False, "❌ Прокси отклонил логин/пароль (HTTP 407)."
+            if " 200 " in status_line and "\r\n\r\n" in resp_text:
+                ip_body = resp_text.split("\r\n\r\n", 1)[1].strip().splitlines()[0].strip()
+                if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", ip_body):
+                    return True, f"✅ Прокси работает! Внешний IP: <code>{html.escape(ip_body)}</code> ({latency_ms} мс)"
+            if status_line.startswith("HTTP/"):
+                return True, f"✅ HTTP-прокси доступен ({html.escape(status_line)}, {latency_ms} мс)"
+            return False, f"⚠️ Неожиданный ответ HTTP-прокси: {html.escape(status_line[:80])}"
+
+        if ptype == "socks4":
+            # SOCKS4 CONNECT 1.1.1.1:80
+            user_b = (username or "").encode("utf-8")
+            writer.write(b"\x04\x01\x00\x50\x01\x01\x01\x01" + user_b + b"\x00")
+            await writer.drain()
+            resp = await reader.readexactly(8)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if len(resp) == 8 and resp[1] == 0x5A:
+                return True, f"✅ SOCKS4-прокси работает! ({latency_ms} мс)"
+            return False, "❌ SOCKS4-прокси отклонил подключение."
+
+        # SOCKS5
+        if username is not None:
+            writer.write(b"\x05\x02\x00\x02")
+        else:
+            writer.write(b"\x05\x01\x00")
+        await writer.drain()
+        greet = await reader.readexactly(2)
+        if greet[0] != 0x05:
+            return False, "❌ Сервер не отвечает по протоколу SOCKS5."
+        method = greet[1]
+        if method == 0xFF:
+            return False, "❌ SOCKS5-прокси отклонил предложенные методы авторизации."
+        if method == 0x02:
+            if username is None:
+                return False, "❌ Прокси требует логин и пароль."
+            u_b = str(username).encode("utf-8")[:255]
+            p_b = str(password or "").encode("utf-8")[:255]
+            writer.write(bytes([1, len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+            await writer.drain()
+            auth_resp = await reader.readexactly(2)
+            if auth_resp[1] != 0x00:
+                return False, "❌ Неверный логин или пароль для SOCKS5-прокси."
+
+        target_host = b"api.ipify.org"
+        connect_pkt = b"\x05\x01\x00\x03" + bytes([len(target_host)]) + target_host + b"\x00\x50"
+        writer.write(connect_pkt)
+        await writer.drain()
+        conn_hdr = await reader.readexactly(4)
+        if conn_hdr[1] != 0x00:
+            return False, f"❌ SOCKS5 не смог установить туннель (код {conn_hdr[1]})."
+        atyp = conn_hdr[3]
+        if atyp == 1:
+            await reader.readexactly(6)
+        elif atyp == 3:
+            ln = (await reader.readexactly(1))[0]
+            await reader.readexactly(ln + 2)
+        elif atyp == 4:
+            await reader.readexactly(18)
+
+        writer.write(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        http_raw = await reader.read(2048)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        http_txt = http_raw.decode("utf-8", errors="ignore")
+        if "\r\n\r\n" in http_txt:
+            ip_body = http_txt.split("\r\n\r\n", 1)[1].strip().splitlines()[0].strip()
+            if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", ip_body):
+                return True, f"✅ SOCKS5-прокси работает! Внешний IP: <code>{html.escape(ip_body)}</code> ({latency_ms} мс)"
+        return True, f"✅ SOCKS5-прокси доступен! ({latency_ms} мс)"
+
+    try:
+        return await asyncio.wait_for(_run_test(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return False, f"❌ Превышено время ожидания ответа прокси ({int(timeout)} сек)."
+    except Exception as e:
+        return False, f"❌ Ошибка подключения к прокси: <code>{html.escape(str(e))}</code>"
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            except Exception:
+                pass
+
+
+# --- ЭКСПОРТ STRINGSESSION (TELETHON / PYROGRAM) ---
+
+
+def build_telethon_string_session(session: Any) -> Optional[str]:
+    """Формирует Telethon StringSession из активной/загруженной сессии."""
+    if session is None:
+        return None
+    auth_key = getattr(session, "auth_key", None)
+    key_bytes = getattr(auth_key, "key", None) if auth_key is not None else None
+    if not key_bytes:
+        return None
+    dc_id = getattr(session, "dc_id", None)
+    server_address = getattr(session, "server_address", None)
+    port = getattr(session, "port", None)
+    if not dc_id or not server_address or not port:
+        return None
+
+    str_sess = StringSession()
+    str_sess.set_dc(int(dc_id), str(server_address), int(port))
+    str_sess.auth_key = auth_key
+    result = str_sess.save()
+    return result or None
+
+
+def build_pyrogram_string_session(
+    session: Any,
+    api_id: int,
+    user_id: Optional[int],
+    is_bot: bool = False,
+) -> Optional[str]:
+    """Формирует Pyrogram v2 session_string (формат >BI?256sQ?) из ключа MTProto."""
+    if session is None or not user_id or int(user_id) <= 0:
+        return None
+    auth_key = getattr(session, "auth_key", None)
+    key_bytes = getattr(auth_key, "key", None) if auth_key is not None else None
+    if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != 256:
+        return None
+    dc_id = int(getattr(session, "dc_id", 0) or 0)
+    if dc_id <= 0:
+        return None
+
+    packed = struct.pack(
+        ">BI?256sQ?",
+        dc_id,
+        int(api_id),
+        False,
+        bytes(key_bytes),
+        int(user_id),
+        bool(is_bot),
+    )
+    return base64.urlsafe_b64encode(packed).decode("ascii").rstrip("=")
+
+
+def format_strings_result_text(
+    label: str,
+    telethon_str: Optional[str],
+    pyrogram_str: Optional[str],
+    api_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    two_fa: Optional[str] = None,
+) -> str:
+    lines = [f"🔑 <b>StringSession для аккаунта {html.escape(label)}</b>"]
+    meta_parts: List[str] = []
+    if user_id:
+        meta_parts.append(f"ID: <code>{user_id}</code>")
+    if api_id:
+        meta_parts.append(f"API ID: <code>{api_id}</code>")
+    if two_fa:
+        meta_parts.append(f"2FA: <code>{html.escape(two_fa)}</code>")
+    if meta_parts:
+        lines.append(" • ".join(meta_parts))
+
+    lines.append("")
+    if telethon_str:
+        lines.append("<b>Telethon StringSession:</b>")
+        lines.append(f"<code>{html.escape(telethon_str)}</code>")
+    else:
+        lines.append("<b>Telethon StringSession:</b> <i>не удалось сформировать</i>")
+
+    lines.append("")
+    if pyrogram_str:
+        lines.append("<b>Pyrogram StringSession (v2):</b>")
+        lines.append(f"<code>{html.escape(pyrogram_str)}</code>")
+    else:
+        lines.append(
+            "<b>Pyrogram StringSession (v2):</b> <i>требуется user_id (недоступен в оффлайн-режиме)</i>"
+        )
+
+    return "\n".join(lines)
+
+
+def build_strings_txt_content(
+    label: str,
+    telethon_str: Optional[str],
+    pyrogram_str: Optional[str],
+    api_id: Optional[int] = None,
+    api_hash: Optional[str] = None,
+    user_id: Optional[int] = None,
+    two_fa: Optional[str] = None,
+) -> str:
+    lines = [
+        f"Account: {label}",
+        f"User ID: {user_id or '-'}",
+        f"API ID: {api_id or '-'}",
+        f"API Hash: {api_hash or '-'}",
+        f"2FA: {two_fa or '-'}",
+        "",
+        "[Telethon StringSession]",
+        telethon_str or "N/A",
+        "",
+        "[Pyrogram StringSession v2]",
+        pyrogram_str or "N/A (user_id unavailable)",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def create_api_profile(profile_name: str = "desktop") -> Tuple[str, Any]:
@@ -2251,7 +2735,10 @@ async def safe_disconnect_client(
 
 
 async def create_client_from_tdesktop(
-    acc: Any, session_path: str, timeout: float = 8.0
+    acc: Any,
+    session_path: str,
+    timeout: float = 8.0,
+    user_id: Optional[int] = None,
 ) -> TelegramClient:
     """Создаёт TelegramClient из аккаунта TDesktop с таймаутами и прокси (при наличии)."""
     extra_kwargs: Dict[str, Any] = {
@@ -2263,7 +2750,7 @@ async def create_client_from_tdesktop(
         "timeout": timeout,
         "flood_sleep_threshold": 0,
     }
-    proxy = get_telethon_proxy()
+    proxy = get_telethon_proxy(user_id)
     if proxy is not None:
         extra_kwargs["proxy"] = proxy
     try:
@@ -2336,7 +2823,7 @@ async def cancel_action(callback: CallbackQuery, state: FSMContext):
     await enter_menu_mode(state)
     cancel_text = (
         "❌ Действие отменено.\n\n"
-        "Выберите формат или откройте конвертер файлов:"
+        "Выберите нужный раздел:"
     )
     if callback.message:
         if callback.message.photo or callback.message.document:
@@ -2365,7 +2852,7 @@ async def cmd_cancel(message: Message, state: FSMContext):
 
     await enter_menu_mode(state)
     await message.answer(
-        "❌ Действие отменено.\n\nВыберите формат или откройте конвертер файлов:",
+        "❌ Действие отменено.\n\nВыберите нужный раздел:",
         reply_markup=get_format_keyboard(user_id),
     )
 
@@ -2406,14 +2893,312 @@ async def cmd_start(message: Message, state: FSMContext):
 
     await message.answer(
         "👋 <b>Добро пожаловать в генератор и конвертер сессий Telegram!</b>\n\n"
-        "Выберите нужный формат или откройте конвертер:" + access_hint,
+        f"🌐 Прокси: {get_proxy_status_label(user_id)}\n\n"
+        "Выберите нужный раздел:" + access_hint,
         reply_markup=get_format_keyboard(user_id),
     )
 
 
 @router.callback_query(
     StateFilter(None, AuthStates.choosing_format),
-    F.data.in_(("fmt_tdata", "fmt_session", "fmt_both")),
+    F.data == "open_create_session",
+)
+async def process_open_create_session(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    await cleanup_session(user_id)
+    await enter_menu_mode(state)
+    text = (
+        "🔐 <b>Получение сессии Telegram</b>\n\n"
+        f"🌐 Прокси: {get_proxy_status_label(user_id)}\n\n"
+        "Выберите нужный формат вывода:"
+    )
+    kb = get_session_formats_keyboard()
+    if callback.message.photo or callback.message.document:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "open_settings_hub", StateFilter("*"))
+async def process_open_settings_hub(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    await cleanup_session(user_id)
+    await enter_menu_mode(state)
+    text = (
+        "⚙️ <b>Настройки и поддержка</b>\n\n"
+        f"🌐 Прокси: {get_proxy_status_label(user_id)}\n\n"
+        "Выберите действие:"
+    )
+    kb = get_settings_hub_keyboard()
+    if callback.message.photo or callback.message.document:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+def build_proxy_menu_text(user_id: int) -> str:
+    rec = get_user_proxy_record(user_id)
+    if rec and rec.get("url"):
+        masked = mask_proxy_url(rec["url"])
+        status_line = "🟢 Включён (используется для входов и проверок)" if rec.get("enabled") else "⏸ Отключён (используется режим сервера)"
+        personal_block = (
+            f"📌 <b>Текущий прокси:</b> <code>{html.escape(masked)}</code>\n"
+            f"⚙️ <b>Статус:</b> {status_line}\n"
+        )
+    else:
+        server_fallback = "серверный PROXY_URL" if PROXY_URL else "прямое подключение сервера"
+        personal_block = (
+            "📌 <b>Текущий прокси:</b> <i>не задан</i>\n"
+            f"⚙️ <b>Режим сейчас:</b> используется {server_fallback}\n"
+        )
+    return (
+        "🌐 <b>Настройки персонального прокси</b>\n\n"
+        f"{personal_block}\n"
+        "Поддерживаются протоколы <code>SOCKS5</code>, <code>SOCKS4</code> и <code>HTTP</code>.\n"
+        "Если персональный прокси включён, все запросы кода, QR-входы, проверки и конвертации идут через ваш IP."
+    )
+
+
+async def show_proxy_settings(
+    target_message: Message, state: FSMContext, user_id: int, edit: bool = False
+) -> None:
+    await enter_menu_mode(state)
+    rec = get_user_proxy_record(user_id)
+    has_proxy = bool(rec and rec.get("url"))
+    enabled = bool(rec and rec.get("enabled"))
+    text = build_proxy_menu_text(user_id)
+    kb = get_proxy_keyboard(has_proxy, enabled)
+    if edit:
+        try:
+            await target_message.edit_text(text, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    await target_message.answer(text, reply_markup=kb)
+
+
+@router.message(Command("proxy"), StateFilter("*"))
+async def cmd_proxy(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+    await cleanup_session(user_id)
+    await show_proxy_settings(message, state, user_id, edit=False)
+
+
+@router.callback_query(F.data == "open_proxy_settings", StateFilter("*"))
+async def process_open_proxy_settings(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_callback(callback, status, record)
+        return
+
+    await cleanup_session(user_id)
+    is_media = bool(callback.message.photo or callback.message.document)
+    if is_media:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    await show_proxy_settings(callback.message, state, user_id, edit=not is_media)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "proxy_set", StateFilter("*"))
+async def process_proxy_set_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    await state.set_state(ProxyStates.waiting_for_proxy)
+    text = (
+        "✏️ <b>Установка персонального прокси</b>\n\n"
+        "Отправьте данные прокси в одном из форматов:\n"
+        "• <code>socks5://логин:пароль@ip:порт</code>\n"
+        "• <code>socks5://ip:порт</code>\n"
+        "• <code>http://логин:пароль@ip:порт</code>\n"
+        "• <code>ip:порт:логин:пароль</code> или <code>ip:порт</code> (по умолчанию SOCKS5)"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад к прокси", callback_data="open_proxy_settings")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_action")],
+        ]
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(ProxyStates.waiting_for_proxy)
+async def process_proxy_input(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_message(message, status, record)
+        return
+
+    norm_url, proxy_dict = parse_proxy_string(message.text or "")
+    if not norm_url or not proxy_dict:
+        await message.answer(
+            "⚠️ Не удалось распознать прокси.\n\n"
+            "Примеры корректного формата:\n"
+            "• <code>socks5://user:pass@1.2.3.4:1080</code>\n"
+            "• <code>http://user:pass@1.2.3.4:8080</code>\n"
+            "• <code>1.2.3.4:1080:user:pass</code>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="⬅️ Назад к прокси", callback_data="open_proxy_settings")]
+                ]
+            ),
+        )
+        return
+
+    user_proxies_db[str(user_id)] = {
+        "url": norm_url,
+        "enabled": True,
+        "updated_at": time.time(),
+    }
+    save_proxies_db()
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    await enter_menu_mode(state)
+    await message.answer(
+        f"✅ Персональный прокси сохранён и включён:\n<code>{html.escape(mask_proxy_url(norm_url))}</code>\n\n"
+        + build_proxy_menu_text(user_id),
+        reply_markup=get_proxy_keyboard(True, True),
+    )
+
+
+@router.callback_query(F.data == "proxy_toggle", StateFilter("*"))
+async def process_proxy_toggle(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    rec = get_user_proxy_record(user_id)
+    if not rec or not rec.get("url"):
+        await callback.answer("⚠️ Прокси не задан.", show_alert=True)
+        await show_proxy_settings(callback.message, state, user_id, edit=True)
+        return
+
+    rec["enabled"] = not bool(rec.get("enabled"))
+    rec["updated_at"] = time.time()
+    save_proxies_db()
+    await show_proxy_settings(callback.message, state, user_id, edit=True)
+    await callback.answer("Прокси включён" if rec["enabled"] else "Прокси отключён")
+
+
+@router.callback_query(F.data == "proxy_delete", StateFilter("*"))
+async def process_proxy_delete(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    removed = user_proxies_db.pop(str(user_id), None)
+    if removed is not None:
+        save_proxies_db()
+    await show_proxy_settings(callback.message, state, user_id, edit=True)
+    await callback.answer("🗑 Прокси удалён" if removed else "Прокси не найден")
+
+
+@router.callback_query(F.data == "proxy_test", StateFilter("*"))
+async def process_proxy_test(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    rec = get_user_proxy_record(user_id)
+    if not rec or not rec.get("url"):
+        await callback.answer("⚠️ Сначала добавьте прокси.", show_alert=True)
+        return
+
+    _, proxy_dict = parse_proxy_string(rec["url"])
+    if not proxy_dict:
+        await callback.answer("⚠️ Некорректная конфигурация прокси.", show_alert=True)
+        return
+
+    await callback.answer("🧪 Проверяю соединение...")
+    ok, result_text = await test_proxy_connection(proxy_dict, timeout=8.0)
+    await enter_menu_mode(state)
+    kb = get_proxy_keyboard(True, bool(rec.get("enabled")))
+    full_text = f"{result_text}\n\n{build_proxy_menu_text(user_id)}"
+    try:
+        await callback.message.edit_text(full_text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(full_text, reply_markup=kb)
+
+
+@router.callback_query(
+    StateFilter(None, AuthStates.choosing_format),
+    F.data.in_(("fmt_tdata", "fmt_session", "fmt_string", "fmt_both")),
 )
 async def process_format_choice(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
@@ -2433,11 +3218,13 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
     format_names = {
         "tdata": "📁 TDATA",
         "session": "📄 .session + .json",
-        "both": "📦 TDATA и .session + .json",
+        "string": "🔑 StringSession (Telethon / Pyrogram)",
+        "both": "📦 Все форматы (TData + .session + StringSession)",
     }
 
     text = (
-        f"Выбран формат: <b>{format_names[chosen_format]}</b>\n\n"
+        f"Выбран формат: <b>{format_names[chosen_format]}</b>\n"
+        f"🌐 Прокси: {get_proxy_status_label(user_id)}\n\n"
         "<b>Шаг 1 из 3:</b> Введите номер телефона в международном формате "
         "(например: <code>+77051234567</code>, <code>+79991234567</code>, <code>+14155552671</code>)\n"
         "или нажмите кнопку ниже для <b>входа по QR-коду</b>:"
@@ -2542,7 +3329,10 @@ def build_api_from_json(json_data: Optional[Dict[str, Any]]):
 
 
 async def convert_session_pair_to_tdata(
-    session_path: str, json_path: Optional[str], work_dir: str
+    session_path: str,
+    json_path: Optional[str],
+    work_dir: str,
+    user_id: Optional[int] = None,
 ) -> Tuple[str, str]:
     """
     Конвертирует .session (+ опциональный .json) в архив tdata.zip.
@@ -2562,7 +3352,7 @@ async def convert_session_pair_to_tdata(
     client = TelegramClient(
         session_base,
         api=api_params,
-        proxy=get_telethon_proxy(),
+        proxy=get_telethon_proxy(user_id),
         connection_retries=2,
         retry_delay=1,
         request_retries=1,
@@ -2596,7 +3386,7 @@ async def convert_session_pair_to_tdata(
         except asyncio.TimeoutError:
             raise ValueError(
                 "Превышено время ожидания ответа от серверов Telegram (25 сек). "
-                "Проверьте актуальность сессии или настройки PROXY_URL."
+                "Проверьте актуальность сессии или настройки прокси."
             )
     finally:
         await safe_disconnect_client(client, save_session=False)
@@ -2606,8 +3396,124 @@ async def convert_session_pair_to_tdata(
     return zip_path, base_name
 
 
+async def convert_session_pair_to_strings(
+    session_path: str,
+    json_path: Optional[str],
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Конвертирует .session (+ опциональный .json) в Telethon и Pyrogram StringSession.
+    При отсутствии user_id в .json пытается получить профиль через Telegram (с таймаутом).
+    """
+    json_data: Optional[Dict[str, Any]] = None
+    if json_path and os.path.exists(json_path):
+        with open(json_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                json_data = loaded
+
+    api_params = build_api_from_json(json_data)
+    api_id = int(getattr(api_params, "api_id", 2040) or 2040)
+    api_hash = str(getattr(api_params, "api_hash", "") or "")
+    two_fa = json_data.get("twoFA") if json_data else None
+
+    session_base = os.path.splitext(session_path)[0]
+    base_name = os.path.basename(session_base)
+
+    resolved_uid: Optional[int] = None
+    if json_data and json_data.get("user_id"):
+        try:
+            resolved_uid = int(json_data["user_id"])
+        except (TypeError, ValueError):
+            resolved_uid = None
+
+    phone_label: Optional[str] = None
+    if json_data and json_data.get("phone"):
+        phone_label = str(json_data["phone"]).lstrip("+")
+
+    telethon_str: Optional[str] = None
+    pyrogram_str: Optional[str] = None
+
+    # Сначала пробуем прочитать SQLite .session локально
+    local_sess: Optional[Any] = None
+    try:
+        local_sess = SQLiteSession(session_base)
+        telethon_str = build_telethon_string_session(local_sess)
+        if telethon_str and resolved_uid:
+            pyrogram_str = build_pyrogram_string_session(local_sess, api_id, resolved_uid)
+    except Exception as e:
+        logger.warning(f"Локальное чтение SQLiteSession ({session_base}) не удалось: {e}")
+    finally:
+        if local_sess is not None and hasattr(local_sess, "close"):
+            try:
+                local_sess.close()
+            except Exception:
+                pass
+
+    # Если чего-то не хватает (например user_id для Pyrogram или auth_key), добираем онлайн через прокси
+    if not telethon_str or not pyrogram_str:
+        client: Optional[TelegramClient] = None
+        try:
+            client = TelegramClient(
+                session_base,
+                api=api_params,
+                proxy=get_telethon_proxy(user_id),
+                connection_retries=1,
+                retry_delay=1,
+                request_retries=1,
+                timeout=8,
+                flood_sleep_threshold=0,
+            )
+
+            async def _fetch() -> None:
+                nonlocal telethon_str, pyrogram_str, resolved_uid, phone_label
+                assert client is not None
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise ValueError("Сессия не авторизована или аннулирована Telegram.")
+                me = await client.get_me()
+                if me:
+                    resolved_uid = int(me.id)
+                    if getattr(me, "phone", None):
+                        phone_label = str(me.phone).lstrip("+")
+                if not telethon_str:
+                    telethon_str = build_telethon_string_session(client.session)
+                if not pyrogram_str and resolved_uid:
+                    pyrogram_str = build_pyrogram_string_session(client.session, api_id, resolved_uid)
+
+            try:
+                await asyncio.wait_for(_fetch(), timeout=12.0)
+            except asyncio.TimeoutError:
+                if not telethon_str:
+                    raise ValueError(
+                        "Превышено время ожидания ответа Telegram и не удалось прочитать локальный ключ .session."
+                    )
+                logger.warning("Таймаут get_me при конвертации .session в StringSession; возвращаю локальные данные.")
+        finally:
+            await safe_disconnect_client(client, save_session=False)
+
+    if not telethon_str:
+        raise ValueError("Файл .session не содержит действительного ключа авторизации (auth_key).")
+
+    file_label = phone_label or (str(resolved_uid) if resolved_uid else base_name)
+    display_label = f"+{phone_label}" if phone_label else (f"ID {resolved_uid}" if resolved_uid else base_name)
+    return {
+        "file_label": file_label,
+        "display_label": display_label,
+        "telethon": telethon_str,
+        "pyrogram": pyrogram_str,
+        "api_id": api_id,
+        "api_hash": api_hash,
+        "user_id": resolved_uid,
+        "two_fa": two_fa,
+    }
+
+
 async def convert_single_tdata_account(
-    acc: Any, acc_index: int, work_dir: str
+    acc: Any,
+    acc_index: int,
+    work_dir: str,
+    user_id: Optional[int] = None,
 ) -> Tuple[str, str, str]:
     """
     Конвертирует один аккаунт из TDesktop в пару .session + .json.
@@ -2627,7 +3533,7 @@ async def convert_single_tdata_account(
     api_obj = getattr(acc, "api", None) or API.TelegramDesktop
 
     try:
-        client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0)
+        client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
 
         async def _fetch_profile() -> None:
             nonlocal user_id, first_name, last_name, username, phone_str, register_time
@@ -2702,6 +3608,85 @@ async def convert_single_tdata_account(
     return final_session_file, final_json_file, display_label
 
 
+async def convert_single_tdata_to_strings(
+    acc: Any,
+    acc_index: int,
+    work_dir: str,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Конвертирует один аккаунт из TDesktop в Telethon и Pyrogram StringSession.
+    """
+    tmp_base = os.path.join(work_dir, f"str_acc_{acc_index}_{int(time.time())}")
+    client: Optional[TelegramClient] = None
+    phone_str: Optional[str] = None
+    resolved_uid = getattr(acc, "UserId", None)
+    api_obj = getattr(acc, "api", None) or API.TelegramDesktop
+    api_id = int(getattr(api_obj, "api_id", API.TelegramDesktop.api_id) or 2040)
+    api_hash = str(getattr(api_obj, "api_hash", API.TelegramDesktop.api_hash) or "")
+
+    telethon_str: Optional[str] = None
+    pyrogram_str: Optional[str] = None
+
+    try:
+        client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
+
+        async def _fetch_profile() -> None:
+            nonlocal resolved_uid, phone_str
+            assert client is not None
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                if me:
+                    resolved_uid = me.id
+                    phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
+
+        try:
+            await asyncio.wait_for(_fetch_profile(), timeout=10.0)
+        except Exception as net_err:
+            logger.warning(
+                f"Оффлайн-экспорт StringSession из TData #{acc_index + 1} ({net_err})."
+            )
+
+        telethon_str = build_telethon_string_session(client.session)
+        if resolved_uid:
+            pyrogram_str = build_pyrogram_string_session(client.session, api_id, int(resolved_uid))
+    finally:
+        await safe_disconnect_client(client, save_session=False)
+        for ext in (".session", ".session-journal"):
+            if os.path.exists(tmp_base + ext):
+                try:
+                    os.remove(tmp_base + ext)
+                except Exception:
+                    pass
+
+    if not telethon_str:
+        raise ValueError("Не удалось извлечь ключ авторизации для StringSession из выбранного TData.")
+
+    file_label = phone_str or (str(resolved_uid) if resolved_uid else f"account_{acc_index + 1}")
+    display_label = f"+{phone_str}" if phone_str else (f"ID {resolved_uid}" if resolved_uid else file_label)
+
+    txt_path = os.path.join(work_dir, f"{file_label}_strings.txt")
+    if os.path.exists(txt_path):
+        txt_path = os.path.join(work_dir, f"{file_label}_{acc_index + 1}_strings.txt")
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(
+            build_strings_txt_content(
+                display_label, telethon_str, pyrogram_str, api_id=api_id, api_hash=api_hash, user_id=resolved_uid
+            )
+        )
+
+    return {
+        "txt_path": txt_path,
+        "display_label": display_label,
+        "telethon": telethon_str,
+        "pyrogram": pyrogram_str,
+        "api_id": api_id,
+        "api_hash": api_hash,
+        "user_id": resolved_uid,
+    }
+
+
 @router.callback_query(StateFilter(None, AuthStates.choosing_format, ConvertStates.choosing_direction), F.data == "open_converter")
 async def process_open_converter(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
@@ -2736,7 +3721,14 @@ async def process_open_converter(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(
     ConvertStates.choosing_direction,
-    F.data.in_(("conv_session_to_tdata", "conv_tdata_to_session")),
+    F.data.in_(
+        (
+            "conv_session_to_tdata",
+            "conv_tdata_to_session",
+            "conv_session_to_string",
+            "conv_tdata_to_string",
+        )
+    ),
 )
 async def process_converter_direction(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
@@ -2754,30 +3746,44 @@ async def process_converter_direction(callback: CallbackQuery, state: FSMContext
     os.makedirs(temp_dir, exist_ok=True)
 
     direction = callback.data
-    if direction == "conv_session_to_tdata":
+    if direction in ("conv_session_to_tdata", "conv_session_to_string"):
+        target_fmt = "string" if direction == "conv_session_to_string" else "tdata"
         convert_sessions[user_id] = {
             "temp_dir": temp_dir,
             "session_path": None,
             "json_path": None,
+            "target_format": target_fmt,
             "converting": False,
             "lock": asyncio.Lock(),
         }
         await state.set_state(ConvertStates.waiting_for_session_files)
+        title = (
+            ".session + .json ➤ StringSession"
+            if target_fmt == "string"
+            else ".session + .json ➤ TData"
+        )
         text = (
-            "🔄 <b>Конвертация: .session + .json ➤ TData</b>\n\n"
+            f"🔄 <b>Конвертация: {title}</b>\n\n"
             "Отправьте файлы <code>.session</code> и <code>.json</code> (можно двумя сообщениями, альбомом или одним <code>.zip</code> архивом):"
         )
     else:
+        target_fmt = "string" if direction == "conv_tdata_to_string" else "session"
         convert_sessions[user_id] = {
             "temp_dir": temp_dir,
             "tdata_dir": None,
             "accounts": [],
+            "target_format": target_fmt,
             "converting": False,
             "lock": asyncio.Lock(),
         }
         await state.set_state(ConvertStates.waiting_for_tdata_zip)
+        title = (
+            "TData ➤ StringSession"
+            if target_fmt == "string"
+            else "TData ➤ .session + .json"
+        )
         text = (
-            "🔄 <b>Конвертация: TData ➤ .session + .json</b>\n\n"
+            f"🔄 <b>Конвертация: {title}</b>\n\n"
             "Отправьте <code>.zip</code> архив с папкой <code>tdata</code>:"
         )
 
@@ -2793,11 +3799,72 @@ async def run_session_to_tdata_conversion(
     json_path: Optional[str],
     work_dir: str,
     username: Optional[str] = None,
+    target_format: Optional[str] = None,
 ) -> None:
+    if target_format is None:
+        conv_data = convert_sessions.get(user_id)
+        target_format = (conv_data or {}).get("target_format", "tdata")
+
+    if target_format == "string":
+        wait_msg = await message.answer("⏳ Конвертирую <code>.session</code> в <code>StringSession</code>...")
+        try:
+            res = await convert_session_pair_to_strings(
+                session_path=session_path, json_path=json_path, user_id=user_id
+            )
+            still_active, notice_text = record_user_conversion(user_id, username, count=1)
+            txt_path = os.path.join(work_dir, f"{res['file_label']}_strings.txt")
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write(
+                    build_strings_txt_content(
+                        res["display_label"],
+                        res["telethon"],
+                        res["pyrogram"],
+                        api_id=res["api_id"],
+                        api_hash=res["api_hash"],
+                        user_id=res["user_id"],
+                        two_fa=res["two_fa"],
+                    )
+                )
+            msg_text = format_strings_result_text(
+                res["display_label"],
+                res["telethon"],
+                res["pyrogram"],
+                api_id=res["api_id"],
+                user_id=res["user_id"],
+                two_fa=res["two_fa"],
+            )
+            await message.answer(msg_text)
+            await message.answer_document(
+                document=FSInputFile(txt_path, filename=os.path.basename(txt_path)),
+                caption=(
+                    f"🎉 <b>Готово!</b> Строки сессии для <code>{html.escape(res['display_label'])}</code>."
+                    + ("\n\nВыберите следующее действие:" if still_active else "")
+                ),
+                reply_markup=get_format_keyboard(user_id) if still_active else None,
+            )
+            await wait_msg.delete()
+            await cleanup_convert_session(user_id)
+            if still_active:
+                await enter_menu_mode(state)
+            else:
+                await state.clear()
+                if notice_text:
+                    await message.answer(notice_text)
+        except Exception as e:
+            logger.error(f"Ошибка конвертации .session -> StringSession для {user_id}: {e}")
+            await cleanup_convert_session(user_id)
+            await enter_menu_mode(state)
+            await wait_msg.edit_text(
+                f"❌ Ошибка при конвертации в <code>StringSession</code>: <code>{html.escape(str(e))}</code>\n\n"
+                "Выберите действие:",
+                reply_markup=get_format_keyboard(user_id),
+            )
+        return
+
     wait_msg = await message.answer("⏳ Конвертирую <code>.session + .json</code> в <code>TData</code>...")
     try:
         zip_path, base_label = await convert_session_pair_to_tdata(
-            session_path=session_path, json_path=json_path, work_dir=work_dir
+            session_path=session_path, json_path=json_path, work_dir=work_dir, user_id=user_id
         )
         still_active, notice_text = record_user_conversion(user_id, username, count=1)
         await message.answer_document(
@@ -2996,7 +4063,85 @@ async def send_converted_tdata_accounts(
     accounts: List[Any],
     work_dir: str,
     username: Optional[str] = None,
+    target_format: str = "session",
 ) -> None:
+    if target_format == "string":
+        wait_msg = await target_message.answer(
+            f"⏳ Конвертирую выбранные аккаунты ({len(selected_indices)}) в <code>StringSession</code>..."
+        )
+        str_results: List[Dict[str, Any]] = []
+        try:
+            for idx in selected_indices:
+                res = await convert_single_tdata_to_strings(
+                    accounts[idx], idx, work_dir, user_id=user_id
+                )
+                str_results.append(res)
+
+            still_active, notice_text = record_user_conversion(
+                user_id, username, count=len(str_results)
+            )
+
+            if len(str_results) <= 4:
+                for i, res in enumerate(str_results):
+                    is_last = i == len(str_results) - 1
+                    await target_message.answer(
+                        format_strings_result_text(
+                            res["display_label"],
+                            res["telethon"],
+                            res["pyrogram"],
+                            api_id=res["api_id"],
+                            user_id=res["user_id"],
+                        )
+                    )
+                    caption = (
+                        f"🔑 Файл со строками <code>StringSession</code> для <code>{html.escape(res['display_label'])}</code>."
+                    )
+                    if is_last:
+                        caption = (
+                            f"🎉 <b>Готово!</b> Конвертация <code>TData ➤ StringSession</code> завершена."
+                            + ("\n\nВыберите следующее действие:" if still_active else "")
+                        )
+                    await target_message.answer_document(
+                        document=FSInputFile(res["txt_path"], filename=os.path.basename(res["txt_path"])),
+                        caption=caption,
+                        reply_markup=(get_format_keyboard(user_id) if (is_last and still_active) else None),
+                    )
+            else:
+                pack_dir = os.path.join(work_dir, "strings_pack")
+                os.makedirs(pack_dir, exist_ok=True)
+                for res in str_results:
+                    shutil.copy2(res["txt_path"], os.path.join(pack_dir, os.path.basename(res["txt_path"])))
+                zip_path = shutil.make_archive(
+                    os.path.join(work_dir, "converted_strings"), "zip", root_dir=pack_dir
+                )
+                await target_message.answer_document(
+                    document=FSInputFile(zip_path, filename="converted_strings.zip"),
+                    caption=(
+                        f"🎉 <b>Готово!</b> Экспортировано аккаунтов в <code>StringSession</code>: <b>{len(str_results)}</b>."
+                        + ("\n\nВыберите следующее действие:" if still_active else "")
+                    ),
+                    reply_markup=get_format_keyboard(user_id) if still_active else None,
+                )
+
+            await wait_msg.delete()
+            await cleanup_convert_session(user_id)
+            if still_active:
+                await enter_menu_mode(state)
+            else:
+                await state.clear()
+                if notice_text:
+                    await target_message.answer(notice_text)
+        except Exception as e:
+            logger.error(f"Ошибка конвертации TData -> StringSession для {user_id}: {e}")
+            await cleanup_convert_session(user_id)
+            await enter_menu_mode(state)
+            await wait_msg.edit_text(
+                f"❌ Ошибка при конвертации <code>TData</code>: <code>{html.escape(str(e))}</code>\n\n"
+                "Выберите действие:",
+                reply_markup=get_format_keyboard(user_id),
+            )
+        return
+
     wait_msg = await target_message.answer(
         f"⏳ Конвертирую выбранные аккаунты ({len(selected_indices)}) в <code>.session + .json</code>..."
     )
@@ -3004,7 +4149,9 @@ async def send_converted_tdata_accounts(
 
     try:
         for idx in selected_indices:
-            res = await convert_single_tdata_account(accounts[idx], idx, work_dir)
+            res = await convert_single_tdata_account(
+                accounts[idx], idx, work_dir, user_id=user_id
+            )
             converted_results.append(res)
 
         still_active, notice_text = record_user_conversion(
@@ -3104,6 +4251,7 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
 
         wait_msg = await message.answer("⏳ Распаковываю и проверяю <code>TData</code>...")
         temp_dir = conv_data["temp_dir"]
+        target_format = conv_data.get("target_format", "session")
         zip_path = os.path.join(temp_dir, "input_tdata.zip")
         extract_dir = os.path.join(temp_dir, "extracted_tdata")
 
@@ -3137,8 +4285,14 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
                 conv_data["converting"] = True
                 await wait_msg.delete()
                 await send_converted_tdata_accounts(
-                    message, state, user_id, [0], accounts, temp_dir,
+                    message,
+                    state,
+                    user_id,
+                    [0],
+                    accounts,
+                    temp_dir,
                     username=message.from_user.username,
+                    target_format=target_format,
                 )
                 return
 
@@ -3152,7 +4306,9 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
                 probe_client: Optional[TelegramClient] = None
                 probe_session = os.path.join(temp_dir, f"probe_{idx}")
                 try:
-                    probe_client = await create_client_from_tdesktop(acc, probe_session, timeout=4.0)
+                    probe_client = await create_client_from_tdesktop(
+                        acc, probe_session, timeout=4.0, user_id=user_id
+                    )
 
                     async def _probe_me() -> None:
                         nonlocal label
@@ -3195,11 +4351,12 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
             buttons.append([InlineKeyboardButton(text=all_btn_text, callback_data="conv_acc_all")])
             buttons.append([InlineKeyboardButton(text="❌ Отменить и начать заново", callback_data="cancel_action")])
 
+            target_label = "StringSession" if target_format == "string" else ".session + .json"
             await state.set_state(ConvertStates.choosing_tdata_account)
             await wait_msg.edit_text(
                 f"👥 <b>В загруженном TData найдено аккаунтов: {len(accounts)}</b>\n\n"
                 + "\n".join(account_lines)
-                + "\n\nВыберите, какой аккаунт конвертировать в <code>.session + .json</code>:",
+                + f"\n\nВыберите, какой аккаунт конвертировать в <code>{target_label}</code>:",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
             )
 
@@ -3273,8 +4430,14 @@ async def process_tdata_account_choice(callback: CallbackQuery, state: FSMContex
         pass
 
     await send_converted_tdata_accounts(
-        callback.message, state, user_id, selected_indices, accounts, conv_data["temp_dir"],
+        callback.message,
+        state,
+        user_id,
+        selected_indices,
+        accounts,
+        conv_data["temp_dir"],
         username=callback.from_user.username,
+        target_format=conv_data.get("target_format", "session"),
     )
 
 
@@ -3369,7 +4532,7 @@ async def process_phone(message: Message, state: FSMContext):
     session_path = os.path.join(temp_dir, clean_phone)
 
     profile_name, api_params = create_api_profile("desktop")
-    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy())
+    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(user_id))
 
     try:
         await client.connect()
@@ -3474,7 +4637,7 @@ async def process_switch_api_send_code(callback: CallbackQuery, state: FSMContex
     new_profile, new_api = create_api_profile(next_profile)
     clean_phone = phone.replace("+", "")
     new_session_path = os.path.join(temp_dir, f"{clean_phone}_{new_profile}_{int(time.time())}")
-    new_client = TelegramClient(new_session_path, api=new_api, proxy=get_telethon_proxy())
+    new_client = TelegramClient(new_session_path, api=new_api, proxy=get_telethon_proxy(user_id))
 
     try:
         await new_client.connect()
@@ -3641,7 +4804,7 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
     os.makedirs(temp_dir, exist_ok=True)
     session_path = os.path.join(temp_dir, "qr_temp")
     _, api_params = create_api_profile("desktop")
-    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy())
+    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(user_id))
 
     try:
         await client.connect()
@@ -3930,6 +5093,30 @@ async def generate_and_send_files(
             if raw_phone
             else str(getattr(me, "id", user_id))
         )
+        display_label = f"+{clean_phone}" if raw_phone else f"ID {getattr(me, 'id', user_id)}"
+
+        telethon_str: Optional[str] = None
+        pyrogram_str: Optional[str] = None
+        if chosen_format in ("string", "both"):
+            telethon_str = build_telethon_string_session(client.session)
+            pyrogram_str = build_pyrogram_string_session(
+                client.session,
+                int(getattr(api_params, "api_id", 2040) or 2040),
+                getattr(me, "id", None) if me else None,
+            )
+            strings_txt_path = os.path.join(temp_dir, f"{clean_phone}_strings.txt")
+            with open(strings_txt_path, "w", encoding="utf-8") as f:
+                f.write(
+                    build_strings_txt_content(
+                        display_label,
+                        telethon_str,
+                        pyrogram_str,
+                        api_id=getattr(api_params, "api_id", None),
+                        api_hash=getattr(api_params, "api_hash", None),
+                        user_id=getattr(me, "id", None) if me else None,
+                        two_fa=two_fa_password,
+                    )
+                )
 
         if chosen_format in ("session", "both"):
             json_data = {
@@ -4019,15 +5206,36 @@ async def generate_and_send_files(
                 reply_markup=done_markup,
             )
 
+        elif chosen_format == "string":
+            strings_file = os.path.join(temp_dir, f"{clean_phone}_strings.txt")
+            await message.answer(
+                format_strings_result_text(
+                    display_label,
+                    telethon_str,
+                    pyrogram_str,
+                    api_id=getattr(api_params, "api_id", None),
+                    user_id=getattr(me, "id", None) if me else None,
+                    two_fa=two_fa_password,
+                )
+            )
+            await message.answer_document(
+                document=FSInputFile(strings_file, filename=f"{clean_phone}_strings.txt"),
+                caption=(
+                    f"🎉 <b>Готово!</b> Строки <code>StringSession</code> (Telethon и Pyrogram) для <code>{html.escape(display_label)}</code>.{next_hint}"
+                ),
+                reply_markup=done_markup,
+            )
+
         elif chosen_format == "both":
             archive_base = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}")
             zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir)
             try:
                 await message.answer_document(
-                    document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata_and_session.zip"),
+                    document=FSInputFile(zip_path, filename=f"{clean_phone}_all_formats.zip"),
                     caption=(
-                        f"🎉 <b>Готово!</b> Внутри архива находятся папка <code>tdata</code>, а также файлы "
-                        f"<code>{clean_phone}.session</code> и <code>{clean_phone}.json</code>.{next_hint}"
+                        f"🎉 <b>Готово!</b> Внутри архива находятся папка <code>tdata</code>, "
+                        f"<code>{clean_phone}.session</code>, <code>{clean_phone}.json</code> "
+                        f"и <code>{clean_phone}_strings.txt</code> (Telethon / Pyrogram StringSession).{next_hint}"
                     ),
                     reply_markup=done_markup,
                 )
@@ -4217,7 +5425,7 @@ async def process_support_exit_menu(callback: CallbackQuery, state: FSMContext):
         await enter_menu_mode(state)
         text = (
             "👋 <b>Главное меню</b>\n\n"
-            "Выберите формат или откройте конвертер файлов:"
+            "Выберите нужный раздел:"
         )
         try:
             await callback.message.edit_text(text, reply_markup=get_format_keyboard(user_id))
@@ -4739,7 +5947,7 @@ async def fallback_handler(message: Message, state: FSMContext):
     else:
         await enter_menu_mode(state)
         await message.answer(
-            "ℹ️ Чтобы выбрать формат и начать работу, нажмите кнопку ниже:",
+            "ℹ️ Чтобы начать работу, выберите нужный раздел:",
             reply_markup=get_format_keyboard(uid),
         )
 
@@ -4815,6 +6023,7 @@ async def license_expiration_watcher(bot: Bot) -> None:
 async def main():
     load_licenses_db()
     load_tickets_db()
+    load_proxies_db()
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
