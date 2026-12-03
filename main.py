@@ -81,12 +81,10 @@ if not BOT_TOKEN or not OWNER_ID:
 
 
 def get_webapp_url() -> str:
-    explicit = os.getenv("WEBAPP_URL", "").strip()
-    if explicit:
-        return explicit if explicit.startswith(("http://", "https://")) else f"https://{explicit}"
-    public_domain = os.getenv("PUBLIC_DOMAIN", "").strip()
-    if public_domain:
-        return public_domain if public_domain.startswith(("http://", "https://")) else f"https://{public_domain}"
+    for env_name in ("WEBAPP_URL", "PUBLIC_DOMAIN", "RAILWAY_PUBLIC_DOMAIN"):
+        val = os.getenv(env_name, "").strip().rstrip("/")
+        if val:
+            return val if val.startswith(("http://", "https://")) else f"https://{val}"
     return f"https://{DEFAULT_WEBAPP_DOMAIN}"
 
 
@@ -6194,13 +6192,14 @@ def serialize_proxy_summary(user_id: int) -> Dict[str, Any]:
             "host": None,
             "port": None,
         }
+    parsed = urlparse(rec["url"])
     return {
         "configured": True,
         "enabled": bool(rec.get("enabled", True)),
         "masked_url": mask_proxy_url(rec["url"]),
-        "scheme": rec.get("scheme"),
-        "host": rec.get("host"),
-        "port": rec.get("port"),
+        "scheme": rec.get("scheme") or parsed.scheme,
+        "host": rec.get("host") or parsed.hostname,
+        "port": rec.get("port") or parsed.port,
     }
 
 
@@ -7132,8 +7131,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user_proxies_db[str(uid)] = {
             "url": parsed_url,
             "enabled": True,
-            "scheme": proxy_dict["scheme"],
-            "host": proxy_dict["host"],
+            "scheme": proxy_dict["proxy_type"],
+            "host": proxy_dict["addr"],
             "port": proxy_dict["port"],
             "username": proxy_dict.get("username"),
             "password": proxy_dict.get("password"),
