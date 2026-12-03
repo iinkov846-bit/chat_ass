@@ -1,12 +1,15 @@
 import asyncio
 import base64
 import calendar
+import hashlib
+import hmac
 import html
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import struct
 import sys
@@ -14,8 +17,9 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -30,7 +34,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    MenuButtonWebApp,
     Message,
+    WebAppInfo,
 )
 
 from opentele.api import API, UseCurrentSession
@@ -48,7 +54,7 @@ from telethon.errors import (
 from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.functions.auth import ResendCodeRequest
 
-# Настройка логирования для Railway
+# Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - [%(levelname)s] - %(message)s",
@@ -65,10 +71,24 @@ DB_FILE = os.path.join(DATA_DIR, "licenses.json")
 TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
 PROXIES_FILE = os.path.join(DATA_DIR, "proxies.json")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
+PORT = int(os.getenv("PORT", "8080"))
+WEBAPP_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+DEFAULT_WEBAPP_DOMAIN = "worker-production-1348d7c7.up.railway.app"
 
 if not BOT_TOKEN or not OWNER_ID:
     logger.critical("Не заданы переменные окружения BOT_TOKEN или OWNER_ID!")
     sys.exit(1)
+
+
+def get_webapp_url() -> str:
+    explicit = os.getenv("WEBAPP_URL", "").strip()
+    if explicit:
+        return explicit if explicit.startswith(("http://", "https://")) else f"https://{explicit}"
+    public_domain = os.getenv("PUBLIC_DOMAIN", "").strip()
+    if public_domain:
+        return public_domain if public_domain.startswith(("http://", "https://")) else f"https://{public_domain}"
+    return f"https://{DEFAULT_WEBAPP_DOMAIN}"
+
 
 # Хранилище лицензий
 licenses_db: List[Dict[str, Any]] = []
@@ -84,6 +104,11 @@ active_sessions: Dict[int, Dict[str, Any]] = {}
 
 # Временное хранилище конвертера файлов:
 convert_sessions: Dict[int, Dict[str, Any]] = {}
+
+# Хранилища Mini App:
+webapp_auth_sessions: Dict[int, Dict[str, Any]] = {}
+webapp_convert_jobs: Dict[str, Dict[str, Any]] = {}
+webapp_downloads: Dict[str, Dict[str, Any]] = {}
 
 router = Router()
 
@@ -872,23 +897,36 @@ def is_owner_ticket_reply(message: Message) -> bool:
 
 
 def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
-    rows = [
+    rows: List[List[InlineKeyboardButton]] = []
+    webapp_url = get_webapp_url()
+    if webapp_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✨ Открыть Mini App",
+                    web_app=WebAppInfo(url=webapp_url),
+                )
+            ]
+        )
+    rows.extend(
         [
-            InlineKeyboardButton(
-                text="🔐 Получить сессию", callback_data="open_create_session"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="🔄 Конвертер файлов", callback_data="open_converter"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⚙️ Прокси и поддержка", callback_data="open_settings_hub"
-            )
-        ],
-    ]
+            [
+                InlineKeyboardButton(
+                    text="🔐 Получить сессию", callback_data="open_create_session"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Конвертер файлов", callback_data="open_converter"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⚙️ Прокси и поддержка", callback_data="open_settings_hub"
+                )
+            ],
+        ]
+    )
     if user_id == OWNER_ID:
         rows.append(
             [
@@ -2854,6 +2892,33 @@ async def cmd_cancel(message: Message, state: FSMContext):
     await message.answer(
         "❌ Действие отменено.\n\nВыберите нужный раздел:",
         reply_markup=get_format_keyboard(user_id),
+    )
+
+
+@router.message(Command("app"), StateFilter("*"))
+async def cmd_app(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    webapp_url = get_webapp_url()
+    if not webapp_url:
+        await message.answer(
+            "⚙️ Адрес Mini App не задан. Укажите переменную окружения <code>WEBAPP_URL</code> "
+            "и перезапустите бота."
+        )
+        return
+    await message.answer(
+        "✨ <b>Obsidian Session Studio</b>\n\n"
+        "Нажмите кнопку ниже, чтобы открыть Mini App в стиле чёрного Liquid Glass:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="✨ Запустить Mini App",
+                        web_app=WebAppInfo(url=webapp_url),
+                    )
+                ]
+            ]
+        ),
     )
 
 
@@ -5952,6 +6017,1561 @@ async def fallback_handler(message: Message, state: FSMContext):
         )
 
 
+# --- MINI APP BACKEND (TELEGRAM WEBAPP API & STATIC HOSTING) ---
+
+
+def verify_telegram_webapp_init_data(
+    init_data: str, max_age_seconds: int = 86400
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Проверяет подпись Telegram WebApp initData через HMAC-SHA256 и срок действия auth_date.
+    Возвращает (user_info, error_message).
+    """
+    raw = (init_data or "").strip()
+    if not raw:
+        return None, "Отсутствуют данные авторизации Telegram WebApp (initData)."
+
+    try:
+        pairs = parse_qsl(raw, keep_blank_values=True)
+    except Exception:
+        return None, "Некорректный формат initData."
+
+    data_map: Dict[str, str] = {}
+    for k, v in pairs:
+        data_map[k] = v
+
+    recv_hash = data_map.get("hash", "")
+    if not recv_hash:
+        return None, "Отсутствует подпись hash в initData."
+
+    auth_date_raw = data_map.get("auth_date", "")
+    try:
+        auth_ts = int(auth_date_raw)
+    except (TypeError, ValueError):
+        return None, "Некорректный параметр auth_date."
+
+    if abs(time.time() - auth_ts) > max_age_seconds:
+        return None, "Сессия Mini App устарела. Закройте и откройте приложение снова."
+
+    check_lines = [f"{k}={v}" for k, v in sorted((k, v) for k, v in pairs if k != "hash")]
+    data_check_string = "\n".join(check_lines)
+
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(
+        secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_hash, recv_hash.lower()):
+        return None, "Подпись Telegram initData недействительна."
+
+    user_raw = data_map.get("user")
+    if not user_raw:
+        return None, "В initData отсутствуют данные пользователя."
+
+    try:
+        user_obj = json.loads(user_raw)
+        uid = int(user_obj["id"])
+    except Exception:
+        return None, "Не удалось разобрать профиль пользователя из initData."
+
+    first_name = str(user_obj.get("first_name") or "").strip()
+    last_name = str(user_obj.get("last_name") or "").strip()
+    username = user_obj.get("username")
+    if isinstance(username, str):
+        username = username.strip().lstrip("@") or None
+    else:
+        username = None
+
+    full_name = " ".join(p for p in (first_name, last_name) if p) or (
+        f"@{username}" if username else f"ID {uid}"
+    )
+
+    return {
+        "id": uid,
+        "username": username,
+        "first_name": first_name,
+        "last_name": last_name,
+        "full_name": full_name,
+    }, None
+
+
+def cleanup_expired_webapp_artifacts(ttl_seconds: int = 1800) -> None:
+    now = time.time()
+    for token in list(webapp_downloads.keys()):
+        entry = webapp_downloads.get(token)
+        if not entry or (now - float(entry.get("created_at", 0))) > ttl_seconds:
+            removed = webapp_downloads.pop(token, None)
+            if removed:
+                wdir = removed.get("work_dir")
+                if wdir and os.path.exists(wdir) and os.path.realpath(wdir).startswith("/tmp/"):
+                    shutil.rmtree(wdir, ignore_errors=True)
+                fpath = removed.get("file_path")
+                if fpath and os.path.exists(fpath) and os.path.realpath(fpath).startswith("/tmp/"):
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
+
+    for job_id in list(webapp_convert_jobs.keys()):
+        job = webapp_convert_jobs.get(job_id)
+        if not job or (now - float(job.get("created_at", 0))) > ttl_seconds:
+            removed = webapp_convert_jobs.pop(job_id, None)
+            if removed:
+                wdir = removed.get("temp_dir")
+                if wdir and os.path.exists(wdir) and os.path.realpath(wdir).startswith("/tmp/"):
+                    shutil.rmtree(wdir, ignore_errors=True)
+
+
+def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str, Any]:
+    now = time.time()
+    status, record = get_user_access_status(user_id, username)
+    converted_count = int((record or {}).get("converted_count") or 0)
+
+    if status == "owner":
+        return {
+            "status": "owner",
+            "is_owner": True,
+            "mode": "owner",
+            "expires_at": None,
+            "remaining_seconds": None,
+            "quota_remaining": 0,
+            "quota_expires_at": None,
+            "quota_remaining_seconds": None,
+            "converted_count": converted_count,
+            "denial_message": "",
+        }
+
+    mode = "none"
+    expires_at = None
+    remaining_seconds = None
+    quota_remaining = int((record or {}).get("quota_remaining") or 0)
+    quota_expires_at = (record or {}).get("quota_expires_at")
+    quota_remaining_seconds = (
+        max(0, int(quota_expires_at - now)) if quota_expires_at is not None else None
+    )
+
+    if record is not None:
+        if has_active_subscription(record, now):
+            mode = "subscription"
+            expires_at = record.get("expires_at")
+            remaining_seconds = max(0, int(expires_at - now)) if expires_at else None
+        elif has_active_quota(record, now):
+            mode = "quota"
+
+    denial_msg = ""
+    if status not in ("owner", "active"):
+        if status == "expired":
+            denial_msg = f"Срок действия вашей лицензии истёк. Обратитесь к администратору ({ADMIN_CONTACT})."
+        elif status == "quota_expired":
+            denial_msg = f"Время действия ваших лимитных конвертаций истекло. Обратитесь к {ADMIN_CONTACT}."
+        elif status == "quota_exhausted":
+            denial_msg = f"Ваши конвертации закончились (0 шт.). Обратитесь к {ADMIN_CONTACT} для продления."
+        else:
+            denial_msg = f"У вас нет активного доступа. Отправьте ваш Telegram ID ({user_id}) администратору ({ADMIN_CONTACT})."
+
+    return {
+        "status": status,
+        "is_owner": False,
+        "mode": mode,
+        "expires_at": expires_at,
+        "remaining_seconds": remaining_seconds,
+        "quota_remaining": quota_remaining,
+        "quota_expires_at": quota_expires_at,
+        "quota_remaining_seconds": quota_remaining_seconds,
+        "converted_count": converted_count,
+        "denial_message": denial_msg,
+    }
+
+
+def serialize_proxy_summary(user_id: int) -> Dict[str, Any]:
+    rec = get_user_proxy_record(user_id)
+    if not rec or not rec.get("url"):
+        return {
+            "configured": False,
+            "enabled": False,
+            "masked_url": "",
+            "scheme": None,
+            "host": None,
+            "port": None,
+        }
+    return {
+        "configured": True,
+        "enabled": bool(rec.get("enabled", True)),
+        "masked_url": mask_proxy_url(rec["url"]),
+        "scheme": rec.get("scheme"),
+        "host": rec.get("host"),
+        "port": rec.get("port"),
+    }
+
+
+def register_webapp_artifact(
+    user_id: int,
+    file_path: str,
+    filename: str,
+    kind: str,
+    work_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    cleanup_expired_webapp_artifacts()
+    token = secrets.token_urlsafe(24)
+    size_bytes = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+    webapp_downloads[token] = {
+        "user_id": user_id,
+        "file_path": file_path,
+        "filename": filename,
+        "kind": kind,
+        "work_dir": work_dir,
+        "created_at": time.time(),
+    }
+    return {
+        "token": token,
+        "filename": filename,
+        "kind": kind,
+        "size_bytes": size_bytes,
+    }
+
+
+async def cleanup_webapp_auth_session(user_id: int, keep_temp_dir: bool = False) -> None:
+    session_data = webapp_auth_sessions.pop(user_id, None)
+    if not session_data:
+        return
+
+    qr_task = session_data.get("qr_task")
+    if qr_task and not qr_task.done():
+        qr_task.cancel()
+        try:
+            await qr_task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    client = session_data.get("client")
+    await safe_disconnect_client(client, save_session=False)
+
+    if not keep_temp_dir:
+        temp_dir = session_data.get("temp_dir")
+        if temp_dir and os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+async def require_webapp_user(
+    request: web.Request,
+    *,
+    require_active: bool = True,
+    require_owner: bool = False,
+) -> Dict[str, Any]:
+    init_data = request.headers.get("X-Telegram-Init-Data", "")
+    user, err = verify_telegram_webapp_init_data(init_data)
+    if err or not user:
+        raise web.HTTPUnauthorized(
+            text=json.dumps({"error": err or "Неавторизованный запрос."}, ensure_ascii=False),
+            content_type="application/json",
+        )
+
+    uid = int(user["id"])
+    uname = user.get("username")
+
+    if require_owner and uid != OWNER_ID:
+        raise web.HTTPForbidden(
+            text=json.dumps({"error": "Доступ разрешён только владельцу бота."}, ensure_ascii=False),
+            content_type="application/json",
+        )
+
+    if require_active:
+        status, _rec = get_user_access_status(uid, uname)
+        if status not in ("owner", "active"):
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "Лицензия неактивна или исчерпана."}, ensure_ascii=False),
+                content_type="application/json",
+            )
+
+    return user
+
+
+async def read_json_body(request: web.Request) -> Dict[str, Any]:
+    try:
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def finalize_webapp_auth_session(
+    user_id: int, username: Optional[str]
+) -> Dict[str, Any]:
+    session_data = webapp_auth_sessions.get(user_id)
+    if not session_data:
+        raise ValueError("Активная сессия авторизации не найдена.")
+
+    client: TelegramClient = session_data["client"]
+    temp_dir: str = session_data["temp_dir"]
+    chosen_format: str = session_data.get("format", "tdata")
+    two_fa_password: Optional[str] = session_data.get("2fa")
+    api_params = session_data.get("api") or API.TelegramDesktop
+
+    me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+    raw_phone = session_data.get("phone") or (getattr(me, "phone", None) if me else None)
+    clean_phone = (
+        str(raw_phone).replace("+", "")
+        if raw_phone
+        else str(getattr(me, "id", user_id))
+    )
+    display_label = f"+{clean_phone}" if raw_phone else f"ID {getattr(me, 'id', user_id)}"
+
+    telethon_str: Optional[str] = None
+    pyrogram_str: Optional[str] = None
+    strings_payload: Optional[Dict[str, Any]] = None
+
+    if chosen_format in ("string", "both"):
+        telethon_str = build_telethon_string_session(client.session)
+        pyrogram_str = build_pyrogram_string_session(
+            client.session,
+            int(getattr(api_params, "api_id", 2040) or 2040),
+            getattr(me, "id", None) if me else None,
+        )
+        strings_txt_path = os.path.join(temp_dir, f"{clean_phone}_strings.txt")
+        with open(strings_txt_path, "w", encoding="utf-8") as f:
+            f.write(
+                build_strings_txt_content(
+                    display_label,
+                    telethon_str,
+                    pyrogram_str,
+                    api_id=getattr(api_params, "api_id", None),
+                    api_hash=getattr(api_params, "api_hash", None),
+                    user_id=getattr(me, "id", None) if me else None,
+                    two_fa=two_fa_password,
+                )
+            )
+        strings_payload = {
+            "display_label": display_label,
+            "telethon": telethon_str or "",
+            "pyrogram": pyrogram_str,
+            "api_id": int(getattr(api_params, "api_id", 0) or 0) or None,
+            "api_hash": getattr(api_params, "api_hash", None),
+            "user_id": getattr(me, "id", None) if me else None,
+            "two_fa": two_fa_password,
+        }
+
+    if chosen_format in ("session", "both"):
+        json_data = {
+            "session_file": clean_phone,
+            "phone": clean_phone,
+            "register_time": int(me.date.timestamp()) if getattr(me, "date", None) else None,
+            "app_id": api_params.api_id,
+            "app_hash": api_params.api_hash,
+            "sdk": api_params.system_version,
+            "app_version": api_params.app_version,
+            "device": api_params.device_model,
+            "lang_pack": "tdesktop",
+            "system_lang_pack": api_params.system_lang_code,
+            "lang_code": api_params.lang_code,
+            "twoFA": two_fa_password,
+            "user_id": me.id if me else None,
+            "first_name": getattr(me, "first_name", None),
+            "last_name": getattr(me, "last_name", None),
+            "username": getattr(me, "username", None),
+            "proxy": None,
+        }
+        with open(os.path.join(temp_dir, f"{clean_phone}.json"), "w", encoding="utf-8") as f:
+            json.dump(json_data, f, ensure_ascii=False, indent=4)
+
+    if chosen_format in ("tdata", "both"):
+        tdata_path = os.path.join(temp_dir, "tdata")
+        tdesk: TDesktop = await asyncio.wait_for(
+            client.ToTDesktop(flag=UseCurrentSession), timeout=20.0
+        )
+        tdesk.SaveTData(tdata_path)
+
+    await safe_disconnect_client(client, save_session=True)
+
+    session_base = session_data.get("session_path") or os.path.join(temp_dir, clean_phone)
+    actual_session_file = f"{session_base}.session"
+    target_session_file = os.path.join(temp_dir, f"{clean_phone}.session")
+    if os.path.exists(actual_session_file) and os.path.abspath(actual_session_file) != os.path.abspath(target_session_file):
+        shutil.move(actual_session_file, target_session_file)
+
+    for fname in os.listdir(temp_dir):
+        if fname.endswith((".session", ".session-journal")) and fname != f"{clean_phone}.session":
+            try:
+                os.remove(os.path.join(temp_dir, fname))
+            except Exception:
+                pass
+
+    artifacts: List[Dict[str, Any]] = []
+    if chosen_format == "tdata":
+        archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
+        zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir, base_dir="tdata")
+        artifacts.append(
+            register_webapp_artifact(user_id, zip_path, f"{clean_phone}_tdata.zip", "tdata", work_dir=temp_dir)
+        )
+    elif chosen_format == "session":
+        s_file = os.path.join(temp_dir, f"{clean_phone}.session")
+        j_file = os.path.join(temp_dir, f"{clean_phone}.json")
+        artifacts.append(register_webapp_artifact(user_id, s_file, f"{clean_phone}.session", "session", work_dir=temp_dir))
+        artifacts.append(register_webapp_artifact(user_id, j_file, f"{clean_phone}.json", "json", work_dir=temp_dir))
+    elif chosen_format == "string":
+        txt_file = os.path.join(temp_dir, f"{clean_phone}_strings.txt")
+        artifacts.append(register_webapp_artifact(user_id, txt_file, f"{clean_phone}_strings.txt", "strings", work_dir=temp_dir))
+    elif chosen_format == "both":
+        pack_out = os.path.join("/tmp", f"wa_full_{user_id}_{int(time.time())}")
+        os.makedirs(pack_out, exist_ok=True)
+        zip_path = shutil.make_archive(
+            os.path.join(pack_out, f"{clean_phone}_all_formats"), "zip", root_dir=temp_dir
+        )
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        artifacts.append(
+            register_webapp_artifact(
+                user_id, zip_path, f"{clean_phone}_all_formats.zip", "archive", work_dir=pack_out
+            )
+        )
+
+    _still_active, notice_text = record_user_conversion(user_id, username, count=1)
+    await cleanup_webapp_auth_session(user_id, keep_temp_dir=True)
+
+    return {
+        "stage": "done",
+        "phone_label": display_label,
+        "format": chosen_format,
+        "artifacts": artifacts,
+        "strings": strings_payload,
+        "access": serialize_access_summary(user_id, username),
+        "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
+    }
+
+
+async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: int = 5) -> None:
+    session_data = webapp_auth_sessions.get(user_id)
+    if not session_data:
+        return
+    client: TelegramClient = session_data["client"]
+    qr_login = session_data.get("qr_login")
+    if not qr_login:
+        return
+
+    try:
+        for attempt in range(1, max_attempts + 1):
+            session_data["qr_attempt"] = attempt
+            try:
+                await qr_login.wait(timeout=30)
+                current = webapp_auth_sessions.get(user_id)
+                if not current or current.get("client") is not client:
+                    return
+                res = await finalize_webapp_auth_session(user_id, username)
+                current["qr_state"] = "done"
+                current["qr_result"] = res
+                return
+            except asyncio.TimeoutError:
+                current = webapp_auth_sessions.get(user_id)
+                if not current or current.get("client") is not client:
+                    return
+                if attempt >= max_attempts:
+                    current["qr_state"] = "expired"
+                    current["qr_error"] = "Время действия QR-кода истекло."
+                    await safe_disconnect_client(client, save_session=False)
+                    return
+                await qr_login.recreate()
+                png_bytes = generate_qr_png_bytes(qr_login.url)
+                current["qr_image"] = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+            except SessionPasswordNeededError:
+                current = webapp_auth_sessions.get(user_id)
+                if not current or current.get("client") is not client:
+                    return
+                current["qr_state"] = "password"
+                return
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        current = webapp_auth_sessions.get(user_id)
+        if current:
+            current["qr_state"] = "error"
+            current["qr_error"] = str(e)
+
+
+def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
+    app = web.Application(client_max_size=128 * 1024 * 1024)
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    async def handle_bootstrap(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        open_t = find_open_ticket_by_user(uid)
+        return web.json_response(
+            {
+                "user": user,
+                "access": serialize_access_summary(uid, uname),
+                "proxy": serialize_proxy_summary(uid),
+                "admin_contact": ADMIN_CONTACT,
+                "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
+            }
+        )
+
+    async def handle_auth_send_code(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+
+        phone = normalize_phone(str(body.get("phone") or ""))
+        if not phone:
+            return web.json_response(
+                {"error": "Введите корректный номер телефона (например, +79991234567)."},
+                status=400,
+            )
+
+        chosen_format = str(body.get("format") or "tdata")
+        if chosen_format not in ("tdata", "session", "string", "both"):
+            chosen_format = "tdata"
+        req_profile = str(body.get("profile") or "desktop")
+        if req_profile not in ("desktop", "ios", "macos", "android"):
+            req_profile = "desktop"
+
+        await cleanup_webapp_auth_session(uid)
+        temp_dir = f"/tmp/wa_td_{uid}_{int(time.time())}"
+        os.makedirs(temp_dir, exist_ok=True)
+        clean_phone = phone.replace("+", "")
+        session_path = os.path.join(temp_dir, clean_phone)
+
+        profile_name, api_params = create_api_profile(req_profile)
+        client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(uid))
+
+        try:
+            await asyncio.wait_for(client.connect(), timeout=15.0)
+            sent_code = await asyncio.wait_for(client.send_code_request(phone), timeout=15.0)
+            webapp_auth_sessions[uid] = {
+                "client": client,
+                "temp_dir": temp_dir,
+                "phone": phone,
+                "format": chosen_format,
+                "2fa": None,
+                "api": api_params,
+                "api_profile": profile_name,
+                "session_path": session_path,
+                "phone_code_hash": sent_code.phone_code_hash,
+                "qr_login": None,
+                "qr_task": None,
+                "qr_state": "idle",
+            }
+            text_info, has_next, is_sms = format_sent_code_info(sent_code, phone, profile_name)
+            return web.json_response(
+                {
+                    "stage": "code",
+                    "phone": phone,
+                    "profile": profile_name,
+                    "code_type": re.sub(r"<[^>]+>", "", text_info.splitlines()[1]) if "\n" in text_info else "Код отправлен",
+                    "has_next_type": has_next,
+                    "is_sms": is_sms,
+                }
+            )
+        except PhoneNumberInvalidError:
+            await safe_disconnect_client(client)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return web.json_response({"error": "Неверный номер телефона."}, status=400)
+        except FloodWaitError as e:
+            await safe_disconnect_client(client)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return web.json_response(
+                {"error": f"Слишком много попыток. Подождите {e.seconds} сек."},
+                status=429,
+            )
+        except Exception as e:
+            await safe_disconnect_client(client)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return web.json_response({"error": f"Ошибка отправки кода: {e}"}, status=500)
+
+    async def handle_auth_resend_code(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        session_data = webapp_auth_sessions.get(uid)
+        if not session_data:
+            return web.json_response({"error": "Сессия входа истекла."}, status=400)
+
+        client: TelegramClient = session_data["client"]
+        phone: str = session_data["phone"]
+        phone_code_hash: str = session_data["phone_code_hash"]
+        try:
+            sent_code = await asyncio.wait_for(
+                client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash)),
+                timeout=15.0,
+            )
+            session_data["phone_code_hash"] = sent_code.phone_code_hash
+            text_info, has_next, is_sms = format_sent_code_info(
+                sent_code, phone, session_data.get("api_profile", "desktop")
+            )
+            return web.json_response(
+                {
+                    "stage": "code",
+                    "phone": phone,
+                    "profile": session_data.get("api_profile", "desktop"),
+                    "code_type": re.sub(r"<[^>]+>", "", text_info.splitlines()[1]) if "\n" in text_info else "Повторный код",
+                    "has_next_type": has_next,
+                    "is_sms": is_sms,
+                }
+            )
+        except FloodWaitError as e:
+            return web.json_response({"error": f"Подождите {e.seconds} сек."}, status=429)
+        except Exception as e:
+            return web.json_response({"error": f"Не удалось переотправить код: {e}"}, status=400)
+
+    async def handle_auth_switch_api(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        session_data = webapp_auth_sessions.get(uid)
+        if not session_data or not session_data.get("phone"):
+            return web.json_response({"error": "Сессия входа истекла."}, status=400)
+
+        body = await read_json_body(request)
+        req_profile = str(body.get("profile") or "ios")
+        if req_profile not in ("desktop", "ios", "macos", "android"):
+            req_profile = "ios"
+
+        phone: str = session_data["phone"]
+        temp_dir: str = session_data["temp_dir"]
+        await safe_disconnect_client(session_data.get("client"))
+
+        new_profile, new_api = create_api_profile(req_profile)
+        clean_phone = phone.replace("+", "")
+        new_session_path = os.path.join(temp_dir, f"{clean_phone}_{new_profile}_{int(time.time())}")
+        new_client = TelegramClient(new_session_path, api=new_api, proxy=get_telethon_proxy(uid))
+
+        try:
+            await asyncio.wait_for(new_client.connect(), timeout=15.0)
+            sent_code = await asyncio.wait_for(new_client.send_code_request(phone), timeout=15.0)
+            session_data["client"] = new_client
+            session_data["api"] = new_api
+            session_data["api_profile"] = new_profile
+            session_data["session_path"] = new_session_path
+            session_data["phone_code_hash"] = sent_code.phone_code_hash
+            text_info, has_next, is_sms = format_sent_code_info(sent_code, phone, new_profile)
+            return web.json_response(
+                {
+                    "stage": "code",
+                    "phone": phone,
+                    "profile": new_profile,
+                    "code_type": re.sub(r"<[^>]+>", "", text_info.splitlines()[1]) if "\n" in text_info else new_profile,
+                    "has_next_type": has_next,
+                    "is_sms": is_sms,
+                }
+            )
+        except Exception as e:
+            await safe_disconnect_client(new_client)
+            return web.json_response({"error": f"Ошибка переключения API: {e}"}, status=400)
+
+    async def handle_auth_sign_in(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        uname = user.get("username")
+        session_data = webapp_auth_sessions.get(uid)
+        if not session_data:
+            return web.json_response({"error": "Сессия авторизации истекла."}, status=400)
+
+        body = await read_json_body(request)
+        client: TelegramClient = session_data["client"]
+
+        if "password" in body and body.get("password") is not None:
+            pwd = str(body.get("password") or "")
+            if not pwd:
+                return web.json_response({"error": "Введите облачный пароль."}, status=400)
+            try:
+                await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
+                session_data["2fa"] = pwd
+                done_res = await finalize_webapp_auth_session(uid, uname)
+                return web.json_response({"stage": "done", "result": done_res})
+            except PasswordHashInvalidError:
+                return web.json_response({"error": "Неверный облачный пароль 2FA."}, status=400)
+            except Exception as e:
+                return web.json_response({"error": f"Ошибка проверки пароля: {e}"}, status=400)
+
+        code_val = extract_code(str(body.get("code") or ""))
+        if not code_val:
+            return web.json_response({"error": "Введите корректный числовой код."}, status=400)
+
+        try:
+            await asyncio.wait_for(
+                client.sign_in(
+                    phone=session_data["phone"],
+                    code=code_val,
+                    phone_code_hash=session_data["phone_code_hash"],
+                ),
+                timeout=15.0,
+            )
+            done_res = await finalize_webapp_auth_session(uid, uname)
+            return web.json_response({"stage": "done", "result": done_res})
+        except SessionPasswordNeededError:
+            return web.json_response({"stage": "password", "hint": None})
+        except PhoneCodeInvalidError:
+            return web.json_response({"error": "Неверный код подтверждения."}, status=400)
+        except PhoneCodeExpiredError:
+            return web.json_response({"error": "Срок действия кода истёк. Начните заново."}, status=400)
+        except Exception as e:
+            return web.json_response({"error": f"Ошибка авторизации: {e}"}, status=400)
+
+    async def handle_auth_qr_start(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        uname = user.get("username")
+        body = await read_json_body(request)
+        chosen_format = str(body.get("format") or "tdata")
+        if chosen_format not in ("tdata", "session", "string", "both"):
+            chosen_format = "tdata"
+
+        await cleanup_webapp_auth_session(uid)
+        temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
+        os.makedirs(temp_dir, exist_ok=True)
+        session_path = os.path.join(temp_dir, f"qr_{uid}")
+        profile_name, api_params = create_api_profile("desktop")
+        client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(uid))
+
+        try:
+            await asyncio.wait_for(client.connect(), timeout=15.0)
+            qr_login = await asyncio.wait_for(client.qr_login(), timeout=15.0)
+            png_bytes = generate_qr_png_bytes(qr_login.url)
+            qr_image = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+            webapp_auth_sessions[uid] = {
+                "client": client,
+                "temp_dir": temp_dir,
+                "phone": None,
+                "format": chosen_format,
+                "2fa": None,
+                "api": api_params,
+                "api_profile": profile_name,
+                "session_path": session_path,
+                "phone_code_hash": None,
+                "qr_login": qr_login,
+                "qr_image": qr_image,
+                "qr_attempt": 1,
+                "qr_max_attempts": 5,
+                "qr_state": "waiting",
+                "qr_result": None,
+                "qr_error": None,
+            }
+            webapp_auth_sessions[uid]["qr_task"] = asyncio.create_task(
+                webapp_qr_waiter(uid, uname, max_attempts=5)
+            )
+            return web.json_response(
+                {
+                    "state": "waiting",
+                    "qr_image": qr_image,
+                    "attempt": 1,
+                    "max_attempts": 5,
+                }
+            )
+        except Exception as e:
+            await safe_disconnect_client(client)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return web.json_response({"error": f"Не удалось создать QR-код: {e}"}, status=500)
+
+    async def handle_auth_qr_status(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        session_data = webapp_auth_sessions.get(uid)
+        if not session_data:
+            return web.json_response(
+                {
+                    "state": "expired",
+                    "qr_image": None,
+                    "attempt": 0,
+                    "max_attempts": 5,
+                    "error": "QR-сессия не найдена или завершена.",
+                }
+            )
+        return web.json_response(
+            {
+                "state": session_data.get("qr_state", "waiting"),
+                "qr_image": session_data.get("qr_image"),
+                "attempt": int(session_data.get("qr_attempt", 1)),
+                "max_attempts": int(session_data.get("qr_max_attempts", 5)),
+                "error": session_data.get("qr_error"),
+                "result": session_data.get("qr_result"),
+            }
+        )
+
+    async def handle_auth_cancel(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        await cleanup_webapp_auth_session(int(user["id"]))
+        return web.json_response({"ok": True})
+
+    async def handle_convert_session(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        uname = user.get("username")
+
+        reader = await request.multipart()
+        direction = "session_to_tdata"
+        allow_no_json = False
+        work_dir = f"/tmp/wa_conv_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
+        os.makedirs(work_dir, exist_ok=True)
+        uploaded_paths: List[str] = []
+
+        try:
+            async for part in reader:
+                if part.name == "direction":
+                    direction = (await part.text()).strip()
+                elif part.name == "allow_no_json":
+                    allow_no_json = (await part.text()).strip() == "1"
+                elif part.name == "files":
+                    raw_name = os.path.basename(part.filename or "")
+                    if not raw_name:
+                        continue
+                    safe_name = re.sub(r"[^A-Za-z0-9_.\-+]", "_", raw_name)
+                    dst = os.path.join(work_dir, safe_name)
+                    with open(dst, "wb") as f:
+                        while True:
+                            chunk = await part.read_chunk()
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                    uploaded_paths.append(dst)
+
+            session_file: Optional[str] = None
+            json_file: Optional[str] = None
+            zip_file: Optional[str] = None
+            for p in uploaded_paths:
+                low = p.lower()
+                if low.endswith(".zip"):
+                    zip_file = p
+                elif low.endswith(".session"):
+                    session_file = p
+                elif low.endswith(".json"):
+                    json_file = p
+
+            if zip_file and not session_file:
+                ext_dir = os.path.join(work_dir, "unz")
+                safe_extract_zip(zip_file, ext_dir)
+                all_sessions: List[str] = []
+                all_jsons: List[str] = []
+                for root_d, _dirs, files in os.walk(ext_dir):
+                    for fn in files:
+                        fp = os.path.join(root_d, fn)
+                        if fn.lower().endswith(".session"):
+                            all_sessions.append(fp)
+                        elif fn.lower().endswith(".json"):
+                            all_jsons.append(fp)
+                if all_sessions:
+                    session_file = all_sessions[0]
+                    target_stem = os.path.splitext(os.path.basename(session_file))[0]
+                    for jfp in all_jsons:
+                        if os.path.splitext(os.path.basename(jfp))[0] == target_stem:
+                            json_file = jfp
+                            break
+                    if not json_file and len(all_jsons) == 1:
+                        json_file = all_jsons[0]
+
+            if not session_file:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                return web.json_response(
+                    {"error": "Не найден файл .session среди загруженных файлов."},
+                    status=400,
+                )
+
+            if not json_file and not allow_no_json:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                return web.json_response(
+                    {"error": "Файл .json не прикреплён. Приложите .json или отметьте «Без файла .json»."},
+                    status=400,
+                )
+
+            out_results: List[Dict[str, Any]] = []
+            if direction == "session_to_string":
+                res = await convert_session_pair_to_strings(session_file, json_file, user_id=uid)
+                txt_path = os.path.join(work_dir, f"{res['file_label']}_strings.txt")
+                with open(txt_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        build_strings_txt_content(
+                            res["display_label"],
+                            res["telethon"],
+                            res["pyrogram"],
+                            api_id=res["api_id"],
+                            api_hash=res["api_hash"],
+                            user_id=res["user_id"],
+                            two_fa=res["two_fa"],
+                        )
+                    )
+                art = register_webapp_artifact(
+                    uid, txt_path, os.path.basename(txt_path), "strings", work_dir=work_dir
+                )
+                out_results.append(
+                    {
+                        "label": res["display_label"],
+                        "artifacts": [art],
+                        "strings": {
+                            "display_label": res["display_label"],
+                            "telethon": res["telethon"],
+                            "pyrogram": res["pyrogram"],
+                            "api_id": res["api_id"],
+                            "api_hash": res["api_hash"],
+                            "user_id": res["user_id"],
+                            "two_fa": res["two_fa"],
+                        },
+                    }
+                )
+            else:
+                zip_out, base_label = await convert_session_pair_to_tdata(
+                    session_file, json_file, work_dir, user_id=uid
+                )
+                art = register_webapp_artifact(
+                    uid, zip_out, f"{base_label}_tdata.zip", "tdata", work_dir=work_dir
+                )
+                out_results.append({"label": base_label, "artifacts": [art]})
+
+            _still, notice_text = record_user_conversion(uid, uname, count=1)
+            return web.json_response(
+                {
+                    "direction": direction,
+                    "results": out_results,
+                    "access": serialize_access_summary(uid, uname),
+                    "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
+                }
+            )
+        except Exception as e:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response({"error": f"Ошибка конвертации: {e}"}, status=400)
+
+    async def handle_convert_tdata_inspect(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        cleanup_expired_webapp_artifacts()
+
+        reader = await request.multipart()
+        work_dir = f"/tmp/wa_tdinspect_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
+        os.makedirs(work_dir, exist_ok=True)
+        zip_path = os.path.join(work_dir, "input_tdata.zip")
+        got_file = False
+
+        try:
+            async for part in reader:
+                if part.name == "file":
+                    got_file = True
+                    with open(zip_path, "wb") as f:
+                        while True:
+                            chunk = await part.read_chunk()
+                            if not chunk:
+                                break
+                            f.write(chunk)
+            if not got_file:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                return web.json_response({"error": "Архив не передан."}, status=400)
+
+            ext_dir = os.path.join(work_dir, "extracted")
+            safe_extract_zip(zip_path, ext_dir)
+            tdata_dir = find_tdata_directory(ext_dir)
+            if not tdata_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                return web.json_response(
+                    {"error": "Внутри архива не найдена папка tdata или файл key_datas."},
+                    status=400,
+                )
+
+            tdesk = TDesktop(tdata_dir)
+            if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
+                shutil.rmtree(work_dir, ignore_errors=True)
+                return web.json_response(
+                    {"error": "Не удалось загрузить аккаунты из TData (архив повреждён или под локальным паролем)."},
+                    status=400,
+                )
+
+            accounts = list(tdesk.accounts)
+            previews: List[Dict[str, Any]] = []
+            for idx, acc in enumerate(accounts):
+                acc_uid = getattr(acc, "UserId", None)
+                label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
+                previews.append({"index": idx, "label": label, "user_id": acc_uid})
+
+            job_id = secrets.token_urlsafe(16)
+            webapp_convert_jobs[job_id] = {
+                "user_id": uid,
+                "temp_dir": work_dir,
+                "accounts": accounts,
+                "created_at": time.time(),
+            }
+            return web.json_response({"job_id": job_id, "accounts": previews})
+        except Exception as e:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response({"error": f"Ошибка разбора TData: {e}"}, status=400)
+
+    async def handle_convert_tdata_run(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        uname = user.get("username")
+        body = await read_json_body(request)
+
+        job_id = str(body.get("job_id") or "")
+        direction = str(body.get("direction") or "tdata_to_session")
+        raw_indices = body.get("indices") or []
+
+        job = webapp_convert_jobs.pop(job_id, None)
+        if not job or int(job.get("user_id", 0)) != uid:
+            return web.json_response({"error": "Задача конвертации TData не найдена или истекла."}, status=404)
+
+        work_dir = job["temp_dir"]
+        accounts = job["accounts"]
+        valid_indices = [
+            int(i) for i in raw_indices if isinstance(i, int) and 0 <= int(i) < len(accounts)
+        ]
+        if not valid_indices:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response({"error": "Не выбраны аккаунты для конвертации."}, status=400)
+
+        out_dir = os.path.join(work_dir, "output")
+        os.makedirs(out_dir, exist_ok=True)
+        results: List[Dict[str, Any]] = []
+
+        try:
+            for idx in valid_indices:
+                acc = accounts[idx]
+                if direction == "tdata_to_string":
+                    res = await convert_single_tdata_to_strings(acc, idx, out_dir, user_id=uid)
+                    art = register_webapp_artifact(
+                        uid, res["txt_path"], os.path.basename(res["txt_path"]), "strings", work_dir=work_dir
+                    )
+                    results.append(
+                        {
+                            "label": res["display_label"],
+                            "artifacts": [art],
+                            "strings": {
+                                "display_label": res["display_label"],
+                                "telethon": res["telethon"],
+                                "pyrogram": res["pyrogram"],
+                                "api_id": res["api_id"],
+                                "api_hash": res["api_hash"],
+                                "user_id": res["user_id"],
+                                "two_fa": None,
+                            },
+                        }
+                    )
+                else:
+                    s_path, j_path, label = await convert_single_tdata_account(
+                        acc, idx, out_dir, user_id=uid
+                    )
+                    a1 = register_webapp_artifact(
+                        uid, s_path, os.path.basename(s_path), "session", work_dir=work_dir
+                    )
+                    a2 = register_webapp_artifact(
+                        uid, j_path, os.path.basename(j_path), "json", work_dir=work_dir
+                    )
+                    results.append({"label": label, "artifacts": [a1, a2]})
+
+            _still, notice_text = record_user_conversion(uid, uname, count=len(results))
+            return web.json_response(
+                {
+                    "direction": direction,
+                    "results": results,
+                    "access": serialize_access_summary(uid, uname),
+                    "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
+                }
+            )
+        except Exception as e:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response({"error": f"Ошибка конвертации TData: {e}"}, status=400)
+
+    async def handle_download_artifact(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        token = request.match_info.get("token", "")
+        cleanup_expired_webapp_artifacts()
+
+        entry = webapp_downloads.get(token)
+        if not entry:
+            return web.json_response({"error": "Файл не найден или срок ссылки истёк."}, status=404)
+        if int(entry["user_id"]) != uid and uid != OWNER_ID:
+            return web.json_response({"error": "Нет доступа к этому файлу."}, status=403)
+
+        file_path = entry["file_path"]
+        if not os.path.exists(file_path):
+            return web.json_response({"error": "Файл на диске отсутствует."}, status=404)
+
+        return web.FileResponse(
+            path=file_path,
+            headers={"Content-Disposition": f'attachment; filename="{entry["filename"]}"'},
+        )
+
+    async def handle_send_to_chat(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        tokens: List[str] = []
+        if body.get("token"):
+            tokens.append(str(body["token"]))
+        if isinstance(body.get("tokens"), list):
+            tokens.extend(str(t) for t in body["tokens"] if t)
+        if not tokens:
+            return web.json_response({"error": "Не указан файл для отправки."}, status=400)
+
+        cleanup_expired_webapp_artifacts()
+        sent = 0
+        for tok in tokens:
+            entry = webapp_downloads.get(tok)
+            if not entry or (int(entry["user_id"]) != uid and uid != OWNER_ID):
+                continue
+            fpath = entry["file_path"]
+            if not os.path.exists(fpath):
+                continue
+            await bot.send_document(
+                chat_id=uid,
+                document=FSInputFile(fpath, filename=entry["filename"]),
+                caption=f"📦 Файл из Mini App: <code>{html.escape(entry['filename'])}</code>",
+            )
+            sent += 1
+
+        if sent == 0:
+            return web.json_response({"error": "Не удалось отправить файлы (ссылки истекли)."}, status=404)
+        return web.json_response({"ok": True, "sent": sent})
+
+    async def handle_proxy_set(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        raw = str(body.get("raw") or "").strip()
+        parsed_url, proxy_dict = parse_proxy_string(raw)
+        if not parsed_url or not proxy_dict:
+            return web.json_response(
+                {"error": "Неверный формат прокси. Используйте socks5://user:pass@ip:port или ip:port:user:pass."},
+                status=400,
+            )
+
+        user_proxies_db[str(uid)] = {
+            "url": parsed_url,
+            "enabled": True,
+            "scheme": proxy_dict["scheme"],
+            "host": proxy_dict["host"],
+            "port": proxy_dict["port"],
+            "username": proxy_dict.get("username"),
+            "password": proxy_dict.get("password"),
+            "updated_at": time.time(),
+        }
+        save_proxies_db()
+        ok, detail = await test_proxy_connection(proxy_dict)
+        return web.json_response(
+            {
+                "proxy": serialize_proxy_summary(uid),
+                "test": {"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)},
+            }
+        )
+
+    async def handle_proxy_toggle(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        rec = get_user_proxy_record(uid)
+        if not rec:
+            return web.json_response({"error": "Прокси ещё не настроен."}, status=404)
+        rec["enabled"] = not bool(rec.get("enabled", True))
+        rec["updated_at"] = time.time()
+        save_proxies_db()
+        return web.json_response({"proxy": serialize_proxy_summary(uid)})
+
+    async def handle_proxy_test(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        rec = get_user_proxy_record(uid)
+        if not rec or not rec.get("url"):
+            return web.json_response({"error": "Сначала добавьте прокси."}, status=404)
+        _, p_dict = parse_proxy_string(rec["url"])
+        if not p_dict:
+            return web.json_response({"error": "Ошибка параметров сохранённого прокси."}, status=400)
+        ok, detail = await test_proxy_connection(p_dict)
+        return web.json_response({"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)})
+
+    async def handle_proxy_delete(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        user_proxies_db.pop(str(uid), None)
+        save_proxies_db()
+        return web.json_response({"proxy": serialize_proxy_summary(uid)})
+
+    async def handle_support_ticket(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        ticket = find_open_ticket_by_user(uid)
+        return web.json_response({"ticket": ticket})
+
+    async def handle_support_send(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        full_name = user.get("full_name") or "Пользователь"
+
+        text_val = ""
+        file_bytes: Optional[bytes] = None
+        file_name: Optional[str] = None
+
+        ctype = request.content_type or ""
+        if ctype.startswith("multipart/"):
+            reader = await request.multipart()
+            async for part in reader:
+                if part.name == "text":
+                    text_val = (await part.text()).strip()
+                elif part.name == "file" and part.filename:
+                    file_name = os.path.basename(part.filename)
+                    chunks = []
+                    while True:
+                        c = await part.read_chunk()
+                        if not c:
+                            break
+                        chunks.append(c)
+                    file_bytes = b"".join(chunks)
+        else:
+            body = await read_json_body(request)
+            text_val = str(body.get("text") or "").strip()
+
+        if not text_val and not file_bytes:
+            return web.json_response({"error": "Введите сообщение или выберите файл."}, status=400)
+
+        open_ticket = find_open_ticket_by_user(uid)
+        is_new = open_ticket is None
+        if open_ticket is None:
+            open_ticket = create_support_ticket(uid, uname, full_name)
+        else:
+            if uname:
+                open_ticket["username"] = uname.lstrip("@").lower()
+            open_ticket["full_name"] = full_name
+
+        t_id = int(open_ticket["ticket_id"])
+        open_ticket["updated_at"] = time.time()
+        hist_entry = text_val if not file_bytes else f"[Файл: {file_name}] {text_val}".strip()
+        append_ticket_message(open_ticket, "user", hist_entry)
+
+        uname_disp = f"@{html.escape(uname)}" if uname else "без username"
+        access_summary = format_user_access_summary(uid, uname)
+        hdr = (
+            f"🆕 <b>Новый Тикет #{t_id} (Mini App)</b>\n"
+            if is_new
+            else f"💬 <b>Сообщение в Тикет #{t_id} (Mini App)</b>\n"
+        ) + (
+            f"👤 {html.escape(full_name)} ({uname_disp})\n"
+            f"🆔 ID: <code>{uid}</code> | Доступ: <i>{html.escape(access_summary)}</i>"
+        )
+
+        try:
+            if file_bytes and file_name:
+                sent = await bot.send_document(
+                    chat_id=OWNER_ID,
+                    document=BufferedInputFile(file_bytes, filename=file_name),
+                    caption=f"{hdr}\n\n{html.escape(text_val)}" if text_val else hdr,
+                    reply_markup=get_owner_ticket_keyboard(t_id),
+                )
+            else:
+                sent = await bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=f"{hdr}\n\n📩 <b>Сообщение:</b>\n{html.escape(text_val)}",
+                    reply_markup=get_owner_ticket_keyboard(t_id),
+                )
+            open_ticket.setdefault("owner_msg_ids", []).append(sent.message_id)
+        except Exception as e:
+            logger.warning(f"Не удалось переслать тикет #{t_id} владельцу: {e}")
+
+        save_tickets_db()
+        return web.json_response({"ticket": open_ticket})
+
+    async def handle_support_close(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        ticket = (
+            find_ticket_by_id(int(body["ticket_id"]))
+            if body.get("ticket_id")
+            else find_open_ticket_by_user(uid)
+        )
+        if not ticket or (int(ticket["user_id"]) != uid and uid != OWNER_ID):
+            return web.json_response({"error": "Тикет не найден."}, status=404)
+        ticket["status"] = "closed"
+        ticket["updated_at"] = time.time()
+        save_tickets_db()
+        return web.json_response({"ok": True})
+
+    # --- ADMIN API (OWNER_ID ONLY) ---
+
+    async def handle_admin_overview(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        now = time.time()
+        licenses_out: List[Dict[str, Any]] = []
+        for rec in licenses_db:
+            sub_act = has_active_subscription(rec, now)
+            q_act = has_active_quota(rec, now)
+            exp = rec.get("expires_at")
+            q_exp = rec.get("quota_expires_at")
+            licenses_out.append(
+                {
+                    "user_id": rec.get("user_id"),
+                    "username": rec.get("username"),
+                    "label": re.sub(r"<[^>]+>", "", format_target_label(rec)),
+                    "is_active": bool(sub_act or q_act),
+                    "sub_active": sub_act,
+                    "expires_at": exp,
+                    "sub_remaining_seconds": max(0, int(exp - now)) if sub_act and exp else None,
+                    "quota_active": q_act,
+                    "quota_remaining": int(rec.get("quota_remaining") or 0),
+                    "quota_expires_at": q_exp,
+                    "quota_remaining_seconds": max(0, int(q_exp - now)) if q_act and q_exp else None,
+                    "quota_burned": bool(rec.get("quota_burned", False)),
+                    "ever_had_quota": bool(rec.get("ever_had_quota", False)),
+                    "converted_count": int(rec.get("converted_count") or 0),
+                }
+            )
+
+        all_tickets = list(reversed(tickets_db.get("tickets", [])))
+        open_t = sum(1 for t in all_tickets if t.get("status") == "open")
+        closed_t = len(all_tickets) - open_t
+        return web.json_response(
+            {
+                "stats": {
+                    "total_licenses": len(licenses_db),
+                    "active_licenses": sum(1 for r in licenses_out if r["is_active"]),
+                    "total_conversions": sum(r["converted_count"] for r in licenses_out),
+                    "open_tickets": open_t,
+                    "closed_tickets": closed_t,
+                    "proxies_count": len(user_proxies_db),
+                },
+                "licenses": licenses_out,
+                "tickets": all_tickets,
+            }
+        )
+
+    async def handle_admin_license_add(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        uid, uname = parse_target_str(str(body.get("target") or ""))
+        dur = str(body.get("duration") or "").strip()
+        if uid is None and uname is None:
+            return web.json_response({"error": "Укажите корректный Telegram ID или @username."}, status=400)
+        ok, msg = grant_subscription_to_target(uid, uname, dur)
+        clean_msg = re.sub(r"<[^>]+>", "", msg)
+        if not ok:
+            return web.json_response({"error": clean_msg}, status=400)
+        return web.json_response({"ok": True, "message": clean_msg})
+
+    async def handle_admin_license_amount(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        uid, uname = parse_target_str(str(body.get("target") or ""))
+        if uid is None and uname is None:
+            return web.json_response({"error": "Укажите корректный Telegram ID или @username."}, status=400)
+        try:
+            amount_val = int(body.get("amount") or 0)
+        except (TypeError, ValueError):
+            amount_val = 0
+        if amount_val <= 0:
+            return web.json_response({"error": "Количество конвертаций должно быть больше нуля."}, status=400)
+        dur = body.get("duration")
+        dur_arg = str(dur).strip() if dur else None
+        ok, msg = grant_quota_to_target(uid, uname, amount_val, dur_arg)
+        clean_msg = re.sub(r"<[^>]+>", "", msg)
+        if not ok:
+            return web.json_response({"error": clean_msg}, status=400)
+        return web.json_response({"ok": True, "message": clean_msg})
+
+    async def handle_admin_license_delete(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        uid, uname = parse_target_str(str(body.get("target") or ""))
+        rec = find_license_record(user_id=uid, username=uname)
+        if not rec:
+            return web.json_response({"error": "Лицензия не найдена."}, status=404)
+        licenses_db.remove(rec)
+        save_licenses_db()
+        return web.json_response({"ok": True})
+
+    async def handle_admin_license_clean(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        now = time.time()
+        before = len(licenses_db)
+        licenses_db[:] = [r for r in licenses_db if is_record_active(r, now)]
+        removed = before - len(licenses_db)
+        save_licenses_db()
+        return web.json_response({"ok": True, "removed": removed})
+
+    async def handle_admin_db_download(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        zip_path, _l_cnt, _t_cnt, _p_cnt = create_database_zip()
+        with open(zip_path, "rb") as f:
+            payload = f.read()
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+        return web.Response(
+            body=payload,
+            content_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="bot_database_backup_{int(time.time())}.zip"'
+            },
+        )
+
+    async def handle_admin_db_restore(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        reader = await request.multipart()
+        tmp_zip = f"/tmp/wa_db_restore_{int(time.time())}.zip"
+        got = False
+        try:
+            async for part in reader:
+                if part.name == "file":
+                    got = True
+                    with open(tmp_zip, "wb") as f:
+                        while True:
+                            chunk = await part.read_chunk()
+                            if not chunk:
+                                break
+                            f.write(chunk)
+            if not got:
+                return web.json_response({"error": "ZIP-файл не получен."}, status=400)
+            l_cnt, t_cnt, p_cnt = restore_database_from_zip(tmp_zip)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "licenses_count": l_cnt,
+                    "tickets_count": t_cnt,
+                    "proxies_count": p_cnt,
+                }
+            )
+        except Exception as e:
+            return web.json_response({"error": f"Ошибка восстановления БД: {e}"}, status=400)
+        finally:
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+
+    async def handle_admin_ticket_reply(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        ticket_id = 0
+        text_val = ""
+        file_bytes: Optional[bytes] = None
+        file_name: Optional[str] = None
+
+        ctype = request.content_type or ""
+        if ctype.startswith("multipart/"):
+            reader = await request.multipart()
+            async for part in reader:
+                if part.name == "ticket_id":
+                    try:
+                        ticket_id = int((await part.text()).strip())
+                    except ValueError:
+                        ticket_id = 0
+                elif part.name == "text":
+                    text_val = (await part.text()).strip()
+                elif part.name == "file" and part.filename:
+                    file_name = os.path.basename(part.filename)
+                    chunks = []
+                    while True:
+                        c = await part.read_chunk()
+                        if not c:
+                            break
+                        chunks.append(c)
+                    file_bytes = b"".join(chunks)
+        else:
+            body = await read_json_body(request)
+            ticket_id = int(body.get("ticket_id") or 0)
+            text_val = str(body.get("text") or "").strip()
+
+        ticket = find_ticket_by_id(ticket_id)
+        if not ticket:
+            return web.json_response({"error": "Тикет не найден."}, status=404)
+        if not text_val and not file_bytes:
+            return web.json_response({"error": "Введите ответ или прикрепите файл."}, status=400)
+
+        target_uid = int(ticket["user_id"])
+        ticket["status"] = "open"
+        ticket["updated_at"] = time.time()
+        hist_text = text_val if not file_bytes else f"[Файл поддержки: {file_name}] {text_val}".strip()
+        append_ticket_message(ticket, "admin", hist_text)
+        save_tickets_db()
+
+        try:
+            if file_bytes and file_name:
+                await bot.send_document(
+                    chat_id=target_uid,
+                    document=BufferedInputFile(file_bytes, filename=file_name),
+                    caption=(
+                        f"👨‍💻 <b>Ответ поддержки (Тикет #{ticket_id}):</b>\n\n{html.escape(text_val)}"
+                        if text_val
+                        else f"👨‍💻 <b>Ответ поддержки (Тикет #{ticket_id}):</b>"
+                    ),
+                    reply_markup=get_user_ticket_reply_keyboard(ticket_id),
+                )
+            else:
+                await bot.send_message(
+                    chat_id=target_uid,
+                    text=(
+                        f"👨‍💻 <b>Ответ поддержки (Тикет #{ticket_id}):</b>\n\n"
+                        f"{html.escape(text_val)}"
+                    ),
+                    reply_markup=get_user_ticket_reply_keyboard(ticket_id),
+                )
+        except Exception as e:
+            return web.json_response(
+                {"error": f"Сообщение сохранено, но не доставлено в Telegram: {e}"}, status=502
+            )
+
+        return web.json_response({"ok": True, "ticket": ticket})
+
+    async def handle_admin_ticket_close(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        ticket = find_ticket_by_id(int(body.get("ticket_id") or 0))
+        if not ticket:
+            return web.json_response({"error": "Тикет не найден."}, status=404)
+        ticket["status"] = "closed"
+        ticket["updated_at"] = time.time()
+        save_tickets_db()
+        return web.json_response({"ok": True})
+
+    async def handle_admin_ticket_reopen(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        ticket = find_ticket_by_id(int(body.get("ticket_id") or 0))
+        if not ticket:
+            return web.json_response({"error": "Тикет не найден."}, status=404)
+        ticket["status"] = "open"
+        ticket["updated_at"] = time.time()
+        save_tickets_db()
+        return web.json_response({"ok": True})
+
+    async def handle_spa_fallback(request: web.Request) -> web.Response:
+        if request.path.startswith("/api/"):
+            return web.json_response({"error": "Маршрут API не найден."}, status=404)
+        index_path = os.path.join(WEBAPP_DIST_DIR, "index.html")
+        if os.path.exists(index_path):
+            return web.FileResponse(index_path)
+        return web.Response(
+            text="Интерфейс Mini App не собран. Выполните npm run build.",
+            status=404,
+        )
+
+    app.router.add_get("/api/webapp/health", handle_health)
+    app.router.add_get("/api/webapp/bootstrap", handle_bootstrap)
+    app.router.add_post("/api/webapp/auth/send-code", handle_auth_send_code)
+    app.router.add_post("/api/webapp/auth/resend-code", handle_auth_resend_code)
+    app.router.add_post("/api/webapp/auth/switch-api", handle_auth_switch_api)
+    app.router.add_post("/api/webapp/auth/sign-in", handle_auth_sign_in)
+    app.router.add_post("/api/webapp/auth/qr/start", handle_auth_qr_start)
+    app.router.add_get("/api/webapp/auth/qr/status", handle_auth_qr_status)
+    app.router.add_post("/api/webapp/auth/cancel", handle_auth_cancel)
+    app.router.add_post("/api/webapp/convert/session", handle_convert_session)
+    app.router.add_post("/api/webapp/convert/tdata/inspect", handle_convert_tdata_inspect)
+    app.router.add_post("/api/webapp/convert/tdata/run", handle_convert_tdata_run)
+    app.router.add_get("/api/webapp/download/{token}", handle_download_artifact)
+    app.router.add_post("/api/webapp/send-to-chat", handle_send_to_chat)
+    app.router.add_post("/api/webapp/proxy/set", handle_proxy_set)
+    app.router.add_post("/api/webapp/proxy/toggle", handle_proxy_toggle)
+    app.router.add_post("/api/webapp/proxy/test", handle_proxy_test)
+    app.router.add_post("/api/webapp/proxy/delete", handle_proxy_delete)
+    app.router.add_get("/api/webapp/support/ticket", handle_support_ticket)
+    app.router.add_post("/api/webapp/support/send", handle_support_send)
+    app.router.add_post("/api/webapp/support/close", handle_support_close)
+    app.router.add_get("/api/webapp/admin/overview", handle_admin_overview)
+    app.router.add_post("/api/webapp/admin/license/add", handle_admin_license_add)
+    app.router.add_post("/api/webapp/admin/license/amount", handle_admin_license_amount)
+    app.router.add_post("/api/webapp/admin/license/delete", handle_admin_license_delete)
+    app.router.add_post("/api/webapp/admin/license/clean", handle_admin_license_clean)
+    app.router.add_get("/api/webapp/admin/db/download", handle_admin_db_download)
+    app.router.add_post("/api/webapp/admin/db/restore", handle_admin_db_restore)
+    app.router.add_post("/api/webapp/admin/tickets/reply", handle_admin_ticket_reply)
+    app.router.add_post("/api/webapp/admin/tickets/close", handle_admin_ticket_close)
+    app.router.add_post("/api/webapp/admin/tickets/reopen", handle_admin_ticket_reopen)
+
+    assets_dir = os.path.join(WEBAPP_DIST_DIR, "assets")
+    if os.path.isdir(assets_dir):
+        app.router.add_static("/assets", assets_dir)
+    app.router.add_get("/", handle_spa_fallback)
+    app.router.add_get("/{tail:.*}", handle_spa_fallback)
+    return app
+
+
 # --- ФОНОВАЯ ПРОВЕРКА ИСТЕЧЕНИЯ ЛИЦЕНЗИЙ И ЛИМИТОВ ---
 
 
@@ -6029,6 +7649,26 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
 
+    webapp = create_webapp_aiohttp_app(bot)
+    web_runner = web.AppRunner(webapp)
+    await web_runner.setup()
+    web_site = web.TCPSite(web_runner, "0.0.0.0", PORT)
+    await web_site.start()
+    logger.info(f"Mini App сервер запущен на порту {PORT} (dist: {os.path.isdir(WEBAPP_DIST_DIR)})")
+
+    webapp_url = get_webapp_url()
+    if webapp_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Mini App",
+                    web_app=WebAppInfo(url=webapp_url),
+                )
+            )
+            logger.info(f"Установлена кнопка меню Mini App: {webapp_url}")
+        except Exception as e:
+            logger.warning(f"Не удалось обновить MenuButtonWebApp: {e}")
+
     watcher_task = asyncio.create_task(license_expiration_watcher(bot))
 
     logger.info("Бот запущен и готов к работе...")
@@ -6041,6 +7681,7 @@ async def main():
             await watcher_task
         except asyncio.CancelledError:
             pass
+        await web_runner.cleanup()
 
 
 if __name__ == "__main__":

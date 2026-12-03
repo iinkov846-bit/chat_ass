@@ -1,0 +1,183 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: dark;
+  --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+html,
+body {
+  background-color: #050507;
+  color: #f3f4f6;
+  font-family: var(--font-sans);
+  letter-spacing: 0.01em;
+  overscroll-behavior-y: none;
+  min-height: 100%;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Obsidian Liquid Glass backdrop */
+.obsidian-canvas {
+  background-color: #050507;
+  background-image:
+    radial-gradient(ellipse 80% 50% at 15% -10%, rgba(148, 163, 184, 0.10), transparent 60%),
+    radial-gradient(ellipse 65% 45% at 88% 5%, rgba(56, 189, 248, 0.08), transparent 55%),
+    radial-gradient(ellipse 70% 50% at 50% 105%, rgba(100, 116, 139, 0.07), transparent 65%);
+}
+
+/* Primary Liquid Glass panel */
+.liquid-glass {
+  background: linear-gradient(
+    165deg,
+    rgba(28, 30, 38, 0.62) 0%,
+    rgba(14, 15, 20, 0.72) 55%,
+    rgba(9, 10, 14, 0.80) 100%
+  );
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.03),
+    0 18px 40px -18px rgba(0, 0, 0, 0.85);
+}
+
+/* Elevated navigation / modal glass */
+.liquid-glass-dock {
+  background: linear-gradient(
+    180deg,
+    rgba(20, 22, 28, 0.78) 0%,
+    rgba(10, 11, 15, 0.88) 100%
+  );
+  backdrop-filter: blur(32px) saturate(180%);
+  -webkit-backdrop-filter: blur(32px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 20px 50px -12px rgba(0, 0, 0, 0.9);
+}
+
+/* Subtle interactive glass tile */
+.liquid-tile {
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.018) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease, background 160ms ease;
+}
+
+.liquid-tile:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.085) 0%,
+    rgba(255, 255, 255, 0.03) 100%
+  );
+}
+
+.liquid-tile:active {
+  transform: scale(0.985);
+}
+
+.liquid-tile-active {
+  background: linear-gradient(
+    155deg,
+    rgba(56, 189, 248, 0.16) 0%,
+    rgba(255, 255, 255, 0.05) 100%
+  );
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 8px 24px -12px rgba(56, 189, 248, 0.35);
+}
+
+/* Recessed glass input */
+.liquid-input {
+  background: rgba(7, 8, 12, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.liquid-input:focus {
+  outline: none;
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.45),
+    0 0 0 3px rgba(56, 189, 248, 0.12);
+}
+
+/* Specular platinum primary button */
+.liquid-btn-primary {
+  background: linear-gradient(180deg, #f8fafc 0%, #cbd5e1 100%);
+  color: #050507;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 10px 24px -10px rgba(248, 250, 252, 0.25);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), opacity 150ms ease;
+}
+
+.liquid-btn-primary:hover:not(:disabled) {
+  opacity: 0.94;
+}
+
+.liquid-btn-primary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.liquid-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Secondary frosted glass button */
+.liquid-btn-ghost {
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background 150ms ease, border-color 150ms ease;
+}
+
+.liquid-btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.liquid-btn-ghost:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .liquid-tile,
+  .liquid-btn-primary,
+  .liquid-btn-ghost,
+  .liquid-input {
+    transition: none;
+  }
+}

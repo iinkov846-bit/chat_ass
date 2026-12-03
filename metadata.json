@@ -1,0 +1,6 @@
+{
+  "name": "Obsidian Session Studio",
+  "description": "Telegram Mini App для авторизации аккаунтов, конвертации TData / .session / StringSession, управления персональными прокси, поддержкой и лицензиями.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

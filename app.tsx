@@ -1,0 +1,3176 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import {
+  Activity,
+  AlertTriangle,
+  Archive,
+  ArrowLeft,
+  ArrowRightLeft,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  Copy,
+  Database,
+  Download,
+  FileArchive,
+  FileCode2,
+  FolderArchive,
+  FolderOpen,
+  Globe,
+  KeyRound,
+  Loader2,
+  Lock,
+  MessageSquare,
+  Paperclip,
+  Phone,
+  Plus,
+  Power,
+  QrCode,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  X,
+  XCircle,
+} from 'lucide-react';
+import './app.css';
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+type TabId = 'studio' | 'converter' | 'settings' | 'admin';
+type OutputFormat = 'tdata' | 'session' | 'string' | 'both';
+type ApiProfile = 'desktop' | 'ios' | 'macos' | 'android';
+type ConverterDirection =
+  | 'session_to_tdata'
+  | 'tdata_to_session'
+  | 'session_to_string'
+  | 'tdata_to_string';
+
+interface AccessSummary {
+  status: 'owner' | 'active' | 'expired' | 'quota_expired' | 'quota_exhausted' | 'none';
+  is_owner: boolean;
+  mode: 'owner' | 'subscription' | 'quota' | 'none';
+  expires_at: number | null;
+  remaining_seconds: number | null;
+  quota_remaining: number;
+  quota_expires_at: number | null;
+  quota_remaining_seconds: number | null;
+  converted_count: number;
+  denial_message: string;
+}
+
+interface ProxySummary {
+  configured: boolean;
+  enabled: boolean;
+  masked_url: string;
+  scheme: string | null;
+  host: string | null;
+  port: number | null;
+}
+
+interface UserProfile {
+  id: number;
+  username: string | null;
+  first_name: string;
+  last_name: string;
+  full_name: string;
+}
+
+interface BootstrapResponse {
+  user: UserProfile;
+  access: AccessSummary;
+  proxy: ProxySummary;
+  admin_contact: string;
+  open_ticket_id: number | null;
+}
+
+interface GeneratedArtifact {
+  token: string;
+  filename: string;
+  kind: 'tdata' | 'session' | 'json' | 'strings' | 'archive';
+  size_bytes: number;
+}
+
+interface AuthStringsPayload {
+  display_label: string;
+  telethon: string;
+  pyrogram: string | null;
+  api_id: number | null;
+  api_hash: string | null;
+  user_id: number | null;
+  two_fa: string | null;
+}
+
+interface AuthDonePayload {
+  stage: 'done';
+  phone_label: string;
+  format: OutputFormat;
+  artifacts: GeneratedArtifact[];
+  strings: AuthStringsPayload | null;
+  access: AccessSummary;
+  notice: string | null;
+}
+
+interface AuthStepResponse {
+  stage: 'code' | 'password' | 'done';
+  phone?: string;
+  profile?: ApiProfile;
+  code_type?: string;
+  has_next_type?: boolean;
+  is_sms?: boolean;
+  hint?: string | null;
+  result?: AuthDonePayload;
+}
+
+interface QrStatusResponse {
+  state: 'idle' | 'waiting' | 'password' | 'done' | 'expired' | 'error';
+  qr_image: string | null;
+  attempt: number;
+  max_attempts: number;
+  hint?: string | null;
+  error?: string | null;
+  result?: AuthDonePayload;
+}
+
+interface TdataAccountPreview {
+  index: number;
+  label: string;
+  user_id: number | null;
+}
+
+interface TdataInspectResponse {
+  job_id: string;
+  accounts: TdataAccountPreview[];
+}
+
+interface ConverterAccountResult {
+  label: string;
+  artifacts: GeneratedArtifact[];
+  strings?: AuthStringsPayload | null;
+}
+
+interface ConverterRunResponse {
+  direction: ConverterDirection;
+  results: ConverterAccountResult[];
+  access: AccessSummary;
+  notice: string | null;
+}
+
+interface TicketMessage {
+  sender: 'user' | 'admin';
+  text: string;
+  ts: number;
+}
+
+interface SupportTicket {
+  ticket_id: number;
+  user_id: number;
+  username: string | null;
+  full_name: string;
+  status: 'open' | 'closed';
+  created_at: number;
+  updated_at: number;
+  messages: TicketMessage[];
+}
+
+interface SupportTicketResponse {
+  ticket: SupportTicket | null;
+}
+
+interface AdminLicenseItem {
+  user_id: number | null;
+  username: string | null;
+  label: string;
+  is_active: boolean;
+  sub_active: boolean;
+  expires_at: number | null;
+  sub_remaining_seconds: number | null;
+  quota_active: boolean;
+  quota_remaining: number;
+  quota_expires_at: number | null;
+  quota_remaining_seconds: number | null;
+  quota_burned: boolean;
+  ever_had_quota: boolean;
+  converted_count: number;
+}
+
+interface AdminOverviewResponse {
+  stats: {
+    total_licenses: number;
+    active_licenses: number;
+    total_conversions: number;
+    open_tickets: number;
+    closed_tickets: number;
+    proxies_count: number;
+  };
+  licenses: AdminLicenseItem[];
+  tickets: SupportTicket[];
+}
+
+// ============================================================================
+// TELEGRAM WEBAPP & API CLIENT
+// ============================================================================
+
+interface TelegramWebAppHaptic {
+  impactOccurred: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
+  notificationOccurred: (type: 'error' | 'success' | 'warning') => void;
+  selectionChanged: () => void;
+}
+
+interface TelegramWebAppInstance {
+  initData: string;
+  initDataUnsafe?: {
+    user?: {
+      id: number;
+      first_name?: string;
+      last_name?: string;
+      username?: string;
+    };
+  };
+  ready: () => void;
+  expand: () => void;
+  setHeaderColor?: (color: string) => void;
+  setBackgroundColor?: (color: string) => void;
+  HapticFeedback?: TelegramWebAppHaptic;
+}
+
+declare global {
+  interface Window {
+    Telegram?: {
+      WebApp?: TelegramWebAppInstance;
+    };
+  }
+}
+
+function getTelegramWebApp(): TelegramWebAppInstance | null {
+  return window.Telegram?.WebApp ?? null;
+}
+
+function getInitData(): string {
+  return getTelegramWebApp()?.initData?.trim() ?? '';
+}
+
+function isInsideTelegram(): boolean {
+  return getInitData().length > 0;
+}
+
+function initTelegramChrome(): void {
+  const tg = getTelegramWebApp();
+  if (!tg) return;
+  try {
+    tg.ready();
+    tg.expand();
+    tg.setHeaderColor?.('#050507');
+    tg.setBackgroundColor?.('#050507');
+  } catch {
+    // Ignore unsupported WebView methods
+  }
+}
+
+function hapticImpact(style: 'light' | 'medium' | 'heavy' = 'light'): void {
+  try {
+    getTelegramWebApp()?.HapticFeedback?.impactOccurred(style);
+  } catch {
+    // Ignore outside Telegram
+  }
+}
+
+function hapticNotify(type: 'success' | 'warning' | 'error'): void {
+  try {
+    getTelegramWebApp()?.HapticFeedback?.notificationOccurred(type);
+  } catch {
+    // Ignore outside Telegram
+  }
+}
+
+class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const initData = getInitData();
+  if (initData) {
+    headers['X-Telegram-Init-Data'] = initData;
+  }
+  return headers;
+}
+
+async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = buildAuthHeaders(
+    options.body && !(options.body instanceof FormData)
+      ? { 'Content-Type': 'application/json' }
+      : undefined
+  );
+  if (options.headers) {
+    Object.assign(headers, options.headers as Record<string, string>);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(path, { ...options, headers });
+  } catch {
+    throw new ApiError('Не удалось установить соединение с сервером.', 0);
+  }
+
+  const text = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    const errMsg =
+      (parsed && typeof parsed.error === 'string' && parsed.error) ||
+      `Сервис временно недоступен (код ${res.status}).`;
+    throw new ApiError(errMsg, res.status);
+  }
+
+  return (parsed ?? {}) as T;
+}
+
+async function downloadAuthenticatedFile(path: string, fallbackFilename: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(path, { method: 'GET', headers: buildAuthHeaders() });
+  } catch {
+    throw new ApiError('Ошибка соединения при скачивании файла.', 0);
+  }
+
+  if (!res.ok) {
+    let errText = `Не удалось скачать файл (код ${res.status}).`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) errText = data.error;
+    } catch {
+      // Ignore non-JSON error
+    }
+    throw new ApiError(errText, res.status);
+  }
+
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const match = /filename\*?=(?:UTF-8''|")?([^";\n]+)/i.exec(disposition);
+  const filename = match?.[1] ? decodeURIComponent(match[1].replace(/"/g, '')) : fallbackFilename;
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    hapticImpact('light');
+    return true;
+  } catch {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const ok = document.execCommand('copy');
+      textarea.remove();
+      if (ok) hapticImpact('light');
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function formatRemainingShort(seconds: number | null | undefined): string {
+  if (seconds == null) return '—';
+  if (seconds <= 0) return 'истекло';
+  const total = Math.floor(seconds);
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d} дн.`);
+  if (h > 0) parts.push(`${h} ч.`);
+  if (m > 0 || parts.length === 0) parts.push(`${m} мин.`);
+  return parts.join(' ');
+}
+
+function formatDateTimeRu(ts: number | null | undefined): string {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+// ============================================================================
+// ARTIFACT OUTPUTS
+// ============================================================================
+
+const ArtifactOutputs: React.FC<{
+  title: string;
+  subtitle?: string;
+  artifacts: GeneratedArtifact[];
+  strings?: AuthStringsPayload | null;
+  onNotice?: (message: string) => void;
+  onError?: (message: string) => void;
+}> = ({ title, subtitle, artifacts, strings, onNotice, onError }) => {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [downloadingToken, setDownloadingToken] = useState<string | null>(null);
+  const [sendingToken, setSendingToken] = useState<string | null>(null);
+  const [sentTokens, setSentTokens] = useState<Record<string, boolean>>({});
+
+  const handleCopy = async (key: string, value: string) => {
+    const ok = await copyToClipboard(value);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
+    } else {
+      onError?.('Не удалось скопировать в буфер обмена.');
+    }
+  };
+
+  const handleDownload = async (art: GeneratedArtifact) => {
+    setDownloadingToken(art.token);
+    try {
+      await downloadAuthenticatedFile(`/api/webapp/download/${encodeURIComponent(art.token)}`, art.filename);
+      hapticNotify('success');
+      onNotice?.(`Файл ${art.filename} сохранён.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError?.(err instanceof Error ? err.message : 'Не удалось скачать файл.');
+    } finally {
+      setDownloadingToken(null);
+    }
+  };
+
+  const handleSendToChat = async (art: GeneratedArtifact) => {
+    setSendingToken(art.token);
+    try {
+      await apiFetch<{ ok: boolean }>('/api/webapp/send-to-chat', {
+        method: 'POST',
+        body: JSON.stringify({ token: art.token }),
+      });
+      setSentTokens((prev) => ({ ...prev, [art.token]: true }));
+      hapticNotify('success');
+      onNotice?.(`Файл ${art.filename} отправлен в чат бота.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError?.(err instanceof Error ? err.message : 'Не удалось отправить файл в чат.');
+    } finally {
+      setSendingToken(null);
+    }
+  };
+
+  const handleSendAllToChat = async () => {
+    if (artifacts.length === 0) return;
+    setSendingToken('__all__');
+    try {
+      await apiFetch<{ ok: boolean }>('/api/webapp/send-to-chat', {
+        method: 'POST',
+        body: JSON.stringify({ tokens: artifacts.map((a) => a.token) }),
+      });
+      const next: Record<string, boolean> = {};
+      for (const a of artifacts) next[a.token] = true;
+      setSentTokens((prev) => ({ ...prev, ...next }));
+      hapticNotify('success');
+      onNotice?.('Все файлы отправлены в чат с ботом.');
+    } catch (err) {
+      hapticNotify('error');
+      onError?.(err instanceof Error ? err.message : 'Не удалось отправить файлы в чат.');
+    } finally {
+      setSendingToken(null);
+    }
+  };
+
+  const renderIcon = (kind: GeneratedArtifact['kind']) => {
+    if (kind === 'tdata' || kind === 'archive') {
+      return <FileArchive className="h-4 w-4 text-sky-400 shrink-0" />;
+    }
+    if (kind === 'strings') {
+      return <KeyRound className="h-4 w-4 text-sky-400 shrink-0" />;
+    }
+    return <FileCode2 className="h-4 w-4 text-slate-300 shrink-0" />;
+  };
+
+  return (
+    <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
+        <div>
+          <h3 className="font-display text-base font-semibold text-white">{title}</h3>
+          {subtitle ? <p className="text-xs text-slate-400 mt-0.5 font-mono">{subtitle}</p> : null}
+        </div>
+        {artifacts.length > 1 ? (
+          <button
+            type="button"
+            onClick={handleSendAllToChat}
+            disabled={sendingToken !== null}
+            className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs font-medium inline-flex items-center gap-2 min-h-[40px] whitespace-nowrap"
+          >
+            {sendingToken === '__all__' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Send className="h-3.5 w-3.5 text-sky-400" />
+            )}
+            Отправить всё в чат
+          </button>
+        ) : null}
+      </div>
+
+      {strings ? (
+        <div className="space-y-3">
+          <div className="liquid-tile rounded-xl p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] uppercase tracking-[0.08em] text-slate-400 font-medium">
+                Telethon StringSession
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopy('telethon', strings.telethon)}
+                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                {copiedKey === 'telethon' ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    Скопировано
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5 text-slate-300" />
+                    Копировать
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="font-mono text-xs text-slate-200 break-all bg-black/50 border border-white/[0.06] rounded-lg p-2.5 select-all">
+              {strings.telethon}
+            </div>
+          </div>
+
+          {strings.pyrogram ? (
+            <div className="liquid-tile rounded-xl p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] uppercase tracking-[0.08em] text-slate-400 font-medium">
+                  Pyrogram v2 StringSession
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('pyrogram', strings.pyrogram!)}
+                  className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  {copiedKey === 'pyrogram' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      Скопировано
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5 text-slate-300" />
+                      Копировать
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="font-mono text-xs text-slate-200 break-all bg-black/50 border border-white/[0.06] rounded-lg p-2.5 select-all">
+                {strings.pyrogram}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs font-mono">
+            {strings.api_id ? (
+              <div className="liquid-tile rounded-xl px-3 py-2">
+                <div className="text-[10px] uppercase tracking-[0.08em] text-slate-500">API ID</div>
+                <div className="text-slate-200 mt-0.5 tabular-nums">{strings.api_id}</div>
+              </div>
+            ) : null}
+            {strings.user_id ? (
+              <div className="liquid-tile rounded-xl px-3 py-2">
+                <div className="text-[10px] uppercase tracking-[0.08em] text-slate-500">User ID</div>
+                <div className="text-slate-200 mt-0.5 tabular-nums">{strings.user_id}</div>
+              </div>
+            ) : null}
+            {strings.two_fa ? (
+              <button
+                type="button"
+                onClick={() => handleCopy('2fa', strings.two_fa!)}
+                className="liquid-tile rounded-xl px-3 py-2 text-left"
+              >
+                <div className="text-[10px] uppercase tracking-[0.08em] text-slate-500 flex items-center justify-between">
+                  <span>2FA</span>
+                  {copiedKey === '2fa' ? (
+                    <Check className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3 w-3 text-slate-400" />
+                  )}
+                </div>
+                <div className="text-slate-200 mt-0.5 truncate">{strings.two_fa}</div>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {artifacts.length > 0 ? (
+        <div className="space-y-2">
+          {artifacts.map((art) => (
+            <div
+              key={art.token}
+              className="liquid-tile rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {renderIcon(art.kind)}
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-white font-mono truncate">{art.filename}</div>
+                  <div className="text-xs text-slate-400 tabular-nums">{formatBytes(art.size_bytes)}</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownload(art)}
+                  disabled={downloadingToken === art.token}
+                  className="liquid-btn-primary rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+                >
+                  {downloadingToken === art.token ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  Скачать
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSendToChat(art)}
+                  disabled={sendingToken === art.token || sendingToken === '__all__'}
+                  className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+                >
+                  {sendingToken === art.token ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : sentTokens[art.token] ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5 text-sky-400" />
+                  )}
+                  {sentTokens[art.token] ? 'В чате' : 'В чат'}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+// ============================================================================
+// TAB 1: SESSION STUDIO
+// ============================================================================
+
+const FORMAT_OPTIONS: {
+  id: OutputFormat;
+  title: string;
+  desc: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'tdata', title: 'TData Desktop', desc: 'ZIP-архив для Telegram Desktop', icon: FolderOpen },
+  { id: 'session', title: '.session + .json', desc: 'Пара Telethon SQLite и метаданных', icon: FileCode2 },
+  { id: 'string', title: 'StringSession', desc: 'Строки Telethon + Pyrogram v2', icon: KeyRound },
+  { id: 'both', title: 'Все форматы', desc: 'Полный комплект в одном архиве', icon: Archive },
+];
+
+const API_PROFILES: { id: ApiProfile; label: string }[] = [
+  { id: 'desktop', label: 'Desktop' },
+  { id: 'ios', label: 'iOS' },
+  { id: 'macos', label: 'macOS' },
+  { id: 'android', label: 'Android' },
+];
+
+const SessionStudioTab: React.FC<{
+  proxy: ProxySummary;
+  onAccessUpdate: (access: AccessSummary) => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}> = ({ proxy, onAccessUpdate, onNotice, onError }) => {
+  const [format, setFormat] = useState<OutputFormat>('tdata');
+  const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
+  const [profile, setProfile] = useState<ApiProfile>('desktop');
+
+  const [phone, setPhone] = useState('');
+  const [code, setCode] = useState('');
+  const [password, setPassword] = useState('');
+
+  const [stage, setStage] = useState<'setup' | 'code' | 'qr' | 'password' | 'done'>('setup');
+  const [codeInfo, setCodeInfo] = useState<{
+    phone: string;
+    profile: ApiProfile;
+    codeType: string;
+    hasNextType: boolean;
+    isSms: boolean;
+  } | null>(null);
+  const [passwordHint, setPasswordHint] = useState<string | null>(null);
+
+  const [qrState, setQrState] = useState<QrStatusResponse | null>(null);
+  const [doneResult, setDoneResult] = useState<AuthDonePayload | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const inTelegram = isInsideTelegram();
+
+  useEffect(() => {
+    if (stage !== 'qr') return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await apiFetch<QrStatusResponse>('/api/webapp/auth/qr/status');
+        if (!active) return;
+        setQrState(res);
+
+        if (res.state === 'password') {
+          setPasswordHint(res.hint ?? null);
+          setStage('password');
+          hapticNotify('warning');
+        } else if (res.state === 'done' && res.result) {
+          setDoneResult(res.result);
+          onAccessUpdate(res.result.access);
+          setStage('done');
+          hapticNotify('success');
+          if (res.result.notice) onNotice(res.result.notice);
+        } else if (res.state === 'error' && res.error) {
+          onError(res.error);
+        }
+      } catch (err) {
+        if (!active) return;
+        onError(err instanceof Error ? err.message : 'Ошибка проверки QR-сессии.');
+      }
+    };
+
+    const timer = window.setInterval(poll, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [stage, onAccessUpdate, onError, onNotice]);
+
+  const resetFlow = async (cancelServer = true) => {
+    if (cancelServer && inTelegram) {
+      try {
+        await apiFetch('/api/webapp/auth/cancel', { method: 'POST' });
+      } catch {
+        // Ignore cleanup failures
+      }
+    }
+    setStage('setup');
+    setCode('');
+    setPassword('');
+    setCodeInfo(null);
+    setPasswordHint(null);
+    setQrState(null);
+    setDoneResult(null);
+  };
+
+  const handleStartPhone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы выполнить авторизацию.');
+      return;
+    }
+    if (!phone.trim()) {
+      onError('Введите номер телефона в международном формате.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/send-code', {
+        method: 'POST',
+        body: JSON.stringify({ phone: phone.trim(), format, profile }),
+      });
+      hapticNotify('success');
+      if (res.stage === 'code') {
+        setCodeInfo({
+          phone: res.phone ?? phone.trim(),
+          profile: res.profile ?? profile,
+          codeType: res.code_type ?? 'Сообщение в Telegram',
+          hasNextType: Boolean(res.has_next_type),
+          isSms: Boolean(res.is_sms),
+        });
+        setStage('code');
+      }
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось отправить код.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResendSms = async () => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/resend-code', { method: 'POST' });
+      setCodeInfo({
+        phone: res.phone ?? codeInfo?.phone ?? phone,
+        profile: res.profile ?? codeInfo?.profile ?? profile,
+        codeType: res.code_type ?? 'SMS / повторный код',
+        hasNextType: Boolean(res.has_next_type),
+        isSms: Boolean(res.is_sms),
+      });
+      hapticNotify('success');
+      onNotice('Запрошен повторный способ доставки кода.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось запросить SMS.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSwitchApi = async (nextProfile: ApiProfile) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/switch-api', {
+        method: 'POST',
+        body: JSON.stringify({ profile: nextProfile }),
+      });
+      setProfile(nextProfile);
+      setCodeInfo({
+        phone: res.phone ?? codeInfo?.phone ?? phone,
+        profile: res.profile ?? nextProfile,
+        codeType: res.code_type ?? 'Новый профиль',
+        hasNextType: Boolean(res.has_next_type),
+        isSms: Boolean(res.is_sms),
+      });
+      hapticNotify('success');
+      onNotice(`Код переотправлен через клиент ${nextProfile}.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка переключения клиента API.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!code.trim()) {
+      onError('Введите код подтверждения.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/sign-in', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.trim() }),
+      });
+
+      if (res.stage === 'password') {
+        setPasswordHint(res.hint ?? null);
+        setStage('password');
+        hapticNotify('warning');
+      } else if (res.stage === 'done' && res.result) {
+        setDoneResult(res.result);
+        onAccessUpdate(res.result.access);
+        setStage('done');
+        hapticNotify('success');
+        if (res.result.notice) onNotice(res.result.notice);
+      }
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка проверки кода.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password) {
+      onError('Введите облачный пароль 2FA.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/sign-in', {
+        method: 'POST',
+        body: JSON.stringify({ password }),
+      });
+
+      if (res.stage === 'done' && res.result) {
+        setDoneResult(res.result);
+        onAccessUpdate(res.result.access);
+        setStage('done');
+        hapticNotify('success');
+        if (res.result.notice) onNotice(res.result.notice);
+      }
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Неверный облачный пароль.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartQr = async () => {
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы создать QR-сессию.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await apiFetch<QrStatusResponse>('/api/webapp/auth/qr/start', {
+        method: 'POST',
+        body: JSON.stringify({ format }),
+      });
+      setQrState(res);
+      setStage('qr');
+      hapticImpact('medium');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось сгенерировать QR-код.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight">
+            Генератор сессий
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-400">
+            Создание TData, пары .session + .json и строк StringSession
+          </p>
+        </div>
+
+        <div className="liquid-tile rounded-xl px-3 py-2 text-xs font-mono text-slate-300 flex items-center gap-2">
+          <Globe className={`h-3.5 w-3.5 ${proxy.configured && proxy.enabled ? 'text-sky-400' : 'text-slate-500'}`} />
+          <span>{proxy.configured && proxy.enabled ? proxy.masked_url : 'Прямое подключение'}</span>
+        </div>
+      </div>
+
+      {stage === 'setup' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-6 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-[0.08em] text-slate-400 font-medium">
+                1. Формат результата
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {FORMAT_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const selected = format === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setFormat(opt.id);
+                    }}
+                    className={`rounded-xl p-3.5 text-left transition min-h-[76px] flex flex-col justify-between ${
+                      selected ? 'liquid-tile-active' : 'liquid-tile'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <Icon className={`h-4 w-4 ${selected ? 'text-sky-400' : 'text-slate-400'}`} />
+                      <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-400">
+                        {selected ? 'Выбрано' : ''}
+                      </span>
+                    </div>
+                    <div className="mt-2">
+                      <div className="text-sm font-semibold text-white">{opt.title}</div>
+                      <div className="text-xs text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="lg:col-span-6 liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] uppercase tracking-[0.08em] text-slate-400 font-medium">
+                2. Авторизация аккаунта
+              </span>
+              <div className="inline-flex rounded-xl bg-black/50 p-1 border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setLoginMethod('phone');
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition ${
+                    loginMethod === 'phone'
+                      ? 'bg-white/12 text-white shadow-inner'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Phone className="h-3.5 w-3.5" />
+                  Телефон
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setLoginMethod('qr');
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition ${
+                    loginMethod === 'qr'
+                      ? 'bg-white/12 text-white shadow-inner'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  QR-код
+                </button>
+              </div>
+            </div>
+
+            {loginMethod === 'phone' ? (
+              <form onSubmit={handleStartPhone} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label className="block text-xs text-slate-300 font-medium" htmlFor="studio-phone">
+                    Номер телефона Telegram
+                  </label>
+                  <input
+                    id="studio-phone"
+                    type="tel"
+                    inputMode="tel"
+                    placeholder="+7 999 123 45 67"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    className="liquid-input w-full rounded-xl px-3.5 py-3 text-sm font-mono min-h-[46px]"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs text-slate-300 font-medium flex items-center gap-1.5">
+                    <Smartphone className="h-3.5 w-3.5 text-slate-400" />
+                    Профиль устройства (API)
+                  </div>
+                  <div className="grid grid-cols-4 gap-2">
+                    {API_PROFILES.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setProfile(p.id)}
+                        className={`rounded-xl py-2 px-2 text-xs font-medium whitespace-nowrap min-h-[40px] ${
+                          profile === p.id ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm inline-flex items-center justify-center gap-2 min-h-[46px] whitespace-nowrap"
+                >
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Phone className="h-4 w-4" />}
+                  Отправить код подтверждения
+                </button>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <div className="liquid-tile rounded-xl p-4 space-y-2 text-xs text-slate-300 leading-relaxed">
+                  <div className="font-medium text-white">Быстрый вход без ввода номера</div>
+                  <p>
+                    Сгенерируйте QR-код, затем откройте на телефоне{' '}
+                    <span className="text-slate-100">Настройки → Устройства → Подключить устройство</span> и
+                    отсканируйте экран.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleStartQr}
+                  disabled={busy}
+                  className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm inline-flex items-center justify-center gap-2 min-h-[46px] whitespace-nowrap"
+                >
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <QrCode className="h-4 w-4" />}
+                  Показать QR-код
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {stage === 'code' && codeInfo ? (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-6 max-w-xl mx-auto space-y-4">
+          <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white">Код подтверждения</h3>
+              <p className="text-xs text-slate-400 font-mono mt-0.5">
+                {codeInfo.phone} · {codeInfo.codeType} · API: {codeInfo.profile}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => resetFlow(true)}
+              className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Назад
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmitCode} className="space-y-3">
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="Введите 5-значный код (можно 12-345)"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="liquid-input w-full rounded-xl px-4 py-3 text-base font-mono tracking-[0.14em] text-center min-h-[48px]"
+            />
+            <button
+              type="submit"
+              disabled={busy}
+              className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm inline-flex items-center justify-center gap-2 min-h-[46px]"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+              Подтвердить код
+            </button>
+          </form>
+
+          <div className="pt-2 border-t border-white/[0.08] space-y-2.5">
+            {codeInfo.hasNextType ? (
+              <button
+                type="button"
+                onClick={handleResendSms}
+                disabled={busy}
+                className="liquid-btn-ghost w-full rounded-xl py-2.5 px-3 text-xs inline-flex items-center justify-center gap-2 min-h-[42px]"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-sky-400" />
+                {codeInfo.isSms ? 'Отправить код повторно' : 'Не приходит код — запросить по SMS'}
+              </button>
+            ) : null}
+
+            <div>
+              <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400 mb-2">
+                Сменить клиент API и переотправить
+              </div>
+              <div className="grid grid-cols-4 gap-2">
+                {API_PROFILES.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={busy || p.id === codeInfo.profile}
+                    onClick={() => handleSwitchApi(p.id)}
+                    className={`rounded-xl py-2 px-2 text-xs font-medium min-h-[40px] whitespace-nowrap ${
+                      p.id === codeInfo.profile ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {stage === 'qr' ? (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-6 max-w-md mx-auto space-y-4 text-center">
+          <div className="flex items-center justify-between border-b border-white/[0.08] pb-3 text-left">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white">Сканируйте QR-код</h3>
+              <p className="text-xs text-slate-400 font-mono mt-0.5 tabular-nums">
+                Попытка {qrState?.attempt ?? 1} из {qrState?.max_attempts ?? 5}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => resetFlow(true)}
+              className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Отмена
+            </button>
+          </div>
+
+          <div className="mx-auto w-60 h-60 rounded-2xl bg-white p-3 flex items-center justify-center shadow-2xl">
+            {qrState?.qr_image ? (
+              <img src={qrState.qr_image} alt="QR-код для входа в Telegram" className="w-full h-full object-contain" />
+            ) : (
+              <Loader2 className="h-8 w-8 animate-spin text-slate-800" />
+            )}
+          </div>
+
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Откройте Telegram на телефоне → Настройки → Устройства → Подключить устройство и наведите камеру.
+          </p>
+
+          <button
+            type="button"
+            onClick={handleStartQr}
+            disabled={busy}
+            className="liquid-btn-ghost w-full rounded-xl py-2.5 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[42px]"
+          >
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+            Обновить QR-код
+          </button>
+        </div>
+      ) : null}
+
+      {stage === 'password' ? (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-6 max-w-md mx-auto space-y-4">
+          <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                <Lock className="h-4 w-4 text-sky-400" />
+                Облачный пароль 2FA
+              </h3>
+              {passwordHint ? <p className="text-xs text-slate-400 mt-0.5">Подсказка: {passwordHint}</p> : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => resetFlow(true)}
+              className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px]"
+            >
+              Отмена
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmitPassword} className="space-y-3">
+            <input
+              type="password"
+              placeholder="Введите пароль 2FA"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="liquid-input w-full rounded-xl px-4 py-3 text-sm min-h-[46px]"
+            />
+            <button
+              type="submit"
+              disabled={busy}
+              className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm inline-flex items-center justify-center gap-2 min-h-[46px]"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+              Завершить вход и собрать файлы
+            </button>
+          </form>
+        </div>
+      ) : null}
+
+      {stage === 'done' && doneResult ? (
+        <div className="space-y-4">
+          <ArtifactOutputs
+            title={`Сессия создана: ${doneResult.phone_label}`}
+            subtitle={`Формат: ${doneResult.format.toUpperCase()}`}
+            artifacts={doneResult.artifacts}
+            strings={doneResult.strings}
+            onNotice={onNotice}
+            onError={onError}
+          />
+          <button
+            type="button"
+            onClick={() => resetFlow(false)}
+            className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
+          >
+            <RotateCcw className="h-4 w-4" />
+            Создать ещё одну сессию
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+// ============================================================================
+// TAB 2: CONVERTER
+// ============================================================================
+
+const DIRECTIONS: {
+  id: ConverterDirection;
+  title: string;
+  desc: string;
+  mode: 'session' | 'tdata';
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'session_to_tdata', title: '.session + .json → TData', desc: 'Сборка архива Telegram Desktop', mode: 'session', icon: FolderArchive },
+  { id: 'tdata_to_session', title: 'TData (.zip) → .session + .json', desc: 'Выгрузка аккаунтов с выбором нужных', mode: 'tdata', icon: FileCode2 },
+  { id: 'session_to_string', title: '.session + .json → StringSession', desc: 'Telethon и Pyrogram v2 из файла', mode: 'session', icon: KeyRound },
+  { id: 'tdata_to_string', title: 'TData (.zip) → StringSession', desc: 'Telethon и Pyrogram v2 из TData', mode: 'tdata', icon: ArrowRightLeft },
+];
+
+const ConverterTab: React.FC<{
+  onAccessUpdate: (access: AccessSummary) => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}> = ({ onAccessUpdate, onNotice, onError }) => {
+  const [direction, setDirection] = useState<ConverterDirection>('session_to_tdata');
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [allowNoJson, setAllowNoJson] = useState(false);
+
+  const [tdataJobId, setTdataJobId] = useState<string | null>(null);
+  const [tdataAccounts, setTdataAccounts] = useState<TdataAccountPreview[]>([]);
+  const [selectedIndices, setSelectedIndices] = useState<number[]>([]);
+
+  const [results, setResults] = useState<ConverterAccountResult[] | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inTelegram = isInsideTelegram();
+
+  const currentDir = DIRECTIONS.find((d) => d.id === direction) ?? DIRECTIONS[0];
+
+  const clearJob = () => {
+    setSelectedFiles([]);
+    setTdataJobId(null);
+    setTdataAccounts([]);
+    setSelectedIndices([]);
+    setResults(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleSelectDirection = (next: ConverterDirection) => {
+    hapticImpact('light');
+    setDirection(next);
+    clearJob();
+  };
+
+  const handleFilesPick = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setSelectedFiles(Array.from(files));
+    setTdataJobId(null);
+    setTdataAccounts([]);
+    setSelectedIndices([]);
+    setResults(null);
+  };
+
+  const handleConvertSession = async () => {
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы запускать конвертацию.');
+      return;
+    }
+    if (selectedFiles.length === 0) {
+      onError('Выберите файл .session (и при наличии .json) или .zip архив.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const form = new FormData();
+      form.append('direction', direction);
+      form.append('allow_no_json', allowNoJson ? '1' : '0');
+      for (const f of selectedFiles) {
+        form.append('files', f, f.name);
+      }
+
+      const res = await apiFetch<ConverterRunResponse>('/api/webapp/convert/session', {
+        method: 'POST',
+        body: form,
+      });
+
+      setResults(res.results);
+      onAccessUpdate(res.access);
+      hapticNotify('success');
+      if (res.notice) onNotice(res.notice);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка конвертации .session.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInspectOrRunTdata = async () => {
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы запускать конвертацию.');
+      return;
+    }
+    if (selectedFiles.length === 0) {
+      onError('Выберите .zip архив с папкой tdata.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const form = new FormData();
+      form.append('file', selectedFiles[0], selectedFiles[0].name);
+
+      const inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
+        method: 'POST',
+        body: form,
+      });
+
+      if (inspected.accounts.length === 1) {
+        const runRes = await apiFetch<ConverterRunResponse>('/api/webapp/convert/tdata/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            job_id: inspected.job_id,
+            direction,
+            indices: [inspected.accounts[0].index],
+          }),
+        });
+        setResults(runRes.results);
+        onAccessUpdate(runRes.access);
+        hapticNotify('success');
+        if (runRes.notice) onNotice(runRes.notice);
+      } else {
+        setTdataJobId(inspected.job_id);
+        setTdataAccounts(inspected.accounts);
+        setSelectedIndices(inspected.accounts.map((a) => a.index));
+        hapticImpact('medium');
+      }
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось разобрать архив TData.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunSelectedTdata = async (indicesToRun: number[]) => {
+    if (!tdataJobId || indicesToRun.length === 0) {
+      onError('Выберите хотя бы один аккаунт для конвертации.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await apiFetch<ConverterRunResponse>('/api/webapp/convert/tdata/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          job_id: tdataJobId,
+          direction,
+          indices: indicesToRun,
+        }),
+      });
+      setResults(res.results);
+      onAccessUpdate(res.access);
+      hapticNotify('success');
+      if (res.notice) onNotice(res.notice);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка конвертации TData.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleIndex = (idx: number) => {
+    setSelectedIndices((prev) =>
+      prev.includes(idx) ? prev.filter((item) => item !== idx) : [...prev, idx]
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight">
+          Конвертер форматов
+        </h2>
+        <p className="text-xs sm:text-sm text-slate-400">
+          Преобразование между TData, .session + .json и StringSession с выбором аккаунтов
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        {DIRECTIONS.map((item) => {
+          const Icon = item.icon;
+          const active = item.id === direction;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => handleSelectDirection(item.id)}
+              className={`rounded-2xl p-3.5 text-left transition min-h-[82px] flex flex-col justify-between ${
+                active ? 'liquid-tile-active' : 'liquid-tile'
+              }`}
+            >
+              <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+              <div className="mt-2">
+                <div className="text-sm font-semibold text-white">{item.title}</div>
+                <div className="text-xs text-slate-400 mt-0.5 leading-snug">{item.desc}</div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {results ? (
+        <div className="space-y-4">
+          {results.map((item, idx) => (
+            <ArtifactOutputs
+              key={`${item.label}-${idx}`}
+              title={`Аккаунт: ${item.label}`}
+              subtitle={currentDir.title}
+              artifacts={item.artifacts}
+              strings={item.strings ?? null}
+              onNotice={onNotice}
+              onError={onError}
+            />
+          ))}
+          <button
+            type="button"
+            onClick={clearJob}
+            className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
+          >
+            <RotateCcw className="h-4 w-4" />
+            Новая конвертация
+          </button>
+        </div>
+      ) : tdataAccounts.length > 1 && tdataJobId ? (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white">
+                Найдено аккаунтов: {tdataAccounts.length}
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Отметьте нужные аккаунты из архива для конвертации
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={clearJob}
+              className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs min-h-[40px]"
+            >
+              Сбросить
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {tdataAccounts.map((acc) => {
+              const checked = selectedIndices.includes(acc.index);
+              return (
+                <button
+                  key={acc.index}
+                  type="button"
+                  onClick={() => toggleIndex(acc.index)}
+                  className={`rounded-xl px-3.5 py-3 text-left flex items-center gap-3 min-h-[48px] ${
+                    checked ? 'liquid-tile-active' : 'liquid-tile'
+                  }`}
+                >
+                  {checked ? (
+                    <CheckSquare className="h-4 w-4 text-sky-400 shrink-0" />
+                  ) : (
+                    <Square className="h-4 w-4 text-slate-500 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-white truncate">{acc.label}</div>
+                    {acc.user_id ? (
+                      <div className="text-xs text-slate-400 font-mono tabular-nums">ID: {acc.user_id}</div>
+                    ) : null}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={busy || selectedIndices.length === 0}
+              onClick={() => handleRunSelectedTdata(selectedIndices)}
+              className="liquid-btn-primary rounded-xl px-4 py-3 text-sm inline-flex items-center gap-2 min-h-[46px]"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
+              Конвертировать выбранные ({selectedIndices.length})
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleRunSelectedTdata(tdataAccounts.map((a) => a.index))}
+              className="liquid-btn-ghost rounded-xl px-4 py-3 text-sm min-h-[46px]"
+            >
+              Выбрать и конвертировать все
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple={currentDir.mode === 'session'}
+            accept={currentDir.mode === 'session' ? '.session,.json,.zip' : '.zip'}
+            onChange={(e) => handleFilesPick(e.target.files)}
+            className="hidden"
+            id="converter-file-input"
+          />
+
+          <label
+            htmlFor="converter-file-input"
+            className="liquid-tile rounded-2xl border-dashed border-white/20 p-6 flex flex-col items-center justify-center text-center cursor-pointer min-h-[156px]"
+          >
+            <Upload className="h-7 w-7 text-sky-400 mb-2.5" />
+            <div className="text-sm font-medium text-white">
+              {currentDir.mode === 'session'
+                ? 'Загрузите .session и .json (или .zip архив)'
+                : 'Загрузите .zip архив с папкой tdata'}
+            </div>
+            <div className="text-xs text-slate-400 mt-1">
+              {currentDir.mode === 'session'
+                ? 'Поддерживается выбор нескольких файлов сразу или пакета внутри .zip'
+                : 'Архив будет проверен на наличие аккаунтов перед запуском'}
+            </div>
+          </label>
+
+          {selectedFiles.length > 0 ? (
+            <div className="space-y-2">
+              {selectedFiles.map((f) => (
+                <div
+                  key={`${f.name}-${f.size}`}
+                  className="liquid-tile rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs font-mono"
+                >
+                  <span className="text-slate-200 truncate">{f.name}</span>
+                  <span className="text-slate-400 tabular-nums shrink-0 ml-3">{formatBytes(f.size)}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {currentDir.mode === 'session' ? (
+            <button
+              type="button"
+              onClick={() => setAllowNoJson((v) => !v)}
+              className="liquid-tile rounded-xl px-3.5 py-2.5 w-full sm:w-auto inline-flex items-center gap-2.5 text-xs text-slate-200 min-h-[42px]"
+            >
+              {allowNoJson ? (
+                <CheckSquare className="h-4 w-4 text-sky-400" />
+              ) : (
+                <Square className="h-4 w-4 text-slate-500" />
+              )}
+              Конвертировать без файла .json (стандартные параметры Desktop API)
+            </button>
+          ) : null}
+
+          <div className="pt-1">
+            <button
+              type="button"
+              disabled={busy || selectedFiles.length === 0}
+              onClick={currentDir.mode === 'session' ? handleConvertSession : handleInspectOrRunTdata}
+              className="liquid-btn-primary w-full sm:w-auto rounded-xl px-5 py-3 text-sm inline-flex items-center justify-center gap-2 min-h-[46px] whitespace-nowrap"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
+              {currentDir.mode === 'session' ? 'Запустить конвертацию' : 'Проверить и конвертировать'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ============================================================================
+// TAB 3: SETTINGS & SUPPORT
+// ============================================================================
+
+const SettingsSupportTab: React.FC<{
+  proxy: ProxySummary;
+  allowProxySection?: boolean;
+  adminContact: string;
+  onProxyUpdate: (proxy: ProxySummary) => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}> = ({ proxy, allowProxySection = true, adminContact, onProxyUpdate, onNotice, onError }) => {
+  const [proxyInput, setProxyInput] = useState('');
+  const [proxyBusy, setProxyBusy] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
+
+  const [ticket, setTicket] = useState<SupportTicket | null>(null);
+  const [ticketLoading, setTicketLoading] = useState(false);
+  const [messageText, setMessageText] = useState('');
+  const [attachment, setAttachment] = useState<File | null>(null);
+  const [supportBusy, setSupportBusy] = useState(false);
+
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const inTelegram = isInsideTelegram();
+
+  const loadTicket = useCallback(async () => {
+    if (!inTelegram) return;
+    setTicketLoading(true);
+    try {
+      const res = await apiFetch<SupportTicketResponse>('/api/webapp/support/ticket');
+      setTicket(res.ticket);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Не удалось загрузить тикет.');
+    } finally {
+      setTicketLoading(false);
+    }
+  }, [inTelegram, onError]);
+
+  useEffect(() => {
+    void loadTicket();
+  }, [loadTicket]);
+
+  const handleSaveProxy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы сохранить прокси.');
+      return;
+    }
+    if (!proxyInput.trim()) {
+      onError('Укажите строку прокси.');
+      return;
+    }
+
+    setProxyBusy(true);
+    setTestResult(null);
+    try {
+      const res = await apiFetch<{ proxy: ProxySummary; test: { ok: boolean; detail: string } }>(
+        '/api/webapp/proxy/set',
+        { method: 'POST', body: JSON.stringify({ raw: proxyInput.trim() }) }
+      );
+      onProxyUpdate(res.proxy);
+      setTestResult(res.test);
+      setProxyInput('');
+      hapticNotify(res.test.ok ? 'success' : 'warning');
+      onNotice(res.test.ok ? 'Прокси сохранён и проверен.' : 'Прокси сохранён, но тест не прошёл.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Неверный формат прокси.');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleToggleProxy = async () => {
+    setProxyBusy(true);
+    try {
+      const res = await apiFetch<{ proxy: ProxySummary }>('/api/webapp/proxy/toggle', { method: 'POST' });
+      onProxyUpdate(res.proxy);
+      hapticImpact('light');
+      onNotice(res.proxy.enabled ? 'Персональный прокси включён.' : 'Персональный прокси поставлен на паузу.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось переключить прокси.');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleTestProxy = async () => {
+    setProxyBusy(true);
+    setTestResult(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; detail: string }>('/api/webapp/proxy/test', { method: 'POST' });
+      setTestResult(res);
+      hapticNotify(res.ok ? 'success' : 'error');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось проверить прокси.');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleDeleteProxy = async () => {
+    setProxyBusy(true);
+    setTestResult(null);
+    try {
+      const res = await apiFetch<{ proxy: ProxySummary }>('/api/webapp/proxy/delete', { method: 'POST' });
+      onProxyUpdate(res.proxy);
+      hapticImpact('medium');
+      onNotice('Персональный прокси удалён.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить прокси.');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleSendSupport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы написать в поддержку.');
+      return;
+    }
+    if (!messageText.trim() && !attachment) {
+      onError('Введите сообщение или прикрепите файл.');
+      return;
+    }
+
+    setSupportBusy(true);
+    try {
+      const form = new FormData();
+      form.append('text', messageText.trim());
+      if (attachment) form.append('file', attachment, attachment.name);
+
+      const res = await apiFetch<SupportTicketResponse>('/api/webapp/support/send', {
+        method: 'POST',
+        body: form,
+      });
+      setTicket(res.ticket);
+      setMessageText('');
+      setAttachment(null);
+      if (fileRef.current) fileRef.current.value = '';
+      hapticNotify('success');
+      onNotice('Сообщение отправлено администратору.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось отправить обращение.');
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  const handleCloseTicket = async () => {
+    if (!ticket) return;
+    setSupportBusy(true);
+    try {
+      await apiFetch('/api/webapp/support/close', {
+        method: 'POST',
+        body: JSON.stringify({ ticket_id: ticket.ticket_id }),
+      });
+      setTicket(null);
+      hapticImpact('medium');
+      onNotice(`Тикет #${ticket.ticket_id} закрыт.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось закрыть тикет.');
+    } finally {
+      setSupportBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight">
+          Прокси и поддержка
+        </h2>
+        <p className="text-xs sm:text-sm text-slate-400">
+          Персональный сетевой маршрут для авторизаций и прямой диалог с поддержкой
+        </p>
+      </div>
+
+      <div className={`grid grid-cols-1 ${allowProxySection ? 'lg:grid-cols-12' : ''} gap-4`}>
+        {allowProxySection ? (
+          <div className="lg:col-span-5 liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4 text-sky-400" />
+                <h3 className="font-display text-base font-semibold text-white">Персональный прокси</h3>
+              </div>
+              <span className="font-mono text-xs text-slate-400">
+                {proxy.configured ? (proxy.enabled ? 'Включён' : 'Пауза') : 'Не задан'}
+              </span>
+            </div>
+
+            {proxy.configured ? (
+              <div className="liquid-tile rounded-xl p-3.5 space-y-3">
+                <div className="space-y-1">
+                  <div className="text-[11px] uppercase tracking-[0.08em] text-slate-500">Текущий адрес</div>
+                  <div className="font-mono text-xs text-slate-100 break-all">{proxy.masked_url}</div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    disabled={proxyBusy}
+                    onClick={handleToggleProxy}
+                    className="liquid-btn-ghost rounded-xl py-2 px-2 text-xs inline-flex items-center justify-center gap-1.5 min-h-[40px] whitespace-nowrap"
+                  >
+                    <Power className={`h-3.5 w-3.5 ${proxy.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
+                    {proxy.enabled ? 'Пауза' : 'Вкл.'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={proxyBusy}
+                    onClick={handleTestProxy}
+                    className="liquid-btn-ghost rounded-xl py-2 px-2 text-xs inline-flex items-center justify-center gap-1.5 min-h-[40px] whitespace-nowrap"
+                  >
+                    {proxyBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5 text-sky-400" />}
+                    Тест IP
+                  </button>
+                  <button
+                    type="button"
+                    disabled={proxyBusy}
+                    onClick={handleDeleteProxy}
+                    className="liquid-btn-ghost rounded-xl py-2 px-2 text-xs inline-flex items-center justify-center gap-1.5 text-rose-300 min-h-[40px] whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Удалить
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {testResult ? (
+              <div
+                className={`rounded-xl px-3.5 py-2.5 text-xs border flex items-start gap-2 ${
+                  testResult.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                {testResult.ok ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-400" />
+                ) : (
+                  <XCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
+                )}
+                <span className="font-mono break-all">{testResult.detail}</span>
+              </div>
+            ) : null}
+
+            <form onSubmit={handleSaveProxy} className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="block text-xs text-slate-300 font-medium" htmlFor="proxy-raw-input">
+                  {proxy.configured ? 'Заменить прокси' : 'Добавить прокси'}
+                </label>
+                <input
+                  id="proxy-raw-input"
+                  type="text"
+                  placeholder="socks5://user:pass@ip:port или ip:port:user:pass"
+                  value={proxyInput}
+                  onChange={(e) => setProxyInput(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[44px]"
+                />
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Поддержка SOCKS5, SOCKS4 и HTTP. Форматы: <span className="font-mono">socks5://user:pass@host:port</span>{' '}
+                  или <span className="font-mono">host:port:user:pass</span>.
+                </p>
+              </div>
+              <button
+                type="submit"
+                disabled={proxyBusy || !proxyInput.trim()}
+                className="liquid-btn-primary w-full rounded-xl py-2.5 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[44px]"
+              >
+                {proxyBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Globe className="h-3.5 w-3.5" />}
+                Сохранить и проверить IP
+              </button>
+            </form>
+          </div>
+        ) : null}
+
+        <div
+          className={`${
+            allowProxySection ? 'lg:col-span-7' : ''
+          } liquid-glass rounded-2xl p-4 sm:p-5 flex flex-col justify-between space-y-4`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <MessageSquare className="h-4 w-4 text-sky-400" />
+                <h3 className="font-display text-base font-semibold text-white">
+                  {ticket ? `Тикет #${ticket.ticket_id}` : 'Обращение в поддержку'}
+                </h3>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5 font-mono">Контакт: {adminContact}</p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={loadTicket}
+                disabled={ticketLoading}
+                className="liquid-btn-ghost rounded-xl p-2 text-xs min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
+                aria-label="Обновить переписку"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${ticketLoading ? 'animate-spin' : ''}`} />
+              </button>
+              {ticket ? (
+                <button
+                  type="button"
+                  onClick={handleCloseTicket}
+                  disabled={supportBusy}
+                  className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs text-rose-300 min-h-[40px] whitespace-nowrap"
+                >
+                  Закрыть тикет
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
+            {ticket && ticket.messages.length > 0 ? (
+              ticket.messages.map((msg, idx) => {
+                const isAdmin = msg.sender === 'admin';
+                return (
+                  <div
+                    key={`${msg.ts}-${idx}`}
+                    className={`rounded-xl px-3.5 py-2.5 text-sm ${
+                      isAdmin ? 'liquid-tile-active ml-0 mr-6' : 'liquid-tile ml-6 mr-0'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-[11px] uppercase tracking-[0.08em] font-medium text-slate-400">
+                        {isAdmin ? 'Поддержка' : 'Вы'}
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        {formatDateTimeRu(msg.ts)}
+                      </span>
+                    </div>
+                    <div className="text-slate-100 whitespace-pre-wrap break-words text-xs sm:text-sm">
+                      {msg.text}
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="liquid-tile rounded-xl p-4 text-xs text-slate-400 text-center">
+                Опишите ваш вопрос или проблему ниже — сообщение сразу поступит администратору.
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleSendSupport} className="space-y-2.5 pt-2 border-t border-white/[0.08]">
+            <textarea
+              rows={3}
+              placeholder="Напишите сообщение в поддержку..."
+              value={messageText}
+              onChange={(e) => setMessageText(e.target.value)}
+              className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm resize-none"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  id="support-file-input"
+                  className="hidden"
+                  onChange={(e) => setAttachment(e.target.files?.[0] ?? null)}
+                />
+                <label
+                  htmlFor="support-file-input"
+                  className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer min-h-[42px] whitespace-nowrap"
+                >
+                  <Paperclip className="h-3.5 w-3.5 text-slate-300" />
+                  {attachment ? attachment.name : 'Прикрепить файл'}
+                </label>
+                {attachment ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAttachment(null);
+                      if (fileRef.current) fileRef.current.value = '';
+                    }}
+                    className="text-xs text-slate-400 hover:text-white px-2"
+                  >
+                    Сбросить
+                  </button>
+                ) : null}
+              </div>
+
+              <button
+                type="submit"
+                disabled={supportBusy || (!messageText.trim() && !attachment)}
+                className="liquid-btn-primary rounded-xl px-4 py-2.5 text-xs inline-flex items-center gap-1.5 min-h-[42px] whitespace-nowrap"
+              >
+                {supportBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                Отправить
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================================
+// TAB 4: ADMIN PANEL (OWNER_ID ONLY)
+// ============================================================================
+
+type AdminSection = 'licenses' | 'tickets' | 'database';
+
+const AdminTab: React.FC<{
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}> = ({ onNotice, onError }) => {
+  const [section, setSection] = useState<AdminSection>('licenses');
+  const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [subTarget, setSubTarget] = useState('');
+  const [subDuration, setSubDuration] = useState('1m');
+  const [quotaTarget, setQuotaTarget] = useState('');
+  const [quotaAmount, setQuotaAmount] = useState('5');
+  const [quotaDuration, setQuotaDuration] = useState('');
+  const [licenseBusy, setLicenseBusy] = useState(false);
+
+  const [ticketFilter, setTicketFilter] = useState<'open' | 'closed'>('open');
+  const [selectedTicketId, setSelectedTicketId] = useState<number | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [replyFile, setReplyFile] = useState<File | null>(null);
+  const [ticketBusy, setTicketBusy] = useState(false);
+  const replyFileRef = useRef<HTMLInputElement | null>(null);
+
+  const [dbZipFile, setDbZipFile] = useState<File | null>(null);
+  const [dbBusy, setDbBusy] = useState(false);
+  const dbInputRef = useRef<HTMLInputElement | null>(null);
+
+  const inTelegram = isInsideTelegram();
+
+  const loadOverview = useCallback(async () => {
+    if (!inTelegram) return;
+    setLoading(true);
+    try {
+      const data = await apiFetch<AdminOverviewResponse>('/api/webapp/admin/overview');
+      setOverview(data);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Не удалось загрузить админ-панель.');
+    } finally {
+      setLoading(false);
+    }
+  }, [inTelegram, onError]);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  const handleGrantSubscription = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!subTarget.trim() || !subDuration.trim()) {
+      onError('Укажите ID/@username и срок подписки.');
+      return;
+    }
+    setLicenseBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/webapp/admin/license/add', {
+        method: 'POST',
+        body: JSON.stringify({ target: subTarget.trim(), duration: subDuration.trim() }),
+      });
+      hapticNotify('success');
+      onNotice(res.message);
+      setSubTarget('');
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка выдачи подписки.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const handleGrantQuota = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const count = Number.parseInt(quotaAmount, 10);
+    if (!quotaTarget.trim() || !Number.isFinite(count) || count <= 0) {
+      onError('Укажите ID/@username и положительное количество конвертаций.');
+      return;
+    }
+    setLicenseBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/webapp/admin/license/amount', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: quotaTarget.trim(),
+          amount: count,
+          duration: quotaDuration.trim() || null,
+        }),
+      });
+      hapticNotify('success');
+      onNotice(res.message);
+      setQuotaTarget('');
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка выдачи квоты.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const handleDeleteLicense = async (item: AdminLicenseItem) => {
+    const target = item.user_id != null ? String(item.user_id) : item.username ? `@${item.username}` : '';
+    if (!target) return;
+    setLicenseBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/license/delete', {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      });
+      hapticImpact('medium');
+      onNotice(`Лицензия ${item.label} удалена.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить лицензию.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const handleCleanExpired = async () => {
+    setLicenseBusy(true);
+    try {
+      const res = await apiFetch<{ removed: number }>('/api/webapp/admin/license/clean', { method: 'POST' });
+      hapticNotify('success');
+      onNotice(`Удалено неактивных записей: ${res.removed}.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось очистить список.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const filteredLicenses = (overview?.licenses ?? []).filter((rec) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      rec.label.toLowerCase().includes(q) ||
+      String(rec.user_id ?? '').includes(q) ||
+      (rec.username ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const filteredTickets: SupportTicket[] = (overview?.tickets ?? []).filter(
+    (t) => t.status === ticketFilter
+  );
+
+  const activeTicket: SupportTicket | null =
+    (overview?.tickets ?? []).find((t) => t.ticket_id === selectedTicketId) ??
+    filteredTickets[0] ??
+    null;
+
+  const handleReplyTicket = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTicket) return;
+    if (!replyText.trim() && !replyFile) {
+      onError('Введите текст ответа или выберите файл.');
+      return;
+    }
+
+    setTicketBusy(true);
+    try {
+      const form = new FormData();
+      form.append('ticket_id', String(activeTicket.ticket_id));
+      form.append('text', replyText.trim());
+      if (replyFile) form.append('file', replyFile, replyFile.name);
+
+      await apiFetch('/api/webapp/admin/tickets/reply', { method: 'POST', body: form });
+      setReplyText('');
+      setReplyFile(null);
+      if (replyFileRef.current) replyFileRef.current.value = '';
+      hapticNotify('success');
+      onNotice(`Ответ по Тикету #${activeTicket.ticket_id} отправлен.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось отправить ответ.');
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
+  const handleToggleTicketStatus = async (ticket: SupportTicket) => {
+    setTicketBusy(true);
+    const endpoint =
+      ticket.status === 'open' ? '/api/webapp/admin/tickets/close' : '/api/webapp/admin/tickets/reopen';
+    try {
+      await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({ ticket_id: ticket.ticket_id }) });
+      hapticImpact('medium');
+      onNotice(
+        ticket.status === 'open'
+          ? `Тикет #${ticket.ticket_id} закрыт.`
+          : `Тикет #${ticket.ticket_id} открыт повторно.`
+      );
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось обновить статус тикета.');
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
+  const handleDownloadDb = async () => {
+    setDbBusy(true);
+    try {
+      await downloadAuthenticatedFile('/api/webapp/admin/db/download', 'bot_database_backup.zip');
+      hapticNotify('success');
+      onNotice('Резервная копия базы данных скачана.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось скачать базу.');
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  const handleRestoreDb = async () => {
+    if (!dbZipFile) {
+      onError('Выберите .zip архив базы данных.');
+      return;
+    }
+    setDbBusy(true);
+    try {
+      const form = new FormData();
+      form.append('file', dbZipFile, dbZipFile.name);
+      const res = await apiFetch<{
+        licenses_count: number;
+        tickets_count: number;
+        proxies_count: number;
+      }>('/api/webapp/admin/db/restore', { method: 'POST', body: form });
+      setDbZipFile(null);
+      if (dbInputRef.current) dbInputRef.current.value = '';
+      hapticNotify('success');
+      onNotice(
+        `База восстановлена: лицензий ${res.licenses_count}, тикетов ${res.tickets_count}, прокси ${res.proxies_count}.`
+      );
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка восстановления базы.');
+    } finally {
+      setDbBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight flex items-center gap-2">
+            <Shield className="h-5 w-5 text-sky-400" />
+            Панель владельца
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-400">
+            Управление лицензиями, квотами, тикетами поддержки и резервными копиями БД
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={loadOverview}
+          disabled={loading}
+          className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs inline-flex items-center gap-1.5 min-h-[42px]"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Обновить
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        <div className="liquid-glass rounded-2xl p-3.5">
+          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Лицензий</div>
+          <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
+            {overview?.stats.total_licenses ?? 0}
+          </div>
+          <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
+            Активных: {overview?.stats.active_licenses ?? 0}
+          </div>
+        </div>
+        <div className="liquid-glass rounded-2xl p-3.5">
+          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Конвертаций</div>
+          <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
+            {overview?.stats.total_conversions ?? 0}
+          </div>
+          <div className="text-xs text-slate-500 font-mono mt-0.5">За всё время</div>
+        </div>
+        <div className="liquid-glass rounded-2xl p-3.5">
+          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Открыто тикетов</div>
+          <div className="font-display text-xl font-semibold text-sky-400 mt-1 tabular-nums">
+            {overview?.stats.open_tickets ?? 0}
+          </div>
+          <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
+            Закрыто: {overview?.stats.closed_tickets ?? 0}
+          </div>
+        </div>
+        <div className="liquid-glass rounded-2xl p-3.5">
+          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Прокси юзеров</div>
+          <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
+            {overview?.stats.proxies_count ?? 0}
+          </div>
+          <div className="text-xs text-slate-500 font-mono mt-0.5">Сохранено</div>
+        </div>
+        <div className="liquid-glass rounded-2xl p-3.5 col-span-2 sm:col-span-1 flex items-center gap-2">
+          <div className="grid grid-cols-3 gap-1 w-full">
+            {(
+              [
+                { id: 'licenses', label: 'Доступ', icon: KeyRound },
+                { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
+                { id: 'database', label: 'БД', icon: Database },
+              ] as const
+            ).map((s) => {
+              const Icon = s.icon;
+              const active = section === s.id;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSection(s.id);
+                  }}
+                  className={`rounded-xl py-2 px-1.5 text-[11px] font-medium flex flex-col items-center justify-center gap-1 min-h-[48px] ${
+                    active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {s.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {section === 'licenses' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-5 space-y-4">
+            <form onSubmit={handleGrantSubscription} className="liquid-glass rounded-2xl p-4 space-y-3">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <Plus className="h-4 w-4 text-sky-400" />
+                Выдать или продлить подписку
+              </div>
+              <input
+                type="text"
+                placeholder="ID или @username"
+                value={subTarget}
+                onChange={(e) => setSubTarget(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+              />
+              <div className="grid grid-cols-4 gap-1.5">
+                {['7d', '14d', '1m', '3m'].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setSubDuration(d)}
+                    className={`rounded-lg py-1.5 text-xs font-mono ${
+                      subDuration === d ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                    }`}
+                  >
+                    {d}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                placeholder="Свой срок: 12h, 14d, 1m, 1y"
+                value={subDuration}
+                onChange={(e) => setSubDuration(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+              />
+              <button
+                type="submit"
+                disabled={licenseBusy}
+                className="liquid-btn-primary w-full rounded-xl py-2.5 text-xs min-h-[42px]"
+              >
+                Выдать безлимит
+              </button>
+            </form>
+
+            <form onSubmit={handleGrantQuota} className="liquid-glass rounded-2xl p-4 space-y-3">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-sky-400" />
+                Выдать лимит конвертаций
+              </div>
+              <input
+                type="text"
+                placeholder="ID или @username"
+                value={quotaTarget}
+                onChange={(e) => setQuotaTarget(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Кол-во (шт.)"
+                  value={quotaAmount}
+                  onChange={(e) => setQuotaAmount(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+                />
+                <input
+                  type="text"
+                  placeholder="Срок (напр. 2h) или пусто"
+                  value={quotaDuration}
+                  onChange={(e) => setQuotaDuration(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={licenseBusy}
+                className="liquid-btn-ghost w-full rounded-xl py-2.5 text-xs min-h-[42px]"
+              >
+                Начислить конвертации
+              </button>
+            </form>
+          </div>
+
+          <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="h-3.5 w-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Поиск по ID или @username..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="liquid-input w-full rounded-xl pl-8 pr-3 py-2 text-xs min-h-[40px]"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={licenseBusy}
+                onClick={handleCleanExpired}
+                className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs text-amber-300 min-h-[40px] whitespace-nowrap"
+              >
+                Очистить истекшие
+              </button>
+            </div>
+
+            <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
+              {filteredLicenses.length === 0 ? (
+                <div className="liquid-tile rounded-xl p-6 text-center text-xs text-slate-400">
+                  Список лицензий пуст.
+                </div>
+              ) : (
+                filteredLicenses.map((item, idx) => (
+                  <div
+                    key={`${item.user_id ?? item.username ?? idx}`}
+                    className="liquid-tile rounded-xl p-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-mono ${item.is_active ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {item.is_active ? 'АКТИВНА' : 'ИСТЕКЛА'}
+                        </span>
+                        <span className="text-sm font-medium text-white font-mono truncate">{item.label}</span>
+                      </div>
+                      <div className="text-xs text-slate-400 font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
+                        {item.sub_active ? (
+                          <span>Подписка: {formatRemainingShort(item.sub_remaining_seconds)}</span>
+                        ) : null}
+                        {item.quota_active ? (
+                          <span>
+                            Квота: {item.quota_remaining} шт.
+                            {item.quota_remaining_seconds != null
+                              ? ` (${formatRemainingShort(item.quota_remaining_seconds)})`
+                              : ' (бессрочно)'}
+                          </span>
+                        ) : null}
+                        <span>Конвертаций: {item.converted_count}</span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={licenseBusy}
+                      onClick={() => handleDeleteLicense(item)}
+                      className="liquid-btn-ghost rounded-xl p-2 text-rose-300 shrink-0 min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
+                      aria-label={`Удалить ${item.label}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {section === 'tickets' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-5 liquid-glass rounded-2xl p-4 space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setTicketFilter('open')}
+                className={`rounded-xl py-2 text-xs font-medium min-h-[40px] ${
+                  ticketFilter === 'open' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                }`}
+              >
+                Открытые ({overview?.stats.open_tickets ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTicketFilter('closed')}
+                className={`rounded-xl py-2 text-xs font-medium min-h-[40px] ${
+                  ticketFilter === 'closed' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                }`}
+              >
+                Закрытые ({overview?.stats.closed_tickets ?? 0})
+              </button>
+            </div>
+
+            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              {filteredTickets.length === 0 ? (
+                <div className="liquid-tile rounded-xl p-6 text-center text-xs text-slate-400">
+                  В этой категории тикетов нет.
+                </div>
+              ) : (
+                filteredTickets.map((t) => {
+                  const selected = activeTicket?.ticket_id === t.ticket_id;
+                  return (
+                    <button
+                      key={t.ticket_id}
+                      type="button"
+                      onClick={() => setSelectedTicketId(t.ticket_id)}
+                      className={`w-full rounded-xl p-3 text-left space-y-1 ${
+                        selected ? 'liquid-tile-active' : 'liquid-tile'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs font-mono">
+                        <span className="text-white font-semibold">Тикет #{t.ticket_id}</span>
+                        <span className="text-slate-400 tabular-nums">{formatDateTimeRu(t.updated_at)}</span>
+                      </div>
+                      <div className="text-xs text-slate-300 truncate">
+                        {t.full_name} {t.username ? `(@${t.username})` : ''} · ID {t.user_id}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 space-y-3">
+            {activeTicket ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Тикет #{activeTicket.ticket_id} · {activeTicket.full_name}
+                    </div>
+                    <div className="text-xs text-slate-400 font-mono">
+                      ID {activeTicket.user_id} {activeTicket.username ? `· @${activeTicket.username}` : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={ticketBusy}
+                    onClick={() => handleToggleTicketStatus(activeTicket)}
+                    className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs min-h-[40px]"
+                  >
+                    {activeTicket.status === 'open' ? 'Закрыть тикет' : 'Открыть снова'}
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+                  {activeTicket.messages.map((m, idx) => (
+                    <div
+                      key={`${m.ts}-${idx}`}
+                      className={`rounded-xl px-3.5 py-2.5 text-xs ${
+                        m.sender === 'admin' ? 'liquid-tile-active ml-6 mr-0' : 'liquid-tile ml-0 mr-6'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[10px] uppercase tracking-[0.08em] text-slate-400 mb-1">
+                        <span>{m.sender === 'admin' ? 'Админ' : 'Пользователь'}</span>
+                        <span className="font-mono tabular-nums">{formatDateTimeRu(m.ts)}</span>
+                      </div>
+                      <div className="text-slate-100 whitespace-pre-wrap break-words">{m.text}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <form onSubmit={handleReplyTicket} className="space-y-2.5 pt-2 border-t border-white/[0.08]">
+                  <textarea
+                    rows={3}
+                    placeholder="Введите ответ пользователю..."
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm resize-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <input
+                      ref={replyFileRef}
+                      type="file"
+                      id="admin-reply-file"
+                      className="hidden"
+                      onChange={(e) => setReplyFile(e.target.files?.[0] ?? null)}
+                    />
+                    <label
+                      htmlFor="admin-reply-file"
+                      className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer min-h-[40px]"
+                    >
+                      <Paperclip className="h-3.5 w-3.5" />
+                      {replyFile ? replyFile.name : 'Файл'}
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={ticketBusy || (!replyText.trim() && !replyFile)}
+                      className="liquid-btn-primary rounded-xl px-4 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px]"
+                    >
+                      {ticketBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                      Отправить ответ
+                    </button>
+                  </div>
+                </form>
+              </>
+            ) : (
+              <div className="text-xs text-slate-400 py-12 text-center">
+                Выберите тикет слева, чтобы просмотреть переписку и ответить пользователю.
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {section === 'database' ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="liquid-glass rounded-2xl p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <Download className="h-4 w-4 text-sky-400" />
+              <h3 className="font-display text-base font-semibold text-white">Скачать резервную копию</h3>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Единый ZIP-архив включает <span className="font-mono text-slate-200">licenses.json</span>,{' '}
+              <span className="font-mono text-slate-200">tickets.json</span> и{' '}
+              <span className="font-mono text-slate-200">proxies.json</span>.
+            </p>
+            <button
+              type="button"
+              disabled={dbBusy}
+              onClick={handleDownloadDb}
+              className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[44px]"
+            >
+              {dbBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              Скачать базу (.zip)
+            </button>
+          </div>
+
+          <div className="liquid-glass rounded-2xl p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <Upload className="h-4 w-4 text-sky-400" />
+              <h3 className="font-display text-base font-semibold text-white">Восстановить из архива</h3>
+            </div>
+            <input
+              ref={dbInputRef}
+              type="file"
+              accept=".zip"
+              id="admin-db-zip-upload"
+              className="hidden"
+              onChange={(e) => setDbZipFile(e.target.files?.[0] ?? null)}
+            />
+            <label
+              htmlFor="admin-db-zip-upload"
+              className="liquid-tile rounded-xl border-dashed border-white/20 p-4 flex items-center justify-center text-xs text-slate-300 cursor-pointer min-h-[60px]"
+            >
+              {dbZipFile ? (
+                <span className="inline-flex items-center gap-1.5 font-mono text-white">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  {dbZipFile.name}
+                </span>
+              ) : (
+                'Выбрать .zip бэкап базы данных'
+              )}
+            </label>
+            <button
+              type="button"
+              disabled={dbBusy || !dbZipFile}
+              onClick={handleRestoreDb}
+              className="liquid-btn-ghost w-full rounded-xl py-3 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[44px]"
+            >
+              {dbBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              Загрузить и восстановить
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+// ============================================================================
+// ROOT APP SHELL & MOUNT
+// ============================================================================
+
+const DEFAULT_PROXY: ProxySummary = {
+  configured: false,
+  enabled: false,
+  masked_url: '',
+  scheme: null,
+  host: null,
+  port: null,
+};
+
+const DEFAULT_ACCESS: AccessSummary = {
+  status: 'active',
+  is_owner: false,
+  mode: 'none',
+  expires_at: null,
+  remaining_seconds: null,
+  quota_remaining: 0,
+  quota_expires_at: null,
+  quota_remaining_seconds: null,
+  converted_count: 0,
+  denial_message: '',
+};
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('studio');
+  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState(false);
+
+  const inTelegram = isInsideTelegram();
+
+  const showNotice = useCallback((msg: string) => {
+    setErrorMsg(null);
+    setNoticeMsg(msg);
+  }, []);
+
+  const showError = useCallback((msg: string) => {
+    setNoticeMsg(null);
+    setErrorMsg(msg);
+  }, []);
+
+  const loadBootstrap = useCallback(async () => {
+    if (!isInsideTelegram()) return;
+    setLoading(true);
+    try {
+      const data = await apiFetch<BootstrapResponse>('/api/webapp/bootstrap');
+      setBootstrap(data);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Не удалось подключиться к серверу.');
+    } finally {
+      setLoading(false);
+    }
+  }, [showError]);
+
+  useEffect(() => {
+    initTelegramChrome();
+    void loadBootstrap();
+  }, [loadBootstrap]);
+
+  const access = bootstrap?.access ?? DEFAULT_ACCESS;
+  const proxy = bootstrap?.proxy ?? DEFAULT_PROXY;
+  const tgUnsafeUser = getTelegramWebApp()?.initDataUnsafe?.user;
+  const userId = bootstrap?.user.id ?? tgUnsafeUser?.id ?? null;
+  const userLabel =
+    bootstrap?.user.full_name ||
+    tgUnsafeUser?.first_name ||
+    (userId ? `ID ${userId}` : 'Obsidian Session Studio');
+
+  const isAllowed = !inTelegram || !bootstrap || access.status === 'owner' || access.status === 'active';
+  const isOwner = Boolean(access.is_owner);
+
+  const handleAccessUpdate = useCallback((nextAccess: AccessSummary) => {
+    setBootstrap((prev) => (prev ? { ...prev, access: nextAccess } : prev));
+  }, []);
+
+  const handleProxyUpdate = useCallback((nextProxy: ProxySummary) => {
+    setBootstrap((prev) => (prev ? { ...prev, proxy: nextProxy } : prev));
+  }, []);
+
+  const navItems: {
+    id: TabId;
+    label: string;
+    shortLabel: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: 'studio', label: 'Получить сессию', shortLabel: 'Сессия', icon: KeyRound },
+    { id: 'converter', label: 'Конвертер', shortLabel: 'Конвертер', icon: ArrowRightLeft },
+    { id: 'settings', label: 'Прокси и помощь', shortLabel: 'Прокси', icon: Settings },
+    ...(isOwner
+      ? [{ id: 'admin' as TabId, label: 'Админ-панель', shortLabel: 'Админ', icon: Shield }]
+      : []),
+  ];
+
+  const renderAccessLine = () => {
+    if (!inTelegram) return 'Автономный предпросмотр интерфейса';
+    if (!bootstrap) return loading ? 'Синхронизация профиля...' : 'Подключение...';
+    if (isOwner) return `Владелец · Конвертаций: ${access.converted_count}`;
+    if (access.mode === 'subscription') {
+      return `Подписка: ${formatRemainingShort(access.remaining_seconds)} · Конв.: ${access.converted_count}`;
+    }
+    if (access.mode === 'quota') {
+      const exp =
+        access.quota_remaining_seconds != null
+          ? ` (${formatRemainingShort(access.quota_remaining_seconds)})`
+          : ' (бессрочно)';
+      return `Осталось: ${access.quota_remaining} шт.${exp}`;
+    }
+    return 'Нет активного доступа';
+  };
+
+  return (
+    <div className="obsidian-canvas min-h-screen text-slate-100 overflow-x-hidden flex flex-col lg:flex-row">
+      {isAllowed ? (
+        <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 p-4 border-r border-white/[0.07] liquid-glass-dock sticky top-0 h-screen justify-between">
+          <div className="space-y-6">
+            <div className="px-2 pt-1">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-xl liquid-tile-active flex items-center justify-center">
+                  <Sparkles className="h-4 w-4 text-sky-400" />
+                </div>
+                <div>
+                  <div className="font-display text-sm font-semibold text-white tracking-tight">
+                    Obsidian Studio
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400">Session & Converter</div>
+                </div>
+              </div>
+            </div>
+
+            <nav className="space-y-1.5" aria-label="Разделы Mini App">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setActiveTab(item.id);
+                    }}
+                    className={`w-full rounded-xl px-3.5 py-3 text-sm font-medium flex items-center gap-3 min-h-[46px] whitespace-nowrap transition ${
+                      active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                    }`}
+                  >
+                    <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="liquid-tile rounded-2xl p-3.5 space-y-1.5">
+            <div className="text-xs font-medium text-white truncate">{userLabel}</div>
+            <div className="text-[11px] font-mono text-slate-400 tabular-nums leading-snug">
+              {renderAccessLine()}
+            </div>
+          </div>
+        </aside>
+      ) : null}
+
+      <div className="flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
+        <header className="sticky top-0 z-20 px-4 sm:px-6 pt-3 pb-2 bg-[#050507]/70 backdrop-blur-xl border-b border-white/[0.06]">
+          <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="font-display text-base font-semibold text-white truncate flex items-center gap-2">
+                <span className="lg:hidden inline-flex h-6 w-6 rounded-lg liquid-tile-active items-center justify-center shrink-0">
+                  <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                </span>
+                <span className="truncate">{userLabel}</span>
+              </div>
+              <div className="text-[11px] sm:text-xs font-mono text-slate-400 tabular-nums truncate">
+                {renderAccessLine()}
+              </div>
+            </div>
+
+            {inTelegram ? (
+              <button
+                type="button"
+                onClick={loadBootstrap}
+                disabled={loading}
+                className="liquid-btn-ghost rounded-xl p-2.5 min-h-[42px] min-w-[42px] inline-flex items-center justify-center shrink-0"
+                aria-label="Обновить данные"
+              >
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-sky-400' : 'text-slate-300'}`} />
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        <main className="flex-1 px-4 sm:px-6 py-4 sm:py-6">
+          <div className="max-w-5xl mx-auto space-y-4">
+            {!inTelegram ? (
+              <div className="liquid-glass rounded-2xl px-4 py-3 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2 border-white/10">
+                <span>
+                  Предпросмотр оболочки Mini App. Чтобы выполнять вход, конвертацию и управление БД, откройте
+                  приложение через кнопку внутри Telegram-бота.
+                </span>
+              </div>
+            ) : null}
+
+            {errorMsg ? (
+              <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-rose-500/12 border border-rose-500/35 text-rose-100 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setErrorMsg(null)}
+                  className="text-rose-300 hover:text-white p-0.5"
+                  aria-label="Скрыть ошибку"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            ) : null}
+
+            {noticeMsg ? (
+              <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-sky-500/12 border border-sky-500/35 text-sky-100 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Check className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                  <span>{noticeMsg}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNoticeMsg(null)}
+                  className="text-sky-300 hover:text-white p-0.5"
+                  aria-label="Скрыть уведомление"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            ) : null}
+
+            {!isAllowed && bootstrap ? (
+              <div className="space-y-4">
+                <div className="liquid-glass rounded-2xl p-5 space-y-4">
+                  <div className="space-y-1.5">
+                    <h2 className="font-display text-lg font-semibold text-white">Доступ ограничен</h2>
+                    <p className="text-sm text-slate-300 whitespace-pre-line leading-relaxed">
+                      {access.denial_message || 'Для использования генератора и конвертера необходима активная лицензия.'}
+                    </p>
+                  </div>
+
+                  {userId ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyToClipboard(String(userId));
+                        if (ok) {
+                          setCopiedId(true);
+                          window.setTimeout(() => setCopiedId(false), 1800);
+                        }
+                      }}
+                      className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-xs font-mono inline-flex items-center gap-2 min-h-[42px]"
+                    >
+                      {copiedId ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-slate-300" />
+                      )}
+                      Ваш Telegram ID: {userId}
+                    </button>
+                  ) : null}
+                </div>
+
+                <SettingsSupportTab
+                  proxy={proxy}
+                  allowProxySection={false}
+                  adminContact={bootstrap.admin_contact}
+                  onProxyUpdate={handleProxyUpdate}
+                  onNotice={showNotice}
+                  onError={showError}
+                />
+              </div>
+            ) : (
+              <>
+                {activeTab === 'studio' ? (
+                  <SessionStudioTab
+                    proxy={proxy}
+                    onAccessUpdate={handleAccessUpdate}
+                    onNotice={showNotice}
+                    onError={showError}
+                  />
+                ) : null}
+
+                {activeTab === 'converter' ? (
+                  <ConverterTab
+                    onAccessUpdate={handleAccessUpdate}
+                    onNotice={showNotice}
+                    onError={showError}
+                  />
+                ) : null}
+
+                {activeTab === 'settings' ? (
+                  <SettingsSupportTab
+                    proxy={proxy}
+                    allowProxySection={true}
+                    adminContact={bootstrap?.admin_contact ?? '@admin'}
+                    onProxyUpdate={handleProxyUpdate}
+                    onNotice={showNotice}
+                    onError={showError}
+                  />
+                ) : null}
+
+                {activeTab === 'admin' && isOwner ? (
+                  <AdminTab onNotice={showNotice} onError={showError} />
+                ) : null}
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {isAllowed ? (
+        <nav
+          aria-label="Мобильная навигация"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-30 px-3 pt-2 pb-safe liquid-glass-dock border-t border-white/10"
+        >
+          <div
+            className={`max-w-lg mx-auto grid gap-1.5 ${
+              navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+            }`}
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setActiveTab(item.id);
+                  }}
+                  className={`rounded-xl py-2 px-1 flex flex-col items-center justify-center gap-1 min-h-[50px] whitespace-nowrap transition ${
+                    active ? 'liquid-tile-active text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+                  <span className="text-[11px] font-medium leading-none">{item.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      ) : null}
+    </div>
+  );
+}
+
+export default App;
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(<App />);
+}

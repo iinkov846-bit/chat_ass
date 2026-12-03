@@ -1,0 +1,14 @@
+[phases.setup]
+nixPkgs = ["python310", "nodejs_20"]
+
+[phases.install]
+cmds = [
+  "pip install --no-cache-dir -r requirements.txt",
+  "npm install --no-audit --no-fund"
+]
+
+[phases.build]
+cmds = ["npm run build"]
+
+[start]
+cmd = "python3 main.py"
