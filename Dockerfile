@@ -1,3 +1,13 @@
+FROM node:20-alpine AS frontend
+
+WORKDIR /app
+
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+
+COPY index.html app.tsx app.css tsconfig.json vite.config.ts ./
+RUN npm run build
+
 FROM python:3.10-slim
 
 WORKDIR /app
@@ -16,6 +26,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+COPY --from=frontend /app/dist ./dist
 
 ENV PYTHONUNBUFFERED=1
 
