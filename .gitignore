@@ -7,3 +7,5 @@ __pycache__/
 *.zip
 tdata/
 temp/
+node_modules/
+dist/
