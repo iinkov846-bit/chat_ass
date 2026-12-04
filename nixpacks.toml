@@ -4,7 +4,7 @@ nixPkgs = ["python310", "nodejs_20"]
 [phases.install]
 cmds = [
   "pip install --no-cache-dir -r requirements.txt",
-  "npm install --no-audit --no-fund"
+  "npm install --legacy-peer-deps --no-audit --no-fund"
 ]
 
 [phases.build]

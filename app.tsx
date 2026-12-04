@@ -126,6 +126,7 @@ interface AuthStepResponse {
   phone?: string;
   profile?: ApiProfile;
   code_type?: string;
+  delivery_note?: string | null;
   has_next_type?: boolean;
   is_sms?: boolean;
   hint?: string | null;
@@ -739,6 +740,7 @@ const SessionStudioTab: React.FC<{
     phone: string;
     profile: ApiProfile;
     codeType: string;
+    deliveryNote: string | null;
     hasNextType: boolean;
     isSms: boolean;
   } | null>(null);
@@ -824,7 +826,8 @@ const SessionStudioTab: React.FC<{
         setCodeInfo({
           phone: res.phone ?? phone.trim(),
           profile: res.profile ?? profile,
-          codeType: res.code_type ?? 'Сообщение в Telegram',
+          codeType: res.code_type || 'Сообщение в Telegram',
+          deliveryNote: res.delivery_note ?? null,
           hasNextType: Boolean(res.has_next_type),
           isSms: Boolean(res.is_sms),
         });
@@ -845,7 +848,8 @@ const SessionStudioTab: React.FC<{
       setCodeInfo({
         phone: res.phone ?? codeInfo?.phone ?? phone,
         profile: res.profile ?? codeInfo?.profile ?? profile,
-        codeType: res.code_type ?? 'SMS / повторный код',
+        codeType: res.code_type || 'SMS / повторный код',
+        deliveryNote: res.delivery_note ?? null,
         hasNextType: Boolean(res.has_next_type),
         isSms: Boolean(res.is_sms),
       });
@@ -870,7 +874,8 @@ const SessionStudioTab: React.FC<{
       setCodeInfo({
         phone: res.phone ?? codeInfo?.phone ?? phone,
         profile: res.profile ?? nextProfile,
-        codeType: res.code_type ?? 'Новый профиль',
+        codeType: res.code_type || 'Новый профиль',
+        deliveryNote: res.delivery_note ?? null,
         hasNextType: Boolean(res.has_next_type),
         isSms: Boolean(res.is_sms),
       });
@@ -1159,6 +1164,13 @@ const SessionStudioTab: React.FC<{
             </button>
           </div>
 
+          {codeInfo.deliveryNote ? (
+            <div className="liquid-tile rounded-xl px-3.5 py-2.5 text-xs text-slate-300 leading-relaxed flex items-start gap-2.5">
+              <AlertTriangle className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+              <span>{codeInfo.deliveryNote}</span>
+            </div>
+          ) : null}
+
           <form onSubmit={handleSubmitCode} className="space-y-3">
             <input
               type="text"
@@ -1191,6 +1203,16 @@ const SessionStudioTab: React.FC<{
                 {codeInfo.isSms ? 'Отправить код повторно' : 'Не приходит код — запросить по SMS'}
               </button>
             ) : null}
+
+            <button
+              type="button"
+              onClick={handleStartQr}
+              disabled={busy}
+              className="liquid-btn-ghost w-full rounded-xl py-2.5 px-3 text-xs inline-flex items-center justify-center gap-2 min-h-[42px]"
+            >
+              <QrCode className="h-3.5 w-3.5 text-sky-400" />
+              Войти по QR-коду (без SMS)
+            </button>
 
             <div>
               <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400 mb-2">

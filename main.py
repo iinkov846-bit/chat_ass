@@ -81,10 +81,12 @@ if not BOT_TOKEN or not OWNER_ID:
 
 
 def get_webapp_url() -> str:
-    for env_name in ("WEBAPP_URL", "PUBLIC_DOMAIN", "RAILWAY_PUBLIC_DOMAIN"):
-        val = os.getenv(env_name, "").strip().rstrip("/")
-        if val:
-            return val if val.startswith(("http://", "https://")) else f"https://{val}"
+    explicit = os.getenv("WEBAPP_URL", "").strip()
+    if explicit:
+        return explicit if explicit.startswith(("http://", "https://")) else f"https://{explicit}"
+    public_domain = os.getenv("PUBLIC_DOMAIN", "").strip()
+    if public_domain:
+        return public_domain if public_domain.startswith(("http://", "https://")) else f"https://{public_domain}"
     return f"https://{DEFAULT_WEBAPP_DOMAIN}"
 
 
@@ -105,8 +107,17 @@ convert_sessions: Dict[int, Dict[str, Any]] = {}
 
 # Хранилища Mini App:
 webapp_auth_sessions: Dict[int, Dict[str, Any]] = {}
+webapp_auth_locks: Dict[int, asyncio.Lock] = {}
 webapp_convert_jobs: Dict[str, Dict[str, Any]] = {}
 webapp_downloads: Dict[str, Dict[str, Any]] = {}
+
+
+def get_webapp_auth_lock(user_id: int) -> asyncio.Lock:
+    lock = webapp_auth_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        webapp_auth_locks[user_id] = lock
+    return lock
 
 router = Router()
 
@@ -1782,8 +1793,11 @@ def normalize_phone(raw_phone: str) -> Optional[str]:
     if not digits:
         return None
 
-    # Если ввели 8XXXXXXXXXX (11 цифр, локальный формат СНГ без +), преобразуем 8 -> 7
-    if not raw.startswith("+") and len(digits) == 11 and digits.startswith("8"):
+    # Если ввели 80XXXXXXXXX (11 цифр, локальный формат Беларуси без +), преобразуем 80 -> 375
+    if not raw.startswith("+") and len(digits) == 11 and digits.startswith("80"):
+        digits = "375" + digits[2:]
+    # Если ввели 8XXXXXXXXXX (11 цифр, локальный формат РФ/РК без +), преобразуем 8 -> 7
+    elif not raw.startswith("+") and len(digits) == 11 and digits.startswith("8"):
         digits = "7" + digits[1:]
     # Если ввели 00... (международный префикс), убираем 00
     if not raw.startswith("+") and digits.startswith("00") and len(digits) > 9:
@@ -4520,7 +4534,55 @@ def extract_code(text: str) -> str:
     return re.sub(r"\D", "", text)
 
 
-def format_sent_code_info(sent_code: Any, phone: str, profile_name: str) -> Tuple[str, bool, bool]:
+def describe_sent_code(sent_code: Any, has_proxy: bool = False) -> Tuple[str, Optional[str], bool, bool]:
+    sent_type = type(getattr(sent_code, "type", None)).__name__
+    next_type = getattr(sent_code, "next_type", None)
+    has_next = next_type is not None
+    is_sms = "Sms" in sent_type or "Call" in sent_type
+
+    type_labels = {
+        "SentCodeTypeApp": "Чат Telegram (777000)",
+        "SentCodeTypeSms": "SMS на номер",
+        "SentCodeTypeCall": "Звонок с кодом",
+        "SentCodeTypeFlashCall": "Входящий звонок (Flash Call)",
+        "SentCodeTypeMissedCall": "Пропущенный звонок",
+        "SentCodeTypeFragmentSms": "Fragment SMS",
+        "SentCodeTypeFirebaseSms": "Firebase SMS",
+        "SentCodeTypeEmailCode": "Код на e-mail",
+        "SentCodeTypeSetUpEmailRequired": "Требуется e-mail",
+    }
+    code_type_label = type_labels.get(sent_type, f"Telegram ({sent_type})")
+
+    delivery_note: Optional[str] = None
+    if "FlashCall" in sent_type or "MissedCall" in sent_type:
+        delivery_note = "Введите последние цифры номера входящего звонка."
+    elif "App" in sent_type:
+        if has_next:
+            delivery_note = (
+                "Код отправлен в сервисный чат Telegram (777000). "
+                "Если доступа к активному устройству нет, нажмите кнопку запроса SMS ниже."
+            )
+        else:
+            proxy_hint = (
+                "или переключите персональный прокси в разделе «Прокси и поддержка»."
+                if has_proxy
+                else "или добавьте персональный SOCKS5/HTTP прокси страны номера в разделе «Прокси и поддержка»."
+            )
+            delivery_note = (
+                "Telegram отправил код только в приложение (чат 777000) и отключил SMS с IP сервера "
+                "(часто для +375 и СНГ). Проверьте Telegram на другом устройстве, войдите по QR-коду "
+                + proxy_hint
+            )
+    elif not is_sms and not has_next:
+        delivery_note = (
+            "Telegram не предложил SMS для этого клиента. Попробуйте другой профиль API, "
+            "вход по QR-коду или персональный прокси."
+        )
+
+    return code_type_label, delivery_note, has_next, is_sms
+
+
+def format_sent_code_info(sent_code: Any, phone: str, profile_name: str, has_proxy: bool = False) -> Tuple[str, bool, bool]:
     sent_type = type(getattr(sent_code, "type", None)).__name__
     next_type = getattr(sent_code, "next_type", None)
     next_type_name = type(next_type).__name__ if next_type is not None else "None"
@@ -4529,8 +4591,7 @@ def format_sent_code_info(sent_code: Any, phone: str, profile_name: str) -> Tupl
         f"send_code_request {phone} [{profile_name}]: type={sent_type}, next_type={next_type_name}, timeout={timeout}"
     )
 
-    is_sms = "Sms" in sent_type or "Call" in sent_type
-    has_next = next_type is not None
+    _code_label, delivery_note, has_next, is_sms = describe_sent_code(sent_code, has_proxy=has_proxy)
     if is_sms:
         delivery_hint = "📲 <b>Код отправлен по SMS (или звонком)</b> на номер "
     elif "App" in sent_type:
@@ -4543,8 +4604,7 @@ def format_sent_code_info(sent_code: Any, phone: str, profile_name: str) -> Tupl
         extra = "\n<i>Если код в Telegram не приходит, нажмите «📲 Отправить код по SMS».</i>\n"
     elif not is_sms:
         extra = (
-            "\n<i>Telegram не предложил SMS для этого клиента — можно нажать "
-            "«📱 Не приходит SMS? Другой клиент» или войти по QR-коду.</i>\n"
+            f"\n<i>{html.escape(delivery_note or 'Telegram не предложил SMS для этого клиента — попробуйте QR-код или другой клиент.')}</i>\n"
         )
 
     msg_text = (
@@ -6192,14 +6252,13 @@ def serialize_proxy_summary(user_id: int) -> Dict[str, Any]:
             "host": None,
             "port": None,
         }
-    parsed = urlparse(rec["url"])
     return {
         "configured": True,
         "enabled": bool(rec.get("enabled", True)),
         "masked_url": mask_proxy_url(rec["url"]),
-        "scheme": rec.get("scheme") or parsed.scheme,
-        "host": rec.get("host") or parsed.hostname,
-        "port": rec.get("port") or parsed.port,
+        "scheme": rec.get("scheme"),
+        "host": rec.get("host"),
+        "port": rec.get("port"),
     }
 
 
@@ -6513,7 +6572,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         phone = normalize_phone(str(body.get("phone") or ""))
         if not phone:
             return web.json_response(
-                {"error": "Введите корректный номер телефона (например, +79991234567)."},
+                {"error": "Введите корректный номер телефона (например, +375255174710 или +79991234567)."},
                 status=400,
             )
 
@@ -6524,185 +6583,225 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if req_profile not in ("desktop", "ios", "macos", "android"):
             req_profile = "desktop"
 
-        await cleanup_webapp_auth_session(uid)
-        temp_dir = f"/tmp/wa_td_{uid}_{int(time.time())}"
-        os.makedirs(temp_dir, exist_ok=True)
-        clean_phone = phone.replace("+", "")
-        session_path = os.path.join(temp_dir, clean_phone)
+        async with get_webapp_auth_lock(uid):
+            await cleanup_webapp_auth_session(uid)
+            temp_dir = f"/tmp/wa_td_{uid}_{int(time.time())}"
+            os.makedirs(temp_dir, exist_ok=True)
+            clean_phone = phone.replace("+", "")
+            session_path = os.path.join(temp_dir, clean_phone)
 
-        profile_name, api_params = create_api_profile(req_profile)
-        client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(uid))
+            proxy_cfg = get_telethon_proxy(uid)
+            profile_name, api_params = create_api_profile(req_profile)
+            client = TelegramClient(session_path, api=api_params, proxy=proxy_cfg)
 
-        try:
-            await asyncio.wait_for(client.connect(), timeout=15.0)
-            sent_code = await asyncio.wait_for(client.send_code_request(phone), timeout=15.0)
-            webapp_auth_sessions[uid] = {
-                "client": client,
-                "temp_dir": temp_dir,
-                "phone": phone,
-                "format": chosen_format,
-                "2fa": None,
-                "api": api_params,
-                "api_profile": profile_name,
-                "session_path": session_path,
-                "phone_code_hash": sent_code.phone_code_hash,
-                "qr_login": None,
-                "qr_task": None,
-                "qr_state": "idle",
-            }
-            text_info, has_next, is_sms = format_sent_code_info(sent_code, phone, profile_name)
-            return web.json_response(
-                {
-                    "stage": "code",
+            try:
+                await asyncio.wait_for(client.connect(), timeout=15.0)
+                sent_code = await asyncio.wait_for(client.send_code_request(phone), timeout=15.0)
+                webapp_auth_sessions[uid] = {
+                    "client": client,
+                    "temp_dir": temp_dir,
                     "phone": phone,
-                    "profile": profile_name,
-                    "code_type": re.sub(r"<[^>]+>", "", text_info.splitlines()[1]) if "\n" in text_info else "Код отправлен",
-                    "has_next_type": has_next,
-                    "is_sms": is_sms,
+                    "format": chosen_format,
+                    "2fa": None,
+                    "api": api_params,
+                    "api_profile": profile_name,
+                    "session_path": session_path,
+                    "phone_code_hash": sent_code.phone_code_hash,
+                    "qr_login": None,
+                    "qr_task": None,
+                    "qr_state": "idle",
                 }
-            )
-        except PhoneNumberInvalidError:
-            await safe_disconnect_client(client)
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            return web.json_response({"error": "Неверный номер телефона."}, status=400)
-        except FloodWaitError as e:
-            await safe_disconnect_client(client)
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            return web.json_response(
-                {"error": f"Слишком много попыток. Подождите {e.seconds} сек."},
-                status=429,
-            )
-        except Exception as e:
-            await safe_disconnect_client(client)
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            return web.json_response({"error": f"Ошибка отправки кода: {e}"}, status=500)
+                has_proxy = proxy_cfg is not None
+                _text_info, has_next, is_sms = format_sent_code_info(
+                    sent_code, phone, profile_name, has_proxy=has_proxy
+                )
+                code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
+                    sent_code, has_proxy=has_proxy
+                )
+                return web.json_response(
+                    {
+                        "stage": "code",
+                        "phone": phone,
+                        "profile": profile_name,
+                        "code_type": code_type_label,
+                        "delivery_note": delivery_note,
+                        "has_next_type": has_next,
+                        "is_sms": is_sms,
+                    }
+                )
+            except PhoneNumberInvalidError:
+                await safe_disconnect_client(client)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return web.json_response({"error": "Неверный номер телефона."}, status=400)
+            except FloodWaitError as e:
+                await safe_disconnect_client(client)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return web.json_response(
+                    {"error": f"Слишком много попыток. Подождите {e.seconds} сек."},
+                    status=429,
+                )
+            except Exception as e:
+                logger.warning(f"WebApp send_code error for {phone}: {e}")
+                await safe_disconnect_client(client)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return web.json_response({"error": f"Ошибка отправки кода: {e}"}, status=500)
 
     async def handle_auth_resend_code(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
-        session_data = webapp_auth_sessions.get(uid)
-        if not session_data:
-            return web.json_response({"error": "Сессия входа истекла."}, status=400)
+        async with get_webapp_auth_lock(uid):
+            session_data = webapp_auth_sessions.get(uid)
+            if not session_data:
+                return web.json_response({"error": "Сессия входа истекла."}, status=400)
 
-        client: TelegramClient = session_data["client"]
-        phone: str = session_data["phone"]
-        phone_code_hash: str = session_data["phone_code_hash"]
-        try:
-            sent_code = await asyncio.wait_for(
-                client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash)),
-                timeout=15.0,
-            )
-            session_data["phone_code_hash"] = sent_code.phone_code_hash
-            text_info, has_next, is_sms = format_sent_code_info(
-                sent_code, phone, session_data.get("api_profile", "desktop")
-            )
-            return web.json_response(
-                {
-                    "stage": "code",
-                    "phone": phone,
-                    "profile": session_data.get("api_profile", "desktop"),
-                    "code_type": re.sub(r"<[^>]+>", "", text_info.splitlines()[1]) if "\n" in text_info else "Повторный код",
-                    "has_next_type": has_next,
-                    "is_sms": is_sms,
-                }
-            )
-        except FloodWaitError as e:
-            return web.json_response({"error": f"Подождите {e.seconds} сек."}, status=429)
-        except Exception as e:
-            return web.json_response({"error": f"Не удалось переотправить код: {e}"}, status=400)
+            client: TelegramClient = session_data["client"]
+            phone: str = session_data["phone"]
+            phone_code_hash: str = session_data["phone_code_hash"]
+            profile_name = session_data.get("api_profile", "desktop")
+            has_proxy = get_telethon_proxy(uid) is not None
+            try:
+                sent_code = await asyncio.wait_for(
+                    client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash)),
+                    timeout=15.0,
+                )
+                session_data["phone_code_hash"] = sent_code.phone_code_hash
+                _text_info, has_next, is_sms = format_sent_code_info(
+                    sent_code, phone, profile_name, has_proxy=has_proxy
+                )
+                code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
+                    sent_code, has_proxy=has_proxy
+                )
+                return web.json_response(
+                    {
+                        "stage": "code",
+                        "phone": phone,
+                        "profile": profile_name,
+                        "code_type": code_type_label,
+                        "delivery_note": delivery_note,
+                        "has_next_type": has_next,
+                        "is_sms": is_sms,
+                    }
+                )
+            except FloodWaitError as e:
+                return web.json_response({"error": f"Подождите {e.seconds} сек."}, status=429)
+            except Exception as e:
+                logger.warning(f"WebApp ResendCodeRequest error for {phone}: {e}")
+                return web.json_response({"error": f"Не удалось переотправить код: {e}"}, status=400)
 
     async def handle_auth_switch_api(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
-        session_data = webapp_auth_sessions.get(uid)
-        if not session_data or not session_data.get("phone"):
-            return web.json_response({"error": "Сессия входа истекла."}, status=400)
-
         body = await read_json_body(request)
         req_profile = str(body.get("profile") or "ios")
         if req_profile not in ("desktop", "ios", "macos", "android"):
             req_profile = "ios"
 
-        phone: str = session_data["phone"]
-        temp_dir: str = session_data["temp_dir"]
-        await safe_disconnect_client(session_data.get("client"))
+        async with get_webapp_auth_lock(uid):
+            session_data = webapp_auth_sessions.get(uid)
+            if not session_data or not session_data.get("phone"):
+                return web.json_response({"error": "Сессия входа истекла."}, status=400)
 
-        new_profile, new_api = create_api_profile(req_profile)
-        clean_phone = phone.replace("+", "")
-        new_session_path = os.path.join(temp_dir, f"{clean_phone}_{new_profile}_{int(time.time())}")
-        new_client = TelegramClient(new_session_path, api=new_api, proxy=get_telethon_proxy(uid))
+            phone: str = session_data["phone"]
+            temp_dir: str = session_data["temp_dir"]
+            await safe_disconnect_client(session_data.get("client"))
 
-        try:
-            await asyncio.wait_for(new_client.connect(), timeout=15.0)
-            sent_code = await asyncio.wait_for(new_client.send_code_request(phone), timeout=15.0)
-            session_data["client"] = new_client
-            session_data["api"] = new_api
-            session_data["api_profile"] = new_profile
-            session_data["session_path"] = new_session_path
-            session_data["phone_code_hash"] = sent_code.phone_code_hash
-            text_info, has_next, is_sms = format_sent_code_info(sent_code, phone, new_profile)
-            return web.json_response(
-                {
-                    "stage": "code",
-                    "phone": phone,
-                    "profile": new_profile,
-                    "code_type": re.sub(r"<[^>]+>", "", text_info.splitlines()[1]) if "\n" in text_info else new_profile,
-                    "has_next_type": has_next,
-                    "is_sms": is_sms,
-                }
-            )
-        except Exception as e:
-            await safe_disconnect_client(new_client)
-            return web.json_response({"error": f"Ошибка переключения API: {e}"}, status=400)
+            proxy_cfg = get_telethon_proxy(uid)
+            new_profile, new_api = create_api_profile(req_profile)
+            clean_phone = phone.replace("+", "")
+            new_session_path = os.path.join(temp_dir, f"{clean_phone}_{new_profile}_{int(time.time())}")
+            new_client = TelegramClient(new_session_path, api=new_api, proxy=proxy_cfg)
+
+            try:
+                await asyncio.wait_for(new_client.connect(), timeout=15.0)
+                sent_code = await asyncio.wait_for(new_client.send_code_request(phone), timeout=15.0)
+                session_data["client"] = new_client
+                session_data["api"] = new_api
+                session_data["api_profile"] = new_profile
+                session_data["session_path"] = new_session_path
+                session_data["phone_code_hash"] = sent_code.phone_code_hash
+                has_proxy = proxy_cfg is not None
+                _text_info, has_next, is_sms = format_sent_code_info(
+                    sent_code, phone, new_profile, has_proxy=has_proxy
+                )
+                code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
+                    sent_code, has_proxy=has_proxy
+                )
+                return web.json_response(
+                    {
+                        "stage": "code",
+                        "phone": phone,
+                        "profile": new_profile,
+                        "code_type": code_type_label,
+                        "delivery_note": delivery_note,
+                        "has_next_type": has_next,
+                        "is_sms": is_sms,
+                    }
+                )
+            except FloodWaitError as e:
+                await safe_disconnect_client(new_client)
+                return web.json_response({"error": f"Слишком много попыток. Подождите {e.seconds} сек."}, status=429)
+            except Exception as e:
+                logger.warning(f"WebApp switch_api ({new_profile}) error for {phone}: {e}")
+                await safe_disconnect_client(new_client)
+                return web.json_response({"error": f"Ошибка переключения API: {e}"}, status=400)
 
     async def handle_auth_sign_in(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
         uname = user.get("username")
-        session_data = webapp_auth_sessions.get(uid)
-        if not session_data:
-            return web.json_response({"error": "Сессия авторизации истекла."}, status=400)
-
         body = await read_json_body(request)
-        client: TelegramClient = session_data["client"]
 
-        if "password" in body and body.get("password") is not None:
-            pwd = str(body.get("password") or "")
-            if not pwd:
-                return web.json_response({"error": "Введите облачный пароль."}, status=400)
+        async with get_webapp_auth_lock(uid):
+            session_data = webapp_auth_sessions.get(uid)
+            if not session_data:
+                logger.warning(f"WebApp sign-in failed for {uid}: session expired")
+                return web.json_response({"error": "Сессия авторизации истекла."}, status=400)
+
+            client: TelegramClient = session_data["client"]
+
+            if "password" in body and body.get("password") is not None:
+                pwd = str(body.get("password") or "")
+                if not pwd:
+                    return web.json_response({"error": "Введите облачный пароль."}, status=400)
+                try:
+                    await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
+                    session_data["2fa"] = pwd
+                    done_res = await finalize_webapp_auth_session(uid, uname)
+                    return web.json_response({"stage": "done", "result": done_res})
+                except PasswordHashInvalidError:
+                    logger.warning(f"WebApp sign-in 2FA invalid for {uid}")
+                    return web.json_response({"error": "Неверный облачный пароль 2FA."}, status=400)
+                except Exception as e:
+                    logger.warning(f"WebApp sign-in 2FA error for {uid}: {e}")
+                    return web.json_response({"error": f"Ошибка проверки пароля: {e}"}, status=400)
+
+            code_val = extract_code(str(body.get("code") or ""))
+            if not code_val:
+                logger.warning(f"WebApp sign-in rejected for {uid}: empty/invalid code input")
+                return web.json_response({"error": "Введите корректный числовой код."}, status=400)
+
             try:
-                await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
-                session_data["2fa"] = pwd
+                await asyncio.wait_for(
+                    client.sign_in(
+                        phone=session_data["phone"],
+                        code=code_val,
+                        phone_code_hash=session_data["phone_code_hash"],
+                    ),
+                    timeout=15.0,
+                )
                 done_res = await finalize_webapp_auth_session(uid, uname)
                 return web.json_response({"stage": "done", "result": done_res})
-            except PasswordHashInvalidError:
-                return web.json_response({"error": "Неверный облачный пароль 2FA."}, status=400)
+            except SessionPasswordNeededError:
+                return web.json_response({"stage": "password", "hint": None})
+            except PhoneCodeInvalidError:
+                logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeInvalidError")
+                return web.json_response({"error": "Неверный код подтверждения."}, status=400)
+            except PhoneCodeExpiredError:
+                logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeExpiredError")
+                return web.json_response({"error": "Срок действия кода истёк. Начните заново."}, status=400)
             except Exception as e:
-                return web.json_response({"error": f"Ошибка проверки пароля: {e}"}, status=400)
-
-        code_val = extract_code(str(body.get("code") or ""))
-        if not code_val:
-            return web.json_response({"error": "Введите корректный числовой код."}, status=400)
-
-        try:
-            await asyncio.wait_for(
-                client.sign_in(
-                    phone=session_data["phone"],
-                    code=code_val,
-                    phone_code_hash=session_data["phone_code_hash"],
-                ),
-                timeout=15.0,
-            )
-            done_res = await finalize_webapp_auth_session(uid, uname)
-            return web.json_response({"stage": "done", "result": done_res})
-        except SessionPasswordNeededError:
-            return web.json_response({"stage": "password", "hint": None})
-        except PhoneCodeInvalidError:
-            return web.json_response({"error": "Неверный код подтверждения."}, status=400)
-        except PhoneCodeExpiredError:
-            return web.json_response({"error": "Срок действия кода истёк. Начните заново."}, status=400)
-        except Exception as e:
-            return web.json_response({"error": f"Ошибка авторизации: {e}"}, status=400)
+                logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): {e}")
+                return web.json_response({"error": f"Ошибка авторизации: {e}"}, status=400)
 
     async def handle_auth_qr_start(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
@@ -6713,52 +6812,53 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
 
-        await cleanup_webapp_auth_session(uid)
-        temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
-        os.makedirs(temp_dir, exist_ok=True)
-        session_path = os.path.join(temp_dir, f"qr_{uid}")
-        profile_name, api_params = create_api_profile("desktop")
-        client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(uid))
+        async with get_webapp_auth_lock(uid):
+            await cleanup_webapp_auth_session(uid)
+            temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
+            os.makedirs(temp_dir, exist_ok=True)
+            session_path = os.path.join(temp_dir, f"qr_{uid}")
+            profile_name, api_params = create_api_profile("desktop")
+            client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(uid))
 
-        try:
-            await asyncio.wait_for(client.connect(), timeout=15.0)
-            qr_login = await asyncio.wait_for(client.qr_login(), timeout=15.0)
-            png_bytes = generate_qr_png_bytes(qr_login.url)
-            qr_image = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+            try:
+                await asyncio.wait_for(client.connect(), timeout=15.0)
+                qr_login = await asyncio.wait_for(client.qr_login(), timeout=15.0)
+                png_bytes = generate_qr_png_bytes(qr_login.url)
+                qr_image = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
-            webapp_auth_sessions[uid] = {
-                "client": client,
-                "temp_dir": temp_dir,
-                "phone": None,
-                "format": chosen_format,
-                "2fa": None,
-                "api": api_params,
-                "api_profile": profile_name,
-                "session_path": session_path,
-                "phone_code_hash": None,
-                "qr_login": qr_login,
-                "qr_image": qr_image,
-                "qr_attempt": 1,
-                "qr_max_attempts": 5,
-                "qr_state": "waiting",
-                "qr_result": None,
-                "qr_error": None,
-            }
-            webapp_auth_sessions[uid]["qr_task"] = asyncio.create_task(
-                webapp_qr_waiter(uid, uname, max_attempts=5)
-            )
-            return web.json_response(
-                {
-                    "state": "waiting",
+                webapp_auth_sessions[uid] = {
+                    "client": client,
+                    "temp_dir": temp_dir,
+                    "phone": None,
+                    "format": chosen_format,
+                    "2fa": None,
+                    "api": api_params,
+                    "api_profile": profile_name,
+                    "session_path": session_path,
+                    "phone_code_hash": None,
+                    "qr_login": qr_login,
                     "qr_image": qr_image,
-                    "attempt": 1,
-                    "max_attempts": 5,
+                    "qr_attempt": 1,
+                    "qr_max_attempts": 5,
+                    "qr_state": "waiting",
+                    "qr_result": None,
+                    "qr_error": None,
                 }
-            )
-        except Exception as e:
-            await safe_disconnect_client(client)
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            return web.json_response({"error": f"Не удалось создать QR-код: {e}"}, status=500)
+                webapp_auth_sessions[uid]["qr_task"] = asyncio.create_task(
+                    webapp_qr_waiter(uid, uname, max_attempts=5)
+                )
+                return web.json_response(
+                    {
+                        "state": "waiting",
+                        "qr_image": qr_image,
+                        "attempt": 1,
+                        "max_attempts": 5,
+                    }
+                )
+            except Exception as e:
+                await safe_disconnect_client(client)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return web.json_response({"error": f"Не удалось создать QR-код: {e}"}, status=500)
 
     async def handle_auth_qr_status(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
@@ -7131,8 +7231,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user_proxies_db[str(uid)] = {
             "url": parsed_url,
             "enabled": True,
-            "scheme": proxy_dict["proxy_type"],
-            "host": proxy_dict["addr"],
+            "scheme": proxy_dict["scheme"],
+            "host": proxy_dict["host"],
             "port": proxy_dict["port"],
             "username": proxy_dict.get("username"),
             "password": proxy_dict.get("password"),

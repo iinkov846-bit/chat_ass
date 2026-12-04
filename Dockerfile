@@ -3,7 +3,7 @@ FROM node:20-alpine AS frontend
 WORKDIR /app
 
 COPY package.json ./
-RUN npm install --no-audit --no-fund
+RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY index.html app.tsx app.css tsconfig.json vite.config.ts ./
 RUN npm run build
