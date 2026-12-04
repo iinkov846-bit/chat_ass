@@ -69,13 +69,27 @@ interface AccessSummary {
   denial_message: string;
 }
 
-interface ProxySummary {
-  configured: boolean;
-  enabled: boolean;
+interface PublicProxyOption {
+  id: string;
+  label: string;
   masked_url: string;
   scheme: string | null;
   host: string | null;
   port: number | null;
+  selected: boolean;
+}
+
+interface ProxySummary {
+  configured: boolean;
+  enabled: boolean;
+  mode: 'personal' | 'public' | 'none';
+  public_id: string | null;
+  public_label: string | null;
+  masked_url: string;
+  scheme: string | null;
+  host: string | null;
+  port: number | null;
+  public_proxies: PublicProxyOption[];
 }
 
 interface UserProfile {
@@ -205,6 +219,17 @@ interface AdminLicenseItem {
   converted_count: number;
 }
 
+interface AdminPublicProxyItem {
+  id: string;
+  label: string;
+  enabled: boolean;
+  masked_url: string;
+  scheme: string | null;
+  host: string | null;
+  port: number | null;
+  created_at?: number | null;
+}
+
 interface AdminOverviewResponse {
   stats: {
     total_licenses: number;
@@ -213,9 +238,11 @@ interface AdminOverviewResponse {
     open_tickets: number;
     closed_tickets: number;
     proxies_count: number;
+    public_proxies_count?: number;
   };
   licenses: AdminLicenseItem[];
   tickets: SupportTicket[];
+  public_proxies?: AdminPublicProxyItem[];
 }
 
 // ============================================================================
@@ -988,7 +1015,13 @@ const SessionStudioTab: React.FC<{
 
         <div className="liquid-tile rounded-xl px-3 py-2 text-xs font-mono text-slate-300 flex items-center gap-2">
           <Globe className={`h-3.5 w-3.5 ${proxy.configured && proxy.enabled ? 'text-sky-400' : 'text-slate-500'}`} />
-          <span>{proxy.configured && proxy.enabled ? proxy.masked_url : 'Прямое подключение'}</span>
+          <span>
+            {proxy.configured && proxy.enabled
+              ? proxy.mode === 'public'
+                ? `Публичный: ${proxy.public_label || proxy.masked_url}`
+                : proxy.masked_url
+              : 'Прямое подключение'}
+          </span>
         </div>
       </div>
 
@@ -1801,7 +1834,15 @@ const SettingsSupportTab: React.FC<{
       const res = await apiFetch<{ proxy: ProxySummary }>('/api/webapp/proxy/toggle', { method: 'POST' });
       onProxyUpdate(res.proxy);
       hapticImpact('light');
-      onNotice(res.proxy.enabled ? 'Персональный прокси включён.' : 'Персональный прокси поставлен на паузу.');
+      onNotice(
+        res.proxy.mode === 'public'
+          ? res.proxy.enabled
+            ? 'Публичный прокси включён.'
+            : 'Публичный прокси поставлен на паузу.'
+          : res.proxy.enabled
+            ? 'Персональный прокси включён.'
+            : 'Персональный прокси поставлен на паузу.'
+      );
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось переключить прокси.');
@@ -1832,10 +1873,40 @@ const SettingsSupportTab: React.FC<{
       const res = await apiFetch<{ proxy: ProxySummary }>('/api/webapp/proxy/delete', { method: 'POST' });
       onProxyUpdate(res.proxy);
       hapticImpact('medium');
-      onNotice('Персональный прокси удалён.');
+      onNotice(
+        proxy.mode === 'public' ? 'Публичный прокси отключён.' : 'Персональный прокси удалён.'
+      );
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось удалить прокси.');
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleSelectPublicProxy = async (pubId: string) => {
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы выбрать публичный прокси.');
+      return;
+    }
+    setProxyBusy(true);
+    setTestResult(null);
+    try {
+      const res = await apiFetch<{ proxy: ProxySummary; test: { ok: boolean; detail: string } }>(
+        '/api/webapp/proxy/select-public',
+        { method: 'POST', body: JSON.stringify({ id: pubId }) }
+      );
+      onProxyUpdate(res.proxy);
+      setTestResult(res.test);
+      hapticNotify(res.test.ok ? 'success' : 'warning');
+      onNotice(
+        res.test.ok
+          ? `Выбран публичный прокси: ${res.proxy.public_label || res.proxy.masked_url}`
+          : 'Публичный прокси выбран, но проверка IP завершилась с предупреждением.'
+      );
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось выбрать публичный прокси.');
     } finally {
       setProxyBusy(false);
     }
@@ -1912,7 +1983,7 @@ const SettingsSupportTab: React.FC<{
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <div className="flex items-center gap-2">
                 <Globe className="h-4 w-4 text-sky-400" />
-                <h3 className="font-display text-base font-semibold text-white">Персональный прокси</h3>
+                <h3 className="font-display text-base font-semibold text-white">Сетевой прокси</h3>
               </div>
               <span className="font-mono text-xs text-slate-400">
                 {proxy.configured ? (proxy.enabled ? 'Включён' : 'Пауза') : 'Не задан'}
@@ -1922,7 +1993,11 @@ const SettingsSupportTab: React.FC<{
             {proxy.configured ? (
               <div className="liquid-tile rounded-xl p-3.5 space-y-3">
                 <div className="space-y-1">
-                  <div className="text-[11px] uppercase tracking-[0.08em] text-slate-500">Текущий адрес</div>
+                  <div className="text-[11px] uppercase tracking-[0.08em] text-slate-500">
+                    {proxy.mode === 'public'
+                      ? `Публичный прокси${proxy.public_label ? `: ${proxy.public_label}` : ''}`
+                      : 'Персональный прокси'}
+                  </div>
                   <div className="font-mono text-xs text-slate-100 break-all">{proxy.masked_url}</div>
                 </div>
 
@@ -1952,7 +2027,7 @@ const SettingsSupportTab: React.FC<{
                     className="liquid-btn-ghost rounded-xl py-2 px-2 text-xs inline-flex items-center justify-center gap-1.5 text-rose-300 min-h-[40px] whitespace-nowrap"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    Удалить
+                    {proxy.mode === 'public' ? 'Сброс' : 'Удалить'}
                   </button>
                 </div>
               </div>
@@ -1975,10 +2050,48 @@ const SettingsSupportTab: React.FC<{
               </div>
             ) : null}
 
-            <form onSubmit={handleSaveProxy} className="space-y-3">
+            {(proxy.public_proxies ?? []).length > 0 ? (
+              <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-200">Публичные прокси от админа</span>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {(proxy.public_proxies ?? []).length} шт.
+                  </span>
+                </div>
+                <div className="space-y-1.5 max-h-[210px] overflow-y-auto pr-0.5">
+                  {(proxy.public_proxies ?? []).map((pub) => (
+                    <button
+                      key={pub.id}
+                      type="button"
+                      disabled={proxyBusy}
+                      onClick={() => handleSelectPublicProxy(pub.id)}
+                      className={`w-full rounded-xl px-3 py-2.5 text-left transition flex items-center justify-between gap-2 min-h-[44px] ${
+                        pub.selected ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-200'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium truncate">{pub.label}</div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate">{pub.masked_url}</div>
+                      </div>
+                      <span
+                        className={`text-[11px] font-mono shrink-0 px-2 py-0.5 rounded-md ${
+                          pub.selected
+                            ? 'bg-sky-400/20 text-sky-200'
+                            : 'bg-white/[0.06] text-slate-300'
+                        }`}
+                      >
+                        {pub.selected ? 'Выбран' : 'Выбрать'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <form onSubmit={handleSaveProxy} className="space-y-3 border-t border-white/[0.08] pt-3">
               <div className="space-y-1.5">
                 <label className="block text-xs text-slate-300 font-medium" htmlFor="proxy-raw-input">
-                  {proxy.configured ? 'Заменить прокси' : 'Добавить прокси'}
+                  {proxy.mode === 'personal' ? 'Заменить персональный прокси' : 'Свой персональный прокси'}
                 </label>
                 <input
                   id="proxy-raw-input"
@@ -2134,7 +2247,7 @@ const SettingsSupportTab: React.FC<{
 // TAB 4: ADMIN PANEL (OWNER_ID ONLY)
 // ============================================================================
 
-type AdminSection = 'licenses' | 'tickets' | 'database';
+type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'database';
 
 const AdminTab: React.FC<{
   onNotice: (message: string) => void;
@@ -2158,6 +2271,11 @@ const AdminTab: React.FC<{
   const [replyFile, setReplyFile] = useState<File | null>(null);
   const [ticketBusy, setTicketBusy] = useState(false);
   const replyFileRef = useRef<HTMLInputElement | null>(null);
+
+  const [pubProxyLabel, setPubProxyLabel] = useState('');
+  const [pubProxyRaw, setPubProxyRaw] = useState('');
+  const [pubProxyBusy, setPubProxyBusy] = useState(false);
+  const [pubProxyTest, setPubProxyTest] = useState<{ id: string; ok: boolean; detail: string } | null>(null);
 
   const [dbZipFile, setDbZipFile] = useState<File | null>(null);
   const [dbBusy, setDbBusy] = useState(false);
@@ -2383,6 +2501,98 @@ const AdminTab: React.FC<{
     }
   };
 
+  const handleAddPublicProxy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pubProxyRaw.trim()) {
+      onError('Укажите хотя бы один прокси.');
+      return;
+    }
+    setPubProxyBusy(true);
+    try {
+      const res = await apiFetch<{
+        added_count: number;
+        skipped_count: number;
+        public_proxies: AdminPublicProxyItem[];
+      }>('/api/webapp/admin/public-proxies/add', {
+        method: 'POST',
+        body: JSON.stringify({
+          label: pubProxyLabel.trim() || undefined,
+          raw: pubProxyRaw.trim(),
+        }),
+      });
+      setPubProxyLabel('');
+      setPubProxyRaw('');
+      setPubProxyTest(null);
+      hapticNotify('success');
+      onNotice(
+        res.skipped_count > 0
+          ? `Добавлено прокси: ${res.added_count}, пропущено строк: ${res.skipped_count}.`
+          : `Добавлено публичных прокси: ${res.added_count}.`
+      );
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось добавить публичный прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
+  const handleTogglePublicProxy = async (pub: AdminPublicProxyItem) => {
+    setPubProxyBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/public-proxies/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ id: pub.id }),
+      });
+      hapticImpact('light');
+      onNotice(pub.enabled ? `Прокси "${pub.label}" отключён.` : `Прокси "${pub.label}" включён.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось переключить прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
+  const handleTestPublicProxy = async (pub: AdminPublicProxyItem) => {
+    setPubProxyBusy(true);
+    setPubProxyTest(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; detail: string }>('/api/webapp/admin/public-proxies/test', {
+        method: 'POST',
+        body: JSON.stringify({ id: pub.id }),
+      });
+      setPubProxyTest({ id: pub.id, ok: res.ok, detail: res.detail });
+      hapticNotify(res.ok ? 'success' : 'error');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось проверить прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
+  const handleDeletePublicProxy = async (pub: AdminPublicProxyItem) => {
+    setPubProxyBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/public-proxies/delete', {
+        method: 'POST',
+        body: JSON.stringify({ id: pub.id }),
+      });
+      if (pubProxyTest?.id === pub.id) setPubProxyTest(null);
+      hapticImpact('medium');
+      onNotice(`Публичный прокси "${pub.label}" удалён.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить публичный прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2434,18 +2644,21 @@ const AdminTab: React.FC<{
           </div>
         </div>
         <div className="liquid-glass rounded-2xl p-3.5">
-          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Прокси юзеров</div>
+          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Публ. прокси</div>
           <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
-            {overview?.stats.proxies_count ?? 0}
+            {overview?.stats.public_proxies_count ?? (overview?.public_proxies?.filter((p) => p.enabled).length ?? 0)}
           </div>
-          <div className="text-xs text-slate-500 font-mono mt-0.5">Сохранено</div>
+          <div className="text-xs text-slate-500 font-mono mt-0.5 tabular-nums">
+            Личных: {overview?.stats.proxies_count ?? 0}
+          </div>
         </div>
         <div className="liquid-glass rounded-2xl p-3.5 col-span-2 sm:col-span-1 flex items-center gap-2">
-          <div className="grid grid-cols-3 gap-1 w-full">
+          <div className="grid grid-cols-4 gap-1 w-full">
             {(
               [
                 { id: 'licenses', label: 'Доступ', icon: KeyRound },
                 { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
+                { id: 'proxies', label: 'Прокси', icon: Globe },
                 { id: 'database', label: 'БД', icon: Database },
               ] as const
             ).map((s) => {
@@ -2459,7 +2672,7 @@ const AdminTab: React.FC<{
                     hapticImpact('light');
                     setSection(s.id);
                   }}
-                  className={`rounded-xl py-2 px-1.5 text-[11px] font-medium flex flex-col items-center justify-center gap-1 min-h-[48px] ${
+                  className={`rounded-xl py-2 px-1 text-[10px] sm:text-[11px] font-medium flex flex-col items-center justify-center gap-1 min-h-[48px] ${
                     active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
                   }`}
                 >
@@ -2766,6 +2979,143 @@ const AdminTab: React.FC<{
         </div>
       ) : null}
 
+      {section === 'proxies' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form onSubmit={handleAddPublicProxy} className="lg:col-span-5 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <Plus className="h-4 w-4 text-sky-400" />
+              <h3 className="font-display text-base font-semibold text-white">Добавить публичный прокси</h3>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Доступно всем пользователям с активной лицензией. Логин и пароль скрыты от клиентов — они видят только
+              метку и адрес <span className="font-mono text-slate-300">host:port</span>.
+            </p>
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-300 font-medium" htmlFor="admin-pub-proxy-label">
+                Название (опционально)
+              </label>
+              <input
+                id="admin-pub-proxy-label"
+                type="text"
+                placeholder="Например: NL #1 или Germany Mobile"
+                value={pubProxyLabel}
+                onChange={(e) => setPubProxyLabel(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs min-h-[42px]"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-300 font-medium" htmlFor="admin-pub-proxy-raw">
+                Список прокси (один или несколько построчно)
+              </label>
+              <textarea
+                id="admin-pub-proxy-raw"
+                rows={4}
+                placeholder={'socks5://user:pass@ip:port\nDE #1 | ip:port:user:pass'}
+                value={pubProxyRaw}
+                onChange={(e) => setPubProxyRaw(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono"
+              />
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Форматы: <span className="font-mono">socks5://user:pass@ip:port</span>,{' '}
+                <span className="font-mono">ip:port:user:pass</span> или{' '}
+                <span className="font-mono">Метка | прокси</span>.
+              </p>
+            </div>
+            <button
+              type="submit"
+              disabled={pubProxyBusy || !pubProxyRaw.trim()}
+              className="liquid-btn-primary w-full rounded-xl py-2.5 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[44px]"
+            >
+              {pubProxyBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Globe className="h-3.5 w-3.5" />}
+              Добавить для лицензий
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <h3 className="font-display text-base font-semibold text-white">
+                Пул публичных прокси ({(overview?.public_proxies ?? []).length})
+              </h3>
+              <span className="text-xs font-mono text-slate-400">
+                Активно: {overview?.stats.public_proxies_count ?? 0}
+              </span>
+            </div>
+
+            {(overview?.public_proxies ?? []).length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500">
+                Публичных прокси пока нет. Добавьте хотя бы один слева — он сразу появится у лицензионных пользователей.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[480px] overflow-y-auto pr-0.5">
+                {(overview?.public_proxies ?? []).map((pub) => (
+                  <div key={pub.id} className="liquid-tile rounded-xl p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-2 w-2 rounded-full shrink-0 ${
+                              pub.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+                            }`}
+                          />
+                          <span className="text-xs font-semibold text-white truncate">{pub.label}</span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
+                            {pub.enabled ? 'Вкл' : 'Пауза'}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-400 mt-0.5 break-all">
+                          {pub.masked_url}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={pubProxyBusy}
+                          onClick={() => handleTestPublicProxy(pub)}
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                        >
+                          <Activity className="h-3 w-3 text-sky-400" />
+                          Тест
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pubProxyBusy}
+                          onClick={() => handleTogglePublicProxy(pub)}
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                        >
+                          <Power className={`h-3 w-3 ${pub.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
+                          {pub.enabled ? 'Пауза' : 'Вкл.'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pubProxyBusy}
+                          onClick={() => handleDeletePublicProxy(pub)}
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {pubProxyTest?.id === pub.id ? (
+                      <div
+                        className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono border ${
+                          pubProxyTest.ok
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                            : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                        }`}
+                      >
+                        {pubProxyTest.detail}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
       {section === 'database' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="liquid-glass rounded-2xl p-5 space-y-4">
@@ -2775,8 +3125,9 @@ const AdminTab: React.FC<{
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
               Единый ZIP-архив включает <span className="font-mono text-slate-200">licenses.json</span>,{' '}
-              <span className="font-mono text-slate-200">tickets.json</span> и{' '}
-              <span className="font-mono text-slate-200">proxies.json</span>.
+              <span className="font-mono text-slate-200">tickets.json</span>,{' '}
+              <span className="font-mono text-slate-200">proxies.json</span> и{' '}
+              <span className="font-mono text-slate-200">public_proxies.json</span>.
             </p>
             <button
               type="button"
@@ -2838,10 +3189,14 @@ const AdminTab: React.FC<{
 const DEFAULT_PROXY: ProxySummary = {
   configured: false,
   enabled: false,
+  mode: 'none',
+  public_id: null,
+  public_label: null,
   masked_url: '',
   scheme: null,
   host: null,
   port: null,
+  public_proxies: [],
 };
 
 const DEFAULT_ACCESS: AccessSummary = {

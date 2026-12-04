@@ -73,6 +73,7 @@ DATA_DIR = os.getenv("DATA_DIR", "data")
 DB_FILE = os.path.join(DATA_DIR, "licenses.json")
 TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
 PROXIES_FILE = os.path.join(DATA_DIR, "proxies.json")
+PUBLIC_PROXIES_FILE = os.path.join(DATA_DIR, "public_proxies.json")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 WEBAPP_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
@@ -99,8 +100,9 @@ licenses_db: List[Dict[str, Any]] = []
 # Хранилище тикетов поддержки
 tickets_db: Dict[str, Any] = {"next_id": 1, "tickets": []}
 
-# Хранилище персональных прокси пользователей
+# Хранилище персональных прокси пользователей и публичных прокси от админа
 user_proxies_db: Dict[str, Dict[str, Any]] = {}
+public_proxies_db: List[Dict[str, Any]] = []
 
 # Временное хранилище активных клиентов Telethon:
 active_sessions: Dict[int, Dict[str, Any]] = {}
@@ -148,6 +150,7 @@ class AdminStates(StatesGroup):
     waiting_lic_amount_count = State()
     waiting_lic_amount_duration = State()
     waiting_lic_del_target = State()
+    waiting_for_public_proxy = State()
 
 
 class SupportStates(StatesGroup):
@@ -725,21 +728,24 @@ def create_database_zip() -> Tuple[str, int, int, int]:
             zf.writestr("tickets.json", json.dumps(tickets_db, ensure_ascii=False, indent=2))
         if user_proxies_db:
             zf.writestr("proxies.json", json.dumps(user_proxies_db, ensure_ascii=False, indent=2))
+        if public_proxies_db:
+            zf.writestr("public_proxies.json", json.dumps(public_proxies_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
 
 
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
-    Извлекает licenses.json (и при наличии tickets.json, proxies.json) из загруженного .zip архива
+    Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json) из загруженного .zip архива
     и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
         tickets_member: Optional[str] = None
         proxies_member: Optional[str] = None
+        public_proxies_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -753,6 +759,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 tickets_member = info.filename
             elif base_name == "proxies.json" and proxies_member is None:
                 proxies_member = info.filename
+            elif base_name == "public_proxies.json" and public_proxies_member is None:
+                public_proxies_member = info.filename
 
         if not json_member:
             raise ValueError("Внутри .zip архива не найден файл licenses.json.")
@@ -767,6 +775,9 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         proxies_raw: Optional[bytes] = None
         if proxies_member and zf.getinfo(proxies_member).file_size <= 10 * 1024 * 1024:
             proxies_raw = zf.read(proxies_member)
+        public_proxies_raw: Optional[bytes] = None
+        if public_proxies_member and zf.getinfo(public_proxies_member).file_size <= 10 * 1024 * 1024:
+            public_proxies_raw = zf.read(public_proxies_member)
 
     parsed_json = json.loads(raw_bytes.decode("utf-8"))
     restored = parse_and_validate_db_data(parsed_json)
@@ -792,16 +803,43 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
             if isinstance(parsed_proxies, dict):
                 cleaned_proxies: Dict[str, Dict[str, Any]] = {}
                 for k, v in parsed_proxies.items():
-                    if str(k).isdigit() and isinstance(v, dict) and isinstance(v.get("url"), str):
-                        cleaned_proxies[str(k)] = {
-                            "url": v["url"],
+                    if str(k).isdigit() and isinstance(v, dict):
+                        entry: Dict[str, Any] = {
+                            "mode": str(v.get("mode") or ("public" if v.get("public_id") else "personal")),
                             "enabled": bool(v.get("enabled", True)),
                             "updated_at": float(v.get("updated_at") or time.time()),
                         }
+                        if isinstance(v.get("url"), str):
+                            entry["url"] = v["url"]
+                        if isinstance(v.get("public_id"), str):
+                            entry["public_id"] = v["public_id"]
+                        if entry.get("url") or entry.get("public_id"):
+                            cleaned_proxies[str(k)] = entry
                 user_proxies_db = cleaned_proxies
                 save_proxies_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить proxies.json из архива: {e}")
+
+    if public_proxies_raw is not None:
+        try:
+            parsed_pub = json.loads(public_proxies_raw.decode("utf-8"))
+            if isinstance(parsed_pub, list):
+                cleaned_pub: List[Dict[str, Any]] = []
+                for item in parsed_pub:
+                    if isinstance(item, dict) and isinstance(item.get("url"), str):
+                        cleaned_pub.append(
+                            {
+                                "id": str(item.get("id") or secrets.token_hex(4)),
+                                "label": str(item.get("label") or "Публичный прокси")[:40],
+                                "url": item["url"],
+                                "enabled": bool(item.get("enabled", True)),
+                                "created_at": float(item.get("created_at") or time.time()),
+                            }
+                        )
+                public_proxies_db = cleaned_pub
+                save_public_proxies_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить public_proxies.json из архива: {e}")
 
     now = time.time()
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
@@ -1004,11 +1042,17 @@ def get_settings_hub_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def get_proxy_keyboard(has_proxy: bool, enabled: bool) -> InlineKeyboardMarkup:
+def get_proxy_keyboard(
+    has_proxy: bool,
+    enabled: bool,
+    is_public: bool = False,
+    public_proxies: Optional[List[Dict[str, Any]]] = None,
+    active_public_id: Optional[str] = None,
+) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text="✏️ Задать / изменить прокси" if has_proxy else "➕ Добавить прокси",
+                text="✏️ Задать / изменить свой прокси" if (has_proxy and not is_public) else "➕ Добавить свой прокси",
                 callback_data="proxy_set",
             )
         ]
@@ -1023,7 +1067,23 @@ def get_proxy_keyboard(has_proxy: bool, enabled: bool) -> InlineKeyboardMarkup:
         )
         rows.append(
             [
-                InlineKeyboardButton(text="🗑 Удалить прокси", callback_data="proxy_delete")
+                InlineKeyboardButton(
+                    text="🗑 Сбросить выбор" if is_public else "🗑 Удалить свой прокси",
+                    callback_data="proxy_delete",
+                )
+            ]
+        )
+    for pub in (public_proxies or [])[:8]:
+        pub_id = str(pub.get("id") or "")
+        pub_label = str(pub.get("label") or "Публичный прокси")
+        is_selected = is_public and enabled and active_public_id == pub_id
+        btn_text = f"✅ {pub_label}" if is_selected else f"🌐 Выбрать: {pub_label}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=btn_text[:60],
+                    callback_data=f"proxy_use_public:{pub_id}",
+                )
             ]
         )
     rows.append(
@@ -1037,11 +1097,17 @@ def get_proxy_keyboard(has_proxy: bool, enabled: bool) -> InlineKeyboardMarkup:
 
 def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
     open_cnt = sum(1 for t in tickets_db.get("tickets", []) if t.get("status") == "open")
+    pub_cnt = len(public_proxies_db)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text=f"🎫 Тикеты поддержки ({open_cnt})", callback_data="admin_tickets_open"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🌐 Публичные прокси ({pub_cnt})", callback_data="admin_public_proxies"
                 )
             ],
             [
@@ -1397,18 +1463,157 @@ def load_proxies_db() -> None:
         if isinstance(data, dict):
             cleaned: Dict[str, Dict[str, Any]] = {}
             for k, v in data.items():
-                if str(k).isdigit() and isinstance(v, dict) and isinstance(v.get("url"), str):
-                    cleaned[str(k)] = {
-                        "url": v["url"],
+                if str(k).isdigit() and isinstance(v, dict):
+                    entry: Dict[str, Any] = {
+                        "mode": str(v.get("mode") or ("public" if v.get("public_id") else "personal")),
                         "enabled": bool(v.get("enabled", True)),
                         "updated_at": float(v.get("updated_at") or time.time()),
                     }
+                    if isinstance(v.get("url"), str):
+                        entry["url"] = v["url"]
+                    if isinstance(v.get("public_id"), str):
+                        entry["public_id"] = v["public_id"]
+                    if entry.get("url") or entry.get("public_id"):
+                        cleaned[str(k)] = entry
             user_proxies_db = cleaned
         else:
             user_proxies_db = {}
     except Exception as e:
         logger.error(f"Ошибка загрузки базы прокси {PROXIES_FILE}: {e}")
         user_proxies_db = {}
+
+
+def save_public_proxies_db() -> None:
+    """Атомарно сохраняет пул публичных прокси от администратора на диск."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{PUBLIC_PROXIES_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(public_proxies_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, PUBLIC_PROXIES_FILE)
+
+
+def load_public_proxies_db() -> None:
+    """Загружает пул публичных прокси с диска."""
+    global public_proxies_db
+    if not os.path.exists(PUBLIC_PROXIES_FILE):
+        public_proxies_db = []
+        return
+    try:
+        with open(PUBLIC_PROXIES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            cleaned: List[Dict[str, Any]] = []
+            for item in data:
+                if isinstance(item, dict) and isinstance(item.get("url"), str):
+                    cleaned.append(
+                        {
+                            "id": str(item.get("id") or secrets.token_hex(4)),
+                            "label": str(item.get("label") or "Публичный прокси")[:40],
+                            "url": item["url"],
+                            "enabled": bool(item.get("enabled", True)),
+                            "created_at": float(item.get("created_at") or time.time()),
+                        }
+                    )
+            public_proxies_db = cleaned
+        else:
+            public_proxies_db = []
+    except Exception as e:
+        logger.error(f"Ошибка загрузки публичных прокси {PUBLIC_PROXIES_FILE}: {e}")
+        public_proxies_db = []
+
+
+def find_public_proxy(proxy_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not proxy_id:
+        return None
+    for item in public_proxies_db:
+        if str(item.get("id")) == str(proxy_id):
+            return item
+    return None
+
+
+def get_active_public_proxies() -> List[Dict[str, Any]]:
+    return [p for p in public_proxies_db if p.get("enabled", True) and p.get("url")]
+
+
+def mask_public_proxy_for_user(url: str) -> str:
+    """Показывает пользователям только протокол, хост и порт публичного прокси без логина и пароля."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        host_disp = f"[{host}]" if ":" in host else host
+        port = parsed.port
+        scheme = parsed.scheme or "socks5"
+        return f"{scheme}://{host_disp}:{port}"
+    except Exception:
+        return "proxy"
+
+
+def parse_public_proxy_line(
+    raw_line: str, default_label: Optional[str] = None
+) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+    """
+    Разбирает строку вида:
+      'Название | socks5://user:pass@ip:port'
+      'socks5://user:pass@ip:port # Название'
+      'socks5://user:pass@ip:port'
+    Возвращает (label, normalized_url, proxy_dict).
+    """
+    line = (raw_line or "").strip()
+    if not line:
+        return None, None, None
+
+    label = (default_label or "").strip() or None
+    raw_proxy = line
+    if "|" in line:
+        left, right = line.split("|", 1)
+        if "://" in left or left.strip().count(":") >= 1 and any(c.isdigit() for c in left):
+            raw_proxy = left.strip()
+            label = label or right.strip()
+        else:
+            label = label or left.strip()
+            raw_proxy = right.strip()
+    elif " #" in line:
+        left, right = line.split(" #", 1)
+        raw_proxy = left.strip()
+        label = label or right.strip()
+
+    norm_url, proxy_dict = parse_proxy_string(raw_proxy)
+    if not norm_url or not proxy_dict:
+        return None, None, None
+
+    if not label:
+        label = f"{proxy_dict['proxy_type'].upper()} {proxy_dict['addr']}:{proxy_dict['port']}"
+    return label[:40], norm_url, proxy_dict
+
+
+def add_public_proxies_from_text(
+    raw_text: str, explicit_label: Optional[str] = None
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Добавляет один или несколько публичных прокси (по строкам) в public_proxies_db."""
+    added: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    for idx, line in enumerate(lines):
+        use_label = explicit_label.strip() if (explicit_label and len(lines) == 1) else (
+            f"{explicit_label.strip()} #{idx + 1}" if (explicit_label and explicit_label.strip()) else None
+        )
+        label, norm_url, _pdict = parse_public_proxy_line(line, default_label=use_label)
+        if not norm_url or not label:
+            errors.append(line)
+            continue
+        item = {
+            "id": secrets.token_hex(4),
+            "label": label,
+            "url": norm_url,
+            "enabled": True,
+            "created_at": time.time(),
+        }
+        public_proxies_db.append(item)
+        added.append(item)
+
+    if added:
+        save_public_proxies_db()
+    return added, errors
 
 
 def parse_proxy_string(raw: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
@@ -1500,35 +1705,66 @@ def get_user_proxy_record(user_id: int) -> Optional[Dict[str, Any]]:
     return user_proxies_db.get(str(user_id))
 
 
+def resolve_user_proxy_config(
+    user_id: Optional[int] = None,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]], str, Optional[Dict[str, Any]], bool]:
+    """
+    Возвращает (url, telethon_proxy_dict, mode, public_entry, is_enabled).
+    mode: 'public' | 'personal' | 'global' | 'none'.
+    """
+    if user_id is not None:
+        rec = user_proxies_db.get(str(user_id))
+        if rec:
+            mode = str(rec.get("mode") or ("public" if rec.get("public_id") else "personal"))
+            enabled = bool(rec.get("enabled", True))
+            if mode == "public" and rec.get("public_id"):
+                pub = find_public_proxy(rec.get("public_id"))
+                if pub and pub.get("url"):
+                    pub_enabled = bool(pub.get("enabled", True))
+                    if enabled and pub_enabled:
+                        _, pdict = parse_proxy_string(pub["url"])
+                        if pdict is not None:
+                            return pub["url"], pdict, "public", pub, True
+                    return pub["url"], None, "public", pub, False
+            elif rec.get("url"):
+                if enabled:
+                    _, pdict = parse_proxy_string(rec["url"])
+                    if pdict is not None:
+                        return rec["url"], pdict, "personal", None, True
+                return rec["url"], None, "personal", None, False
+
+    if PROXY_URL:
+        _, global_dict = parse_proxy_string(PROXY_URL)
+        if global_dict is None:
+            logger.warning(f"Некорректный PROXY_URL '{PROXY_URL}'")
+        else:
+            return PROXY_URL, global_dict, "global", None, True
+
+    return None, None, "none", None, False
+
+
 def get_telethon_proxy(user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """
     Возвращает словарь настроек прокси для Telethon:
-    сначала проверяет включённый персональный прокси пользователя, иначе глобальный PROXY_URL.
+    сначала проверяет выбранный персональный или публичный прокси пользователя, иначе глобальный PROXY_URL.
     """
-    if user_id is not None:
-        rec = user_proxies_db.get(str(user_id))
-        if rec and rec.get("enabled") and rec.get("url"):
-            _, pdict = parse_proxy_string(rec["url"])
-            if pdict is not None:
-                return pdict
-
-    if not PROXY_URL:
-        return None
-    _, global_dict = parse_proxy_string(PROXY_URL)
-    if global_dict is None:
-        logger.warning(f"Некорректный PROXY_URL '{PROXY_URL}'")
-    return global_dict
+    _url, pdict, _mode, _pub, _enabled = resolve_user_proxy_config(user_id)
+    return pdict
 
 
 def get_proxy_status_label(user_id: Optional[int] = None) -> str:
-    if user_id is not None:
-        rec = user_proxies_db.get(str(user_id))
-        if rec and rec.get("url"):
-            masked = mask_proxy_url(rec["url"])
-            if rec.get("enabled"):
-                return f"🟢 Персональный (<code>{html.escape(masked)}</code>)"
-            return f"⏸ Персональный выкл. (<code>{html.escape(masked)}</code>)"
-    if PROXY_URL:
+    url, _pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
+    if mode == "public" and pub:
+        lbl = html.escape(str(pub.get("label") or "Публичный"))
+        if enabled:
+            return f"🌐 Публичный ({lbl})"
+        return f"⏸ Публичный выкл. ({lbl})"
+    if mode == "personal" and url:
+        masked = mask_proxy_url(url)
+        if enabled:
+            return f"🟢 Персональный (<code>{html.escape(masked)}</code>)"
+        return f"⏸ Персональный выкл. (<code>{html.escape(masked)}</code>)"
+    if mode == "global":
         return "🌐 Серверный прокси (по умолчанию)"
     return "🔗 Прямое подключение сервера"
 
@@ -2113,13 +2349,58 @@ def build_admin_panel_text() -> str:
     all_tickets = tickets_db.get("tickets", [])
     open_t = sum(1 for t in all_tickets if t.get("status") == "open")
     closed_t = len(all_tickets) - open_t
+    active_pub = len(get_active_public_proxies())
+    total_pub = len(public_proxies_db)
     return (
         "🛠 <b>Панель администратора</b>\n\n"
         f"👥 Лицензий: <b>{total_lic}</b> (активных: <b>{active_lic}</b>)\n"
         f"📊 Всего конвертаций: <b>{total_conv}</b>\n"
+        f"🌐 Публичные прокси: <b>{active_pub}</b>/{total_pub} активных\n"
         f"🎫 Тикеты: <b>{open_t}</b> открытых / <b>{closed_t}</b> закрытых\n\n"
         "Выберите раздел или действие:"
     )
+
+
+def build_admin_public_proxies_text() -> str:
+    if not public_proxies_db:
+        return (
+            "🌐 <b>Публичные прокси для пользователей</b>\n\n"
+            "Список пуст. Вы можете добавить один или несколько SOCKS5/HTTP прокси — "
+            "все лицензионные пользователи смогут выбрать их в настройках прокси в 1 клик."
+        )
+    lines = ["🌐 <b>Публичные прокси для пользователей</b>\n"]
+    for idx, pub in enumerate(public_proxies_db, start=1):
+        icon = "🟢" if pub.get("enabled", True) else "⏸"
+        masked = mask_proxy_url(pub["url"])
+        lines.append(f"{idx}. {icon} <b>{html.escape(pub['label'])}</b> — <code>{html.escape(masked)}</code>")
+    lines.append("\nНажмите на прокси ниже для проверки, включения/паузы или удаления:")
+    return "\n".join(lines)
+
+
+def get_admin_public_proxies_keyboard() -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="➕ Добавить публичный прокси", callback_data="admin_pub_proxy_add")]
+    ]
+    for pub in public_proxies_db[:12]:
+        pid = pub["id"]
+        status_icon = "🟢" if pub.get("enabled", True) else "⏸"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{status_icon} {pub['label']}"[:28],
+                    callback_data=f"admin_pub_proxy_toggle:{pid}",
+                ),
+                InlineKeyboardButton(text="🧪 Тест", callback_data=f"admin_pub_proxy_test:{pid}"),
+                InlineKeyboardButton(text="🗑", callback_data=f"admin_pub_proxy_del:{pid}"),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🛠 В админ-панель", callback_data="admin_panel"),
+            InlineKeyboardButton(text="⬅️ В меню", callback_data="cancel_action"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_database_menu_text() -> str:
@@ -2824,6 +3105,133 @@ async def process_admin_lic_del_text(message: Message, state: FSMContext):
         )
 
 
+@router.callback_query(F.data == "admin_public_proxies", StateFilter("*"))
+async def process_admin_public_proxies(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    text = build_admin_public_proxies_text()
+    kb = get_admin_public_proxies_keyboard()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_pub_proxy_add", StateFilter("*"))
+async def process_admin_pub_proxy_add_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_for_public_proxy)
+    text = (
+        "➕ <b>Добавление публичных прокси</b>\n\n"
+        "Отправьте один или несколько прокси (по одному на строке) в формате:\n"
+        "• <code>Беларусь #1 | socks5://user:pass@ip:port</code>\n"
+        "• <code>socks5://user:pass@ip:port</code>\n"
+        "• <code>ip:port:user:pass</code> или <code>http://ip:port</code>\n\n"
+        "Все добавленные прокси станут доступны лицензионным пользователям без раскрытия пароля."
+    )
+    kb = get_admin_back_keyboard("admin_public_proxies", "⬅️ Назад к прокси")
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_for_public_proxy)
+async def process_admin_pub_proxy_input(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    added, errors = add_public_proxies_from_text(message.text or "")
+    if not added:
+        await message.answer(
+            "⚠️ Не удалось распознать ни одного прокси.\n"
+            "Пример: <code>Беларусь #1 | socks5://user:pass@1.2.3.4:1080</code>",
+            reply_markup=get_admin_back_keyboard("admin_public_proxies", "⬅️ Назад к прокси"),
+        )
+        return
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    await state.clear()
+    await enter_menu_mode(state)
+    summary = f"✅ Добавлено публичных прокси: <b>{len(added)}</b>."
+    if errors:
+        summary += f"\n⚠️ Пропущено некорректных строк: <b>{len(errors)}</b>."
+    await message.answer(
+        f"{summary}\n\n{build_admin_public_proxies_text()}",
+        reply_markup=get_admin_public_proxies_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("admin_pub_proxy_toggle:"), StateFilter("*"))
+async def process_admin_pub_proxy_toggle(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    pid = callback.data.split(":", 1)[1]
+    pub = find_public_proxy(pid)
+    if not pub:
+        await callback.answer("⚠️ Прокси не найден.", show_alert=True)
+        return
+    pub["enabled"] = not bool(pub.get("enabled", True))
+    save_public_proxies_db()
+    try:
+        await callback.message.edit_text(
+            build_admin_public_proxies_text(), reply_markup=get_admin_public_proxies_keyboard()
+        )
+    except Exception:
+        pass
+    await callback.answer("Прокси включён" if pub["enabled"] else "Прокси отключён")
+
+
+@router.callback_query(F.data.startswith("admin_pub_proxy_del:"), StateFilter("*"))
+async def process_admin_pub_proxy_del(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    pid = callback.data.split(":", 1)[1]
+    pub = find_public_proxy(pid)
+    if not pub:
+        await callback.answer("⚠️ Прокси не найден.", show_alert=True)
+        return
+    public_proxies_db[:] = [p for p in public_proxies_db if str(p.get("id")) != pid]
+    save_public_proxies_db()
+    try:
+        await callback.message.edit_text(
+            build_admin_public_proxies_text(), reply_markup=get_admin_public_proxies_keyboard()
+        )
+    except Exception:
+        pass
+    await callback.answer("🗑 Публичный прокси удалён")
+
+
+@router.callback_query(F.data.startswith("admin_pub_proxy_test:"), StateFilter("*"))
+async def process_admin_pub_proxy_test(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    pid = callback.data.split(":", 1)[1]
+    pub = find_public_proxy(pid)
+    if not pub or not pub.get("url"):
+        await callback.answer("⚠️ Прокси не найден.", show_alert=True)
+        return
+    _, pdict = parse_proxy_string(pub["url"])
+    if not pdict:
+        await callback.answer("⚠️ Некорректные параметры прокси.", show_alert=True)
+        return
+    await callback.answer("🧪 Проверяю соединение...")
+    ok, result_text = await test_proxy_connection(pdict, timeout=8.0)
+    full_text = f"<b>{html.escape(pub['label'])}</b>: {result_text}\n\n{build_admin_public_proxies_text()}"
+    try:
+        await callback.message.edit_text(full_text, reply_markup=get_admin_public_proxies_keyboard())
+    except Exception:
+        await callback.message.answer(full_text, reply_markup=get_admin_public_proxies_keyboard())
+
+
 # --- ВСПОМОГАТЕЛЬНАЯ ЛОГИКА СЕССИЙ И ОЧИСТКИ ---
 
 
@@ -3109,10 +3517,27 @@ async def process_open_settings_hub(callback: CallbackQuery, state: FSMContext):
 
 
 def build_proxy_menu_text(user_id: int) -> str:
-    rec = get_user_proxy_record(user_id)
-    if rec and rec.get("url"):
-        masked = mask_proxy_url(rec["url"])
-        status_line = "🟢 Включён (используется для входов и проверок)" if rec.get("enabled") else "⏸ Отключён (используется режим сервера)"
+    url, _pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
+    active_pub_list = get_active_public_proxies()
+    if mode == "public" and pub:
+        pub_label = html.escape(str(pub.get("label") or "Публичный прокси"))
+        pub_masked = html.escape(mask_public_proxy_for_user(pub["url"]))
+        status_line = (
+            "🟢 Включён (используется для входов и проверок)"
+            if enabled
+            else "⏸ Отключён или снят админом (используется режим сервера)"
+        )
+        personal_block = (
+            f"📌 <b>Текущий прокси:</b> 🌐 Публичный «{pub_label}» (<code>{pub_masked}</code>)\n"
+            f"⚙️ <b>Статус:</b> {status_line}\n"
+        )
+    elif mode == "personal" and url:
+        masked = mask_proxy_url(url)
+        status_line = (
+            "🟢 Включён (используется для входов и проверок)"
+            if enabled
+            else "⏸ Отключён (используется режим сервера)"
+        )
         personal_block = (
             f"📌 <b>Текущий прокси:</b> <code>{html.escape(masked)}</code>\n"
             f"⚙️ <b>Статус:</b> {status_line}\n"
@@ -3123,11 +3548,33 @@ def build_proxy_menu_text(user_id: int) -> str:
             "📌 <b>Текущий прокси:</b> <i>не задан</i>\n"
             f"⚙️ <b>Режим сейчас:</b> используется {server_fallback}\n"
         )
+
+    pub_hint = ""
+    if active_pub_list:
+        pub_hint = (
+            f"\n🌐 <b>Доступны публичные прокси от админа ({len(active_pub_list)}):</b> "
+            "можно выбрать любой кнопкой ниже в 1 клик.\n"
+        )
     return (
-        "🌐 <b>Настройки персонального прокси</b>\n\n"
-        f"{personal_block}\n"
+        "🌐 <b>Настройки прокси</b>\n\n"
+        f"{personal_block}"
+        f"{pub_hint}\n"
         "Поддерживаются протоколы <code>SOCKS5</code>, <code>SOCKS4</code> и <code>HTTP</code>.\n"
-        "Если персональный прокси включён, все запросы кода, QR-входы, проверки и конвертации идут через ваш IP."
+        "Если прокси включён, все запросы кода, QR-входы, проверки и конвертации идут через выбранный IP."
+    )
+
+
+def _get_proxy_kb_for_user(user_id: int) -> InlineKeyboardMarkup:
+    url, _pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
+    has_proxy = mode in ("personal", "public") and bool(url)
+    is_public = mode == "public"
+    active_pub_id = str(pub.get("id")) if pub else None
+    return get_proxy_keyboard(
+        has_proxy=has_proxy,
+        enabled=enabled,
+        is_public=is_public,
+        public_proxies=get_active_public_proxies(),
+        active_public_id=active_pub_id,
     )
 
 
@@ -3135,11 +3582,8 @@ async def show_proxy_settings(
     target_message: Message, state: FSMContext, user_id: int, edit: bool = False
 ) -> None:
     await enter_menu_mode(state)
-    rec = get_user_proxy_record(user_id)
-    has_proxy = bool(rec and rec.get("url"))
-    enabled = bool(rec and rec.get("enabled"))
     text = build_proxy_menu_text(user_id)
-    kb = get_proxy_keyboard(has_proxy, enabled)
+    kb = _get_proxy_kb_for_user(user_id)
     if edit:
         try:
             await target_message.edit_text(text, reply_markup=kb)
@@ -3248,6 +3692,7 @@ async def process_proxy_input(message: Message, state: FSMContext):
         return
 
     user_proxies_db[str(user_id)] = {
+        "mode": "personal",
         "url": norm_url,
         "enabled": True,
         "updated_at": time.time(),
@@ -3263,8 +3708,42 @@ async def process_proxy_input(message: Message, state: FSMContext):
     await message.answer(
         f"✅ Персональный прокси сохранён и включён:\n<code>{html.escape(mask_proxy_url(norm_url))}</code>\n\n"
         + build_proxy_menu_text(user_id),
-        reply_markup=get_proxy_keyboard(True, True),
+        reply_markup=_get_proxy_kb_for_user(user_id),
     )
+
+
+@router.callback_query(F.data.startswith("proxy_use_public:"), StateFilter("*"))
+async def process_proxy_use_public(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    pub_id = callback.data.split(":", 1)[1]
+    pub = find_public_proxy(pub_id)
+    if not pub or not pub.get("enabled", True):
+        await callback.answer("⚠️ Этот публичный прокси недоступен.", show_alert=True)
+        await show_proxy_settings(callback.message, state, user_id, edit=True)
+        return
+
+    prev = user_proxies_db.get(str(user_id)) or {}
+    entry: Dict[str, Any] = {
+        "mode": "public",
+        "public_id": pub_id,
+        "enabled": True,
+        "updated_at": time.time(),
+    }
+    if isinstance(prev.get("url"), str):
+        entry["url"] = prev["url"]
+    user_proxies_db[str(user_id)] = entry
+    save_proxies_db()
+
+    await show_proxy_settings(callback.message, state, user_id, edit=True)
+    await callback.answer(f"🌐 Выбран: {pub['label']}")
 
 
 @router.callback_query(F.data == "proxy_toggle", StateFilter("*"))
@@ -3279,12 +3758,19 @@ async def process_proxy_toggle(callback: CallbackQuery, state: FSMContext):
         return
 
     rec = get_user_proxy_record(user_id)
-    if not rec or not rec.get("url"):
+    if not rec or (not rec.get("url") and not rec.get("public_id")):
         await callback.answer("⚠️ Прокси не задан.", show_alert=True)
         await show_proxy_settings(callback.message, state, user_id, edit=True)
         return
 
-    rec["enabled"] = not bool(rec.get("enabled"))
+    if str(rec.get("mode") or "") == "public":
+        pub = find_public_proxy(rec.get("public_id"))
+        if not pub or not pub.get("enabled", True):
+            await callback.answer("⚠️ Этот публичный прокси отключён или удалён администратором.", show_alert=True)
+            await show_proxy_settings(callback.message, state, user_id, edit=True)
+            return
+
+    rec["enabled"] = not bool(rec.get("enabled", True))
     rec["updated_at"] = time.time()
     save_proxies_db()
     await show_proxy_settings(callback.message, state, user_id, edit=True)
@@ -3302,9 +3788,19 @@ async def process_proxy_delete(callback: CallbackQuery, state: FSMContext):
         await deny_access_callback(callback, status, record)
         return
 
-    removed = user_proxies_db.pop(str(user_id), None)
-    if removed is not None:
+    rec = get_user_proxy_record(user_id)
+    removed = None
+    if rec and rec.get("mode") == "public" and rec.get("url"):
+        rec["mode"] = "personal"
+        rec.pop("public_id", None)
+        rec["enabled"] = False
+        rec["updated_at"] = time.time()
         save_proxies_db()
+        removed = rec
+    else:
+        removed = user_proxies_db.pop(str(user_id), None)
+        if removed is not None:
+            save_proxies_db()
     await show_proxy_settings(callback.message, state, user_id, edit=True)
     await callback.answer("🗑 Прокси удалён" if removed else "Прокси не найден")
 
@@ -3320,12 +3816,15 @@ async def process_proxy_test(callback: CallbackQuery, state: FSMContext):
         await deny_access_callback(callback, status, record)
         return
 
-    rec = get_user_proxy_record(user_id)
-    if not rec or not rec.get("url"):
-        await callback.answer("⚠️ Сначала добавьте прокси.", show_alert=True)
+    url, _pdict, mode, pub, _enabled = resolve_user_proxy_config(user_id)
+    if mode not in ("personal", "public") or not url:
+        await callback.answer("⚠️ Сначала добавьте или выберите прокси.", show_alert=True)
+        return
+    if mode == "public" and pub and not pub.get("enabled", True):
+        await callback.answer("⚠️ Этот публичный прокси отключён администратором.", show_alert=True)
         return
 
-    _, proxy_dict = parse_proxy_string(rec["url"])
+    _, proxy_dict = parse_proxy_string(url)
     if not proxy_dict:
         await callback.answer("⚠️ Некорректная конфигурация прокси.", show_alert=True)
         return
@@ -3333,7 +3832,7 @@ async def process_proxy_test(callback: CallbackQuery, state: FSMContext):
     await callback.answer("🧪 Проверяю соединение...")
     ok, result_text = await test_proxy_connection(proxy_dict, timeout=8.0)
     await enter_menu_mode(state)
-    kb = get_proxy_keyboard(True, bool(rec.get("enabled")))
+    kb = _get_proxy_kb_for_user(user_id)
     full_text = f"{result_text}\n\n{build_proxy_menu_text(user_id)}"
     try:
         await callback.message.edit_text(full_text, reply_markup=kb)
@@ -3446,7 +3945,7 @@ def find_tdata_directory(root_dir: str) -> Optional[str]:
 
 def build_api_from_json(json_data: Optional[Dict[str, Any]]):
     """Создаёт параметры API TelegramDesktop на основе .json (если он предоставлен)."""
-    api_params = API.TelegramDesktop.Generate()
+    _, api_params = create_api_profile("desktop")
     if not json_data:
         return api_params
 
@@ -3669,7 +4168,7 @@ async def convert_single_tdata_account(
     client: Optional[TelegramClient] = None
 
     phone_str: Optional[str] = None
-    user_id = getattr(acc, "UserId", None)
+    resolved_uid = getattr(acc, "UserId", None)
     first_name = None
     last_name = None
     username = None
@@ -3681,13 +4180,13 @@ async def convert_single_tdata_account(
         client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
 
         async def _fetch_profile() -> None:
-            nonlocal user_id, first_name, last_name, username, phone_str, register_time
+            nonlocal resolved_uid, first_name, last_name, username, phone_str, register_time
             assert client is not None
             await client.connect()
             if await client.is_user_authorized():
                 me = await client.get_me()
                 if me:
-                    user_id = me.id
+                    resolved_uid = me.id
                     first_name = me.first_name
                     last_name = me.last_name
                     username = me.username
@@ -3711,7 +4210,7 @@ async def convert_single_tdata_account(
     finally:
         await safe_disconnect_client(client, save_session=True)
 
-    file_label = phone_str or (str(user_id) if user_id else f"account_{acc_index + 1}")
+    file_label = phone_str or (str(resolved_uid) if resolved_uid else f"account_{acc_index + 1}")
     raw_session_file = f"{tmp_base}.session"
     if not os.path.exists(raw_session_file):
         raise ValueError("Не удалось сформировать файл .session из выбранного аккаунта TData.")
@@ -3738,7 +4237,7 @@ async def convert_single_tdata_account(
         ),
         "lang_code": getattr(api_obj, "lang_code", API.TelegramDesktop.lang_code),
         "twoFA": None,
-        "user_id": user_id,
+        "user_id": resolved_uid,
         "first_name": first_name,
         "last_name": last_name,
         "username": username,
@@ -6332,24 +6831,75 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
     }
 
 
+def serialize_public_proxies_for_user(user_id: int) -> List[Dict[str, Any]]:
+    rec = get_user_proxy_record(user_id) or {}
+    rec_mode = str(rec.get("mode") or ("public" if rec.get("public_id") else "personal"))
+    rec_pub_id = str(rec.get("public_id") or "")
+    rec_enabled = bool(rec.get("enabled", True))
+    out: List[Dict[str, Any]] = []
+    for pub in get_active_public_proxies():
+        _, pdict = parse_proxy_string(pub["url"])
+        out.append(
+            {
+                "id": pub["id"],
+                "label": pub["label"],
+                "masked_url": mask_public_proxy_for_user(pub["url"]),
+                "scheme": pdict.get("proxy_type") if pdict else None,
+                "host": pdict.get("addr") if pdict else None,
+                "port": pdict.get("port") if pdict else None,
+                "selected": rec_mode == "public" and rec_enabled and rec_pub_id == str(pub["id"]),
+            }
+        )
+    return out
+
+
+def serialize_public_proxies_for_admin() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for pub in public_proxies_db:
+        _, pdict = parse_proxy_string(pub["url"])
+        out.append(
+            {
+                "id": pub["id"],
+                "label": pub["label"],
+                "enabled": bool(pub.get("enabled", True)),
+                "masked_url": mask_proxy_url(pub["url"]),
+                "scheme": pdict.get("proxy_type") if pdict else None,
+                "host": pdict.get("addr") if pdict else None,
+                "port": pdict.get("port") if pdict else None,
+                "created_at": pub.get("created_at"),
+            }
+        )
+    return out
+
+
 def serialize_proxy_summary(user_id: int) -> Dict[str, Any]:
-    rec = get_user_proxy_record(user_id)
-    if not rec or not rec.get("url"):
+    public_list = serialize_public_proxies_for_user(user_id)
+    url, _pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
+    if mode not in ("personal", "public") or not url:
         return {
             "configured": False,
             "enabled": False,
+            "mode": "none",
+            "public_id": None,
+            "public_label": None,
             "masked_url": "",
             "scheme": None,
             "host": None,
             "port": None,
+            "public_proxies": public_list,
         }
+    _, parsed_dict = parse_proxy_string(url)
     return {
         "configured": True,
-        "enabled": bool(rec.get("enabled", True)),
-        "masked_url": mask_proxy_url(rec["url"]),
-        "scheme": rec.get("scheme"),
-        "host": rec.get("host"),
-        "port": rec.get("port"),
+        "enabled": enabled,
+        "mode": mode,
+        "public_id": str(pub["id"]) if pub else None,
+        "public_label": str(pub["label"]) if pub else None,
+        "masked_url": mask_public_proxy_for_user(url) if mode == "public" else mask_proxy_url(url),
+        "scheme": parsed_dict.get("proxy_type") if parsed_dict else None,
+        "host": parsed_dict.get("addr") if parsed_dict else None,
+        "port": parsed_dict.get("port") if parsed_dict else None,
+        "public_proxies": public_list,
     }
 
 
@@ -7324,13 +7874,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             )
 
         user_proxies_db[str(uid)] = {
+            "mode": "personal",
             "url": parsed_url,
             "enabled": True,
-            "scheme": proxy_dict["scheme"],
-            "host": proxy_dict["host"],
-            "port": proxy_dict["port"],
-            "username": proxy_dict.get("username"),
-            "password": proxy_dict.get("password"),
             "updated_at": time.time(),
         }
         save_proxies_db()
@@ -7342,12 +7888,46 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             }
         )
 
+    async def handle_proxy_select_public(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        pub_id = str(body.get("id") or "").strip()
+        pub = find_public_proxy(pub_id)
+        if not pub or not pub.get("enabled", True):
+            return web.json_response({"error": "Выбранный публичный прокси недоступен."}, status=404)
+
+        prev = user_proxies_db.get(str(uid)) or {}
+        entry: Dict[str, Any] = {
+            "mode": "public",
+            "public_id": pub_id,
+            "enabled": True,
+            "updated_at": time.time(),
+        }
+        if isinstance(prev.get("url"), str):
+            entry["url"] = prev["url"]
+        user_proxies_db[str(uid)] = entry
+        save_proxies_db()
+        _, p_dict = parse_proxy_string(pub["url"])
+        test_res = {"ok": True, "detail": "Активирован"}
+        if p_dict:
+            ok, detail = await test_proxy_connection(p_dict)
+            test_res = {"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)}
+        return web.json_response({"proxy": serialize_proxy_summary(uid), "test": test_res})
+
     async def handle_proxy_toggle(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
         rec = get_user_proxy_record(uid)
-        if not rec:
+        if not rec or (not rec.get("url") and not rec.get("public_id")):
             return web.json_response({"error": "Прокси ещё не настроен."}, status=404)
+        if str(rec.get("mode") or "") == "public":
+            pub = find_public_proxy(rec.get("public_id"))
+            if not pub or not pub.get("enabled", True):
+                return web.json_response(
+                    {"error": "Этот публичный прокси отключён или удалён администратором."},
+                    status=400,
+                )
         rec["enabled"] = not bool(rec.get("enabled", True))
         rec["updated_at"] = time.time()
         save_proxies_db()
@@ -7356,19 +7936,28 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     async def handle_proxy_test(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
-        rec = get_user_proxy_record(uid)
-        if not rec or not rec.get("url"):
-            return web.json_response({"error": "Сначала добавьте прокси."}, status=404)
-        _, p_dict = parse_proxy_string(rec["url"])
+        url, _pdict, mode, pub, _enabled = resolve_user_proxy_config(uid)
+        if mode not in ("personal", "public") or not url:
+            return web.json_response({"error": "Сначала добавьте или выберите прокси."}, status=404)
+        if mode == "public" and pub and not pub.get("enabled", True):
+            return web.json_response({"error": "Этот публичный прокси отключён администратором."}, status=400)
+        _, p_dict = parse_proxy_string(url)
         if not p_dict:
-            return web.json_response({"error": "Ошибка параметров сохранённого прокси."}, status=400)
+            return web.json_response({"error": "Ошибка параметров прокси."}, status=400)
         ok, detail = await test_proxy_connection(p_dict)
         return web.json_response({"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)})
 
     async def handle_proxy_delete(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
-        user_proxies_db.pop(str(uid), None)
+        rec = get_user_proxy_record(uid)
+        if rec and rec.get("mode") == "public" and rec.get("url"):
+            rec["mode"] = "personal"
+            rec.pop("public_id", None)
+            rec["enabled"] = False
+            rec["updated_at"] = time.time()
+        else:
+            user_proxies_db.pop(str(uid), None)
         save_proxies_db()
         return web.json_response({"proxy": serialize_proxy_summary(uid)})
 
@@ -7514,9 +8103,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "open_tickets": open_t,
                     "closed_tickets": closed_t,
                     "proxies_count": len(user_proxies_db),
+                    "public_proxies_count": len(get_active_public_proxies()),
                 },
                 "licenses": licenses_out,
                 "tickets": all_tickets,
+                "public_proxies": serialize_public_proxies_for_admin(),
             }
         )
 
@@ -7726,6 +8317,63 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             status=404,
         )
 
+    async def handle_admin_public_proxy_add(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        raw = str(body.get("raw") or "").strip()
+        label = str(body.get("label") or "").strip() or None
+        if not raw:
+            return web.json_response({"error": "Укажите строку прокси."}, status=400)
+        added, errors = add_public_proxies_from_text(raw, explicit_label=label)
+        if not added:
+            return web.json_response(
+                {"error": "Неверный формат прокси. Используйте socks5://user:pass@ip:port или ip:port:user:pass."},
+                status=400,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "added_count": len(added),
+                "skipped_count": len(errors),
+                "public_proxies": serialize_public_proxies_for_admin(),
+            }
+        )
+
+    async def handle_admin_public_proxy_toggle(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        pid = str(body.get("id") or "").strip()
+        pub = find_public_proxy(pid)
+        if not pub:
+            return web.json_response({"error": "Публичный прокси не найден."}, status=404)
+        pub["enabled"] = not bool(pub.get("enabled", True))
+        save_public_proxies_db()
+        return web.json_response({"ok": True, "public_proxies": serialize_public_proxies_for_admin()})
+
+    async def handle_admin_public_proxy_test(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        pid = str(body.get("id") or "").strip()
+        pub = find_public_proxy(pid)
+        if not pub or not pub.get("url"):
+            return web.json_response({"error": "Публичный прокси не найден."}, status=404)
+        _, p_dict = parse_proxy_string(pub["url"])
+        if not p_dict:
+            return web.json_response({"error": "Некорректная конфигурация прокси."}, status=400)
+        ok, detail = await test_proxy_connection(p_dict)
+        return web.json_response({"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)})
+
+    async def handle_admin_public_proxy_delete(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        pid = str(body.get("id") or "").strip()
+        pub = find_public_proxy(pid)
+        if not pub:
+            return web.json_response({"error": "Публичный прокси не найден."}, status=404)
+        public_proxies_db[:] = [p for p in public_proxies_db if str(p.get("id")) != pid]
+        save_public_proxies_db()
+        return web.json_response({"ok": True, "public_proxies": serialize_public_proxies_for_admin()})
+
     app.router.add_get("/api/webapp/health", handle_health)
     app.router.add_get("/api/webapp/bootstrap", handle_bootstrap)
     app.router.add_post("/api/webapp/auth/send-code", handle_auth_send_code)
@@ -7741,6 +8389,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/webapp/download/{token}", handle_download_artifact)
     app.router.add_post("/api/webapp/send-to-chat", handle_send_to_chat)
     app.router.add_post("/api/webapp/proxy/set", handle_proxy_set)
+    app.router.add_post("/api/webapp/proxy/select-public", handle_proxy_select_public)
     app.router.add_post("/api/webapp/proxy/toggle", handle_proxy_toggle)
     app.router.add_post("/api/webapp/proxy/test", handle_proxy_test)
     app.router.add_post("/api/webapp/proxy/delete", handle_proxy_delete)
@@ -7757,6 +8406,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/tickets/reply", handle_admin_ticket_reply)
     app.router.add_post("/api/webapp/admin/tickets/close", handle_admin_ticket_close)
     app.router.add_post("/api/webapp/admin/tickets/reopen", handle_admin_ticket_reopen)
+    app.router.add_post("/api/webapp/admin/public-proxies/add", handle_admin_public_proxy_add)
+    app.router.add_post("/api/webapp/admin/public-proxies/toggle", handle_admin_public_proxy_toggle)
+    app.router.add_post("/api/webapp/admin/public-proxies/test", handle_admin_public_proxy_test)
+    app.router.add_post("/api/webapp/admin/public-proxies/delete", handle_admin_public_proxy_delete)
 
     assets_dir = os.path.join(WEBAPP_DIST_DIR, "assets")
     if os.path.isdir(assets_dir):
@@ -7838,6 +8491,7 @@ async def main():
     load_licenses_db()
     load_tickets_db()
     load_proxies_db()
+    load_public_proxies_db()
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
