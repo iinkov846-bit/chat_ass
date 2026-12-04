@@ -715,10 +715,10 @@ const FORMAT_OPTIONS: {
 ];
 
 const API_PROFILES: { id: ApiProfile; label: string }[] = [
-  { id: 'desktop', label: 'Desktop' },
+  { id: 'android', label: 'Android' },
   { id: 'ios', label: 'iOS' },
   { id: 'macos', label: 'macOS' },
-  { id: 'android', label: 'Android' },
+  { id: 'desktop', label: 'Desktop' },
 ];
 
 const SessionStudioTab: React.FC<{
@@ -729,7 +729,7 @@ const SessionStudioTab: React.FC<{
 }> = ({ proxy, onAccessUpdate, onNotice, onError }) => {
   const [format, setFormat] = useState<OutputFormat>('tdata');
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
-  const [profile, setProfile] = useState<ApiProfile>('desktop');
+  const [profile, setProfile] = useState<ApiProfile>('android');
 
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');

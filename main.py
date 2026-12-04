@@ -45,14 +45,17 @@ from opentele.tl import TelegramClient
 from telethon import errors as telethon_errors
 from telethon.errors import (
     FloodWaitError,
+    NetworkMigrateError,
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
+    PhoneMigrateError,
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
 )
 from telethon.sessions import SQLiteSession, StringSession
-from telethon.tl.functions.auth import ResendCodeRequest
+from telethon.tl import types as telethon_types
+from telethon.tl.functions.auth import ResendCodeRequest, SendCodeRequest
 
 # Настройка логирования
 logging.basicConfig(
@@ -1771,16 +1774,81 @@ def build_strings_txt_content(
     return "\n".join(lines)
 
 
-def create_api_profile(profile_name: str = "desktop") -> Tuple[str, Any]:
-    """Создает параметры клиента opentele API для указанного профиля."""
-    name = profile_name.lower()
+def create_api_profile(profile_name: str = "android") -> Tuple[str, Any]:
+    """Создает параметры клиента opentele API с актуальными версиями и локалью."""
+    name = (profile_name or "android").lower()
     if name == "ios" and hasattr(API, "TelegramIOS"):
-        return "ios", API.TelegramIOS.Generate()
+        api_obj = API.TelegramIOS.Generate()
+        api_obj.app_version = "11.6.1"
+        api_obj.system_version = "18.2"
+        api_obj.lang_pack = "ios"
+        api_obj.lang_code = "ru"
+        api_obj.system_lang_code = "ru-RU"
+        return "ios", api_obj
     if name == "macos" and hasattr(API, "TelegramMacOS"):
-        return "macos", API.TelegramMacOS.Generate()
+        api_obj = API.TelegramMacOS.Generate()
+        api_obj.app_version = "11.6"
+        api_obj.system_version = "macOS 15.2"
+        api_obj.lang_pack = "macos"
+        api_obj.lang_code = "ru"
+        api_obj.system_lang_code = "ru-RU"
+        return "macos", api_obj
     if name == "android" and hasattr(API, "TelegramAndroid"):
-        return "android", API.TelegramAndroid.Generate()
-    return "desktop", API.TelegramDesktop.Generate()
+        api_obj = API.TelegramAndroid.Generate()
+        api_obj.app_version = "11.6.2"
+        api_obj.system_version = "SDK 35"
+        api_obj.lang_pack = "android"
+        api_obj.lang_code = "ru"
+        api_obj.system_lang_code = "ru-RU"
+        return "android", api_obj
+    api_obj = API.TelegramDesktop.Generate()
+    api_obj.app_version = "5.10.3 x64"
+    api_obj.lang_pack = "tdesktop"
+    api_obj.lang_code = "ru"
+    api_obj.system_lang_code = "ru-RU"
+    return "desktop", api_obj
+
+
+async def send_telegram_code(client: TelegramClient, phone: str, api_params: Any) -> Any:
+    """
+    Отправляет запрос кода авторизации с расширенным CodeSettings
+    (разрешены Flash Call и Missed Call при ограничениях SMS на номер/регион)
+    и автоматической миграцией между DC.
+    """
+    api_id = int(getattr(api_params, "api_id", 0) or getattr(client, "api_id", 0) or 2040)
+    api_hash = str(getattr(api_params, "api_hash", "") or getattr(client, "api_hash", "") or "")
+    if not api_hash:
+        return await client.send_code_request(phone)
+
+    try:
+        settings = telethon_types.CodeSettings(
+            allow_flashcall=True,
+            current_number=False,
+            allow_app_hash=False,
+            allow_missed_call=True,
+        )
+    except TypeError:
+        return await client.send_code_request(phone)
+
+    req = SendCodeRequest(
+        phone_number=phone,
+        api_id=api_id,
+        api_hash=api_hash,
+        settings=settings,
+    )
+    for _ in range(3):
+        try:
+            sent_code = await client(req)
+            if hasattr(client, "_phone_code_hash") and isinstance(client._phone_code_hash, dict):
+                client._phone_code_hash[phone] = sent_code.phone_code_hash
+                client._phone_code_hash[phone.lstrip("+")] = sent_code.phone_code_hash
+            return sent_code
+        except (PhoneMigrateError, NetworkMigrateError) as migrate_err:
+            logger.info(f"DC migration -> DC {migrate_err.new_dc} for {phone}")
+            await client._switch_dc(migrate_err.new_dc)
+        except TypeError:
+            return await client.send_code_request(phone)
+    return await client.send_code_request(phone)
 
 
 def normalize_phone(raw_phone: str) -> Optional[str]:
@@ -4609,6 +4677,7 @@ def format_sent_code_info(sent_code: Any, phone: str, profile_name: str, has_pro
 
     msg_text = (
         f"{delivery_hint}<code>{html.escape(phone)}</code>\n"
+        f"🧩 <b>Профиль API:</b> <code>{html.escape(profile_name.upper())}</code>\n"
         f"{extra}\n"
         "<b>Шаг 2 из 3:</b> Введите полученный код.\n\n"
         "⚠️ <i>Важно: если код пришёл на этот же аккаунт Telegram, вводите его "
@@ -4654,12 +4723,13 @@ async def process_phone(message: Message, state: FSMContext):
     clean_phone = phone.replace("+", "")
     session_path = os.path.join(temp_dir, clean_phone)
 
-    profile_name, api_params = create_api_profile("desktop")
-    client = TelegramClient(session_path, api=api_params, proxy=get_telethon_proxy(user_id))
+    proxy_cfg = get_telethon_proxy(user_id)
+    profile_name, api_params = create_api_profile("android")
+    client = TelegramClient(session_path, api=api_params, proxy=proxy_cfg)
 
     try:
         await client.connect()
-        sent_code = await client.send_code_request(phone)
+        sent_code = await send_telegram_code(client, phone, api_params)
 
         active_sessions[user_id] = {
             "client": client,
@@ -4677,7 +4747,9 @@ async def process_phone(message: Message, state: FSMContext):
         }
 
         await state.set_state(AuthStates.waiting_for_code)
-        text, has_next, is_sms = format_sent_code_info(sent_code, phone, profile_name)
+        text, has_next, is_sms = format_sent_code_info(
+            sent_code, phone, profile_name, has_proxy=proxy_cfg is not None
+        )
         await wait_msg.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
 
     except PhoneNumberInvalidError:
@@ -4722,19 +4794,29 @@ async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
     try:
         sent_code = await client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash))
         session_data["phone_code_hash"] = sent_code.phone_code_hash
-        text, has_next, is_sms = format_sent_code_info(
-            sent_code, phone, session_data.get("api_profile", "desktop")
-        )
-        await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
-        await callback.answer("📲 Запрос на повторную отправку кода отправлен!")
     except FloodWaitError as e:
         await callback.answer(f"⏳ Подождите {e.seconds} сек.", show_alert=True)
+        return
     except Exception as e:
         logger.warning(f"ResendCodeRequest error for {phone}: {e}")
         await callback.answer(
             "⚠️ Не удалось переотправить SMS. Попробуйте «Другой клиент» или QR-код.",
             show_alert=True,
         )
+        return
+
+    text, has_next, is_sms = format_sent_code_info(
+        sent_code,
+        phone,
+        session_data.get("api_profile", "desktop"),
+        has_proxy=get_telethon_proxy(user_id) is not None,
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
+    except Exception as edit_err:
+        if "message is not modified" not in str(edit_err).lower():
+            logger.warning(f"Resend edit_text error for {phone}: {edit_err}")
+    await callback.answer("📲 Запрос на повторную отправку кода отправлен!")
 
 
 @router.callback_query(AuthStates.waiting_for_code, F.data == "switch_api_send_code")
@@ -4750,35 +4832,34 @@ async def process_switch_api_send_code(callback: CallbackQuery, state: FSMContex
 
     phone: str = session_data["phone"]
     temp_dir: str = session_data["temp_dir"]
-    cur_profile = session_data.get("api_profile", "desktop")
-    cycle = ["desktop", "ios", "macos", "android"]
+    cur_profile = session_data.get("api_profile", "android")
+    cycle = ["android", "ios", "macos", "desktop"]
     next_profile = cycle[(cycle.index(cur_profile) + 1) % len(cycle)] if cur_profile in cycle else "ios"
 
     await callback.answer(f"🔄 Переключаюсь на профиль {next_profile.upper()}...")
     await safe_disconnect_client(session_data.get("client"))
 
+    proxy_cfg = get_telethon_proxy(user_id)
     new_profile, new_api = create_api_profile(next_profile)
     clean_phone = phone.replace("+", "")
     new_session_path = os.path.join(temp_dir, f"{clean_phone}_{new_profile}_{int(time.time())}")
-    new_client = TelegramClient(new_session_path, api=new_api, proxy=get_telethon_proxy(user_id))
+    new_client = TelegramClient(new_session_path, api=new_api, proxy=proxy_cfg)
 
     try:
         await new_client.connect()
-        sent_code = await new_client.send_code_request(phone)
+        sent_code = await send_telegram_code(new_client, phone, new_api)
         session_data["client"] = new_client
         session_data["api"] = new_api
         session_data["api_profile"] = new_profile
         session_data["session_path"] = new_session_path
         session_data["phone_code_hash"] = sent_code.phone_code_hash
-
-        text, has_next, is_sms = format_sent_code_info(sent_code, phone, new_profile)
-        await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
     except FloodWaitError as e:
         await safe_disconnect_client(new_client)
         await callback.message.answer(
             f"⏳ Telegram просит подождать {e.seconds} сек. перед следующей попыткой.",
             reply_markup=get_phone_keyboard(),
         )
+        return
     except Exception as e:
         logger.error(f"Ошибка переключения API ({new_profile}) для {phone}: {e}")
         await safe_disconnect_client(new_client)
@@ -4786,6 +4867,16 @@ async def process_switch_api_send_code(callback: CallbackQuery, state: FSMContex
             f"❌ Ошибка при запросе через {new_profile}: <code>{html.escape(str(e))}</code>",
             reply_markup=get_phone_keyboard(),
         )
+        return
+
+    text, has_next, is_sms = format_sent_code_info(
+        sent_code, phone, new_profile, has_proxy=proxy_cfg is not None
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
+    except Exception as edit_err:
+        if "message is not modified" not in str(edit_err).lower():
+            logger.warning(f"Switch API edit_text error for {phone}: {edit_err}")
 
 
 # --- ВХОД ПО QR-КОДУ ---
@@ -6579,9 +6670,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         chosen_format = str(body.get("format") or "tdata")
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
-        req_profile = str(body.get("profile") or "desktop")
+        req_profile = str(body.get("profile") or "android")
         if req_profile not in ("desktop", "ios", "macos", "android"):
-            req_profile = "desktop"
+            req_profile = "android"
 
         async with get_webapp_auth_lock(uid):
             await cleanup_webapp_auth_session(uid)
@@ -6596,7 +6687,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             try:
                 await asyncio.wait_for(client.connect(), timeout=15.0)
-                sent_code = await asyncio.wait_for(client.send_code_request(phone), timeout=15.0)
+                sent_code = await asyncio.wait_for(
+                    send_telegram_code(client, phone, api_params), timeout=15.0
+                )
                 webapp_auth_sessions[uid] = {
                     "client": client,
                     "temp_dir": temp_dir,
@@ -6713,7 +6806,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             try:
                 await asyncio.wait_for(new_client.connect(), timeout=15.0)
-                sent_code = await asyncio.wait_for(new_client.send_code_request(phone), timeout=15.0)
+                sent_code = await asyncio.wait_for(
+                    send_telegram_code(new_client, phone, new_api), timeout=15.0
+                )
                 session_data["client"] = new_client
                 session_data["api"] = new_api
                 session_data["api_profile"] = new_profile
