@@ -84,14 +84,39 @@ if not BOT_TOKEN or not OWNER_ID:
     sys.exit(1)
 
 
-def get_webapp_url() -> str:
+_WEBAPP_BOOT_TS = str(int(time.time()))
+
+
+def get_webapp_build_version() -> str:
+    index_path = os.path.join(WEBAPP_DIST_DIR, "index.html")
+    try:
+        if os.path.exists(index_path):
+            with open(index_path, "rb") as f:
+                return hashlib.sha1(f.read()).hexdigest()[:8]
+    except Exception:
+        pass
+    return _WEBAPP_BOOT_TS
+
+
+def get_webapp_url(versioned: bool = True) -> str:
     explicit = os.getenv("WEBAPP_URL", "").strip()
     if explicit:
-        return explicit if explicit.startswith(("http://", "https://")) else f"https://{explicit}"
-    public_domain = os.getenv("PUBLIC_DOMAIN", "").strip()
-    if public_domain:
-        return public_domain if public_domain.startswith(("http://", "https://")) else f"https://{public_domain}"
-    return f"https://{DEFAULT_WEBAPP_DOMAIN}"
+        base = explicit if explicit.startswith(("http://", "https://")) else f"https://{explicit}"
+    else:
+        public_domain = os.getenv("PUBLIC_DOMAIN", "").strip()
+        if public_domain:
+            base = (
+                public_domain
+                if public_domain.startswith(("http://", "https://"))
+                else f"https://{public_domain}"
+            )
+        else:
+            base = f"https://{DEFAULT_WEBAPP_DOMAIN}"
+    if not versioned:
+        return base
+    ver = get_webapp_build_version()
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}v={ver}"
 
 
 # Хранилище лицензий
@@ -7558,6 +7583,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             chosen_format = "tdata"
 
         proxy_action = str(body.get("proxy_action") or "").strip()
+        supports_proxy_check = bool(body.get("supports_proxy_check"))
         country = detect_phone_country(phone)
         auto_connected_vpn: Optional[str] = None
 
@@ -7579,6 +7605,16 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             elif not proxy_action:
                 already_matched = await current_proxy_matches_country(uid, country)
                 if not already_matched:
+                    if not supports_proxy_check:
+                        return web.json_response(
+                            {
+                                "error": (
+                                    "В Telegram открыта кэшированная старая версия Mini App. "
+                                    "Нажмите ⋮ → Обновить страницу или переоткройте Mini App через /app."
+                                )
+                            },
+                            status=409,
+                        )
                     return web.json_response(
                         {
                             "stage": "proxy_check",
@@ -8637,7 +8673,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             return web.json_response({"error": "Маршрут API не найден."}, status=404)
         index_path = os.path.join(WEBAPP_DIST_DIR, "index.html")
         if os.path.exists(index_path):
-            return web.FileResponse(index_path)
+            return web.FileResponse(
+                index_path,
+                headers={
+                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
         return web.Response(
             text="Интерфейс Mini App не собран. Выполните npm run build.",
             status=404,

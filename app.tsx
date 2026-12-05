@@ -861,6 +861,7 @@ const SessionStudioTab: React.FC<{
           phone: targetPhone,
           format,
           profile,
+          supports_proxy_check: true,
           ...(proxyAction ? { proxy_action: proxyAction } : {}),
         }),
       });
