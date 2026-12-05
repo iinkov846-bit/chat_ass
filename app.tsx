@@ -136,7 +136,7 @@ interface AuthDonePayload {
 }
 
 interface AuthStepResponse {
-  stage: 'code' | 'password' | 'done';
+  stage: 'proxy_check' | 'proxy_missing' | 'code' | 'password' | 'done';
   phone?: string;
   profile?: ApiProfile;
   code_type?: string;
@@ -144,6 +144,12 @@ interface AuthStepResponse {
   has_next_type?: boolean;
   is_sms?: boolean;
   hint?: string | null;
+  country_code?: string;
+  country_name?: string;
+  country_genitive?: string;
+  current_proxy_label?: string;
+  auto_connected_vpn?: string | null;
+  proxy?: ProxySummary;
   result?: AuthDonePayload;
 }
 
@@ -743,10 +749,12 @@ const FORMAT_OPTIONS: {
 
 const SessionStudioTab: React.FC<{
   proxy: ProxySummary;
+  onProxyUpdate: (proxy: ProxySummary) => void;
+  onOpenProxyTab: () => void;
   onAccessUpdate: (access: AccessSummary) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
-}> = ({ proxy, onAccessUpdate, onNotice, onError }) => {
+}> = ({ proxy, onProxyUpdate, onOpenProxyTab, onAccessUpdate, onNotice, onError }) => {
   const [format, setFormat] = useState<OutputFormat>('tdata');
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
   const profile: ApiProfile = 'desktop';
@@ -755,7 +763,16 @@ const SessionStudioTab: React.FC<{
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
 
-  const [stage, setStage] = useState<'setup' | 'code' | 'qr' | 'password' | 'done'>('setup');
+  const [stage, setStage] = useState<
+    'setup' | 'proxy_check' | 'proxy_missing' | 'proxy_risk_confirm' | 'code' | 'qr' | 'password' | 'done'
+  >('setup');
+  const [proxyCheckInfo, setProxyCheckInfo] = useState<{
+    phone: string;
+    countryCode: string;
+    countryName: string;
+    countryGenitive: string;
+    currentProxyLabel: string;
+  } | null>(null);
   const [codeInfo, setCodeInfo] = useState<{
     phone: string;
     profile: ApiProfile;
@@ -819,18 +836,19 @@ const SessionStudioTab: React.FC<{
     setCode('');
     setPassword('');
     setCodeInfo(null);
+    setProxyCheckInfo(null);
     setPasswordHint(null);
     setQrState(null);
     setDoneResult(null);
   };
 
-  const handleStartPhone = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runStartPhone = async (proxyAction?: 'auto_country' | 'skip_check') => {
     if (!inTelegram) {
       onError('Откройте Mini App через Telegram-бота, чтобы выполнить авторизацию.');
       return;
     }
-    if (!phone.trim()) {
+    const targetPhone = (proxyAction ? proxyCheckInfo?.phone || phone : phone).trim();
+    if (!targetPhone) {
       onError('Введите номер телефона в международном формате.');
       return;
     }
@@ -839,12 +857,50 @@ const SessionStudioTab: React.FC<{
     try {
       const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/send-code', {
         method: 'POST',
-        body: JSON.stringify({ phone: phone.trim(), format, profile }),
+        body: JSON.stringify({
+          phone: targetPhone,
+          format,
+          profile,
+          ...(proxyAction ? { proxy_action: proxyAction } : {}),
+        }),
       });
-      hapticNotify('success');
+      if (res.proxy) {
+        onProxyUpdate(res.proxy);
+      }
+
+      if (res.stage === 'proxy_check') {
+        setProxyCheckInfo({
+          phone: res.phone ?? targetPhone,
+          countryCode: res.country_code ?? '',
+          countryName: res.country_name ?? 'страна номера',
+          countryGenitive: res.country_genitive ?? res.country_name ?? 'страны номера',
+          currentProxyLabel: res.current_proxy_label ?? 'Прямое подключение сервера',
+        });
+        setStage('proxy_check');
+        hapticNotify('warning');
+        return;
+      }
+
+      if (res.stage === 'proxy_missing') {
+        setProxyCheckInfo({
+          phone: res.phone ?? targetPhone,
+          countryCode: res.country_code ?? '',
+          countryName: res.country_name ?? 'страна номера',
+          countryGenitive: res.country_genitive ?? res.country_name ?? 'страны номера',
+          currentProxyLabel: res.current_proxy_label ?? 'Прямое подключение сервера',
+        });
+        setStage('proxy_missing');
+        hapticNotify('warning');
+        return;
+      }
+
       if (res.stage === 'code') {
+        hapticNotify('success');
+        if (res.auto_connected_vpn) {
+          onNotice(`Автоматически подключён ВПН: ${res.auto_connected_vpn}`);
+        }
         setCodeInfo({
-          phone: res.phone ?? phone.trim(),
+          phone: res.phone ?? targetPhone,
           profile: res.profile ?? profile,
           codeType: res.code_type || 'Сообщение в Telegram',
           deliveryNote: res.delivery_note ?? null,
@@ -859,6 +915,11 @@ const SessionStudioTab: React.FC<{
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleStartPhone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runStartPhone();
   };
 
   const handleResendSms = async () => {
@@ -1147,6 +1208,114 @@ const SessionStudioTab: React.FC<{
               <div>• На прогретых аккаунтах безопаснее входить по QR-коду с заранее включённой 2FA.</div>
             </div>
           </div>
+        </div>
+      ) : null}
+
+      {(stage === 'proxy_check' || stage === 'proxy_missing' || stage === 'proxy_risk_confirm') &&
+      proxyCheckInfo ? (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-6 max-w-xl mx-auto space-y-4">
+          <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                <AlertTriangle
+                  className={`h-4 w-4 ${stage === 'proxy_check' ? 'text-amber-400' : 'text-rose-400'}`}
+                />
+                {stage === 'proxy_check'
+                  ? `Проверка ВПН: ${proxyCheckInfo.countryName}`
+                  : stage === 'proxy_missing'
+                    ? `ВПН (${proxyCheckInfo.countryName}) не найден`
+                    : 'Предупреждение о риске блокировки'}
+              </h3>
+              <p className="text-xs text-slate-400 font-mono mt-0.5">
+                {proxyCheckInfo.phone} · Текущий маршрут: {proxyCheckInfo.currentProxyLabel}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => resetFlow(false)}
+              className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Назад
+            </button>
+          </div>
+
+          {stage === 'proxy_check' ? (
+            <>
+              <div className="rounded-xl px-3.5 py-3 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-100 leading-relaxed space-y-1.5">
+                <p>
+                  Определена страна номера: <span className="font-semibold text-white">{proxyCheckInfo.countryName}</span>.
+                  Вход с IP другой страны или без прокси может привести к{' '}
+                  <span className="font-semibold text-white">заморозке или блокировке аккаунта Telegram</span>.
+                </p>
+                <p className="text-amber-200/80">
+                  Если на сервисе или у вас есть ВПН/прокси страны {proxyCheckInfo.countryGenitive}, система
+                  подберёт и подключит его автоматически.
+                </p>
+              </div>
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => runStartPhone('auto_country')}
+                  className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs sm:text-sm inline-flex items-center justify-center gap-2 min-h-[46px]"
+                >
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Globe className="h-4 w-4" />}
+                  Есть ВПН — подобрать и подключить ({proxyCheckInfo.countryName})
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    hapticImpact('medium');
+                    setStage('proxy_risk_confirm');
+                  }}
+                  className="liquid-btn-ghost w-full rounded-xl py-3 px-4 text-xs sm:text-sm text-amber-200 inline-flex items-center justify-center gap-2 min-h-[44px]"
+                >
+                  <AlertTriangle className="h-4 w-4 text-amber-400" />
+                  Нет ВПН этой страны
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="rounded-xl px-3.5 py-3 text-xs bg-rose-500/12 border border-rose-500/35 text-rose-100 leading-relaxed space-y-1.5">
+                <p className="font-semibold text-white">
+                  {stage === 'proxy_missing'
+                    ? `В пуле и сохранённых прокси нет ВПН страны ${proxyCheckInfo.countryName}.`
+                    : `Вход без ВПН страны ${proxyCheckInfo.countryName}.`}
+                </p>
+                <p>
+                  Авторизация с IP другой страны или общего сервера часто воспринимается системой защиты Telegram
+                  как взлом и может привести к <span className="font-semibold text-white">блокировке или заморозке аккаунта</span>.
+                </p>
+              </div>
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onOpenProxyTab}
+                  className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs sm:text-sm inline-flex items-center justify-center gap-2 min-h-[46px]"
+                >
+                  <Globe className="h-4 w-4" />
+                  Добавить свой прокси во вкладке «Прокси»
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => runStartPhone('skip_check')}
+                  className="liquid-btn-ghost w-full rounded-xl py-3 px-4 text-xs text-rose-200 inline-flex items-center justify-center gap-2 min-h-[44px]"
+                >
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <AlertTriangle className="h-4 w-4 text-rose-400" />}
+                  Понимаю риск — всё равно отправить код
+                </button>
+              </div>
+            </>
+          )}
         </div>
       ) : null}
 
@@ -3425,6 +3594,8 @@ export function App() {
                 {activeTab === 'studio' ? (
                   <SessionStudioTab
                     proxy={proxy}
+                    onProxyUpdate={handleProxyUpdate}
+                    onOpenProxyTab={() => setActiveTab('settings')}
                     onAccessUpdate={handleAccessUpdate}
                     onNotice={showNotice}
                     onError={showError}

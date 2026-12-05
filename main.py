@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, unquote, urlparse
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -131,6 +132,7 @@ router = Router()
 class AuthStates(StatesGroup):
     choosing_format = State()
     waiting_for_phone = State()
+    confirming_country_vpn = State()
     waiting_for_code = State()
     waiting_for_qr = State()
     waiting_for_password = State()
@@ -1424,6 +1426,46 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def get_country_vpn_keyboard(country_name: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🟢 Есть ВПН / Подключить ({country_name})",
+                    callback_data="vpn_auto_connect",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⚠️ Нет ВПН этой страны",
+                    callback_data="vpn_missing_warn",
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_action")],
+        ]
+    )
+
+
+def get_vpn_risk_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚠️ Понимаю риск — отправить код без ВПН",
+                    callback_data="vpn_force_proceed",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌐 Добавить / выбрать прокси",
+                    callback_data="open_proxy_settings",
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_action")],
+        ]
+    )
+
+
 # --- ПРОКСИ, ПРОФИЛИ API, ТЕЛЕФОНЫ И QR-КОД ---
 
 
@@ -1876,6 +1918,195 @@ async def test_proxy_connection(
                 await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
+
+
+COUNTRY_RULES: List[Dict[str, Any]] = [
+    {"prefix": "+375", "code": "BY", "name": "Беларусь", "genitive": "Беларуси", "keywords": ("by", "belarus", "беларусь", "белорус", "минск", "minsk", "375")},
+    {"prefix": "+380", "code": "UA", "name": "Украина", "genitive": "Украины", "keywords": ("ua", "ukraine", "украин", "kyiv", "kiev", "380")},
+    {"prefix": "+998", "code": "UZ", "name": "Узбекистан", "genitive": "Узбекистана", "keywords": ("uz", "uzbekistan", "узбекистан", "tashkent", "998")},
+    {"prefix": "+996", "code": "KG", "name": "Кыргызстан", "genitive": "Кыргызстана", "keywords": ("kg", "kyrgyzstan", "кыргыз", "киргиз", "bishkek")},
+    {"prefix": "+995", "code": "GE", "name": "Грузия", "genitive": "Грузии", "keywords": ("ge", "georgia", "груз", "tbilisi")},
+    {"prefix": "+994", "code": "AZ", "name": "Азербайджан", "genitive": "Азербайджана", "keywords": ("az", "azerbaijan", "азерб", "baku")},
+    {"prefix": "+993", "code": "TM", "name": "Туркменистан", "genitive": "Туркменистана", "keywords": ("tm", "turkmenistan", "туркмен")},
+    {"prefix": "+992", "code": "TJ", "name": "Таджикистан", "genitive": "Таджикистана", "keywords": ("tj", "tajikistan", "таджик")},
+    {"prefix": "+374", "code": "AM", "name": "Армения", "genitive": "Армении", "keywords": ("am", "armenia", "армен", "yerevan")},
+    {"prefix": "+373", "code": "MD", "name": "Молдова", "genitive": "Молдовы", "keywords": ("md", "moldova", "молдов", "chisinau")},
+    {"prefix": "+77", "code": "KZ", "name": "Казахстан", "genitive": "Казахстана", "keywords": ("kz", "kazakhstan", "казахстан", "almaty", "astana")},
+    {"prefix": "+76", "code": "KZ", "name": "Казахстан", "genitive": "Казахстана", "keywords": ("kz", "kazakhstan", "казахстан", "almaty", "astana")},
+    {"prefix": "+7", "code": "RU", "name": "Россия", "genitive": "России", "keywords": ("ru", "russia", "россия", "рф", "moscow", "msk", "spb")},
+    {"prefix": "+44", "code": "GB", "name": "Великобритания", "genitive": "Великобритании", "keywords": ("gb", "uk", "britain", "england", "великобр", "англия", "london")},
+    {"prefix": "+49", "code": "DE", "name": "Германия", "genitive": "Германии", "keywords": ("de", "germany", "герман", "berlin", "frankfurt")},
+    {"prefix": "+48", "code": "PL", "name": "Польша", "genitive": "Польши", "keywords": ("pl", "poland", "польш", "warsaw")},
+    {"prefix": "+33", "code": "FR", "name": "Франция", "genitive": "Франции", "keywords": ("fr", "france", "франц", "paris")},
+    {"prefix": "+34", "code": "ES", "name": "Испания", "genitive": "Испании", "keywords": ("es", "spain", "испан", "madrid")},
+    {"prefix": "+39", "code": "IT", "name": "Италия", "genitive": "Италии", "keywords": ("it", "italy", "итал", "rome")},
+    {"prefix": "+31", "code": "NL", "name": "Нидерланды", "genitive": "Нидерландов", "keywords": ("nl", "netherlands", "holland", "нидерланд", "голлан", "amsterdam")},
+    {"prefix": "+90", "code": "TR", "name": "Турция", "genitive": "Турции", "keywords": ("tr", "turkey", "турц", "istanbul")},
+    {"prefix": "+62", "code": "ID", "name": "Индонезия", "genitive": "Индонезии", "keywords": ("id", "indonesia", "индонез")},
+    {"prefix": "+1", "code": "US", "name": "США / Канада", "genitive": "США / Канады", "keywords": ("us", "usa", "ca", "canada", "сша", "америк", "канад")},
+]
+ip_country_cache: Dict[str, str] = {}
+
+
+def detect_phone_country(phone: str) -> Optional[Dict[str, Any]]:
+    norm = (phone or "").strip()
+    if not norm.startswith("+"):
+        return None
+    for rule in sorted(COUNTRY_RULES, key=lambda r: len(r["prefix"]), reverse=True):
+        if norm.startswith(rule["prefix"]):
+            return rule
+    return None
+
+
+def proxy_label_matches_country(label: str, country: Dict[str, Any]) -> bool:
+    low = (label or "").lower()
+    if not low:
+        return False
+    for kw in country.get("keywords", ()):
+        if len(kw) <= 3:
+            if re.search(rf"(?<![a-zа-яё0-9]){re.escape(kw)}(?![a-zа-яё0-9])", low):
+                return True
+        elif kw in low:
+            return True
+    return False
+
+
+async def lookup_ip_country_code(ip_addr: str) -> Optional[str]:
+    ip_clean = (ip_addr or "").strip()
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip_clean):
+        return None
+    cached = ip_country_cache.get(ip_clean)
+    if cached:
+        return cached
+    try:
+        timeout = aiohttp.ClientTimeout(total=2.5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"http://ip-api.com/json/{ip_clean}?fields=status,countryCode") as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("status") == "success" and data.get("countryCode"):
+                        cc = str(data["countryCode"]).upper()
+                        ip_country_cache[ip_clean] = cc
+                        return cc
+    except Exception:
+        pass
+    return None
+
+
+async def resolve_proxy_country_code(proxy_url: str, cached_entry: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    if cached_entry and cached_entry.get("country_code"):
+        return str(cached_entry["country_code"]).upper()
+    _, pdict = parse_proxy_string(proxy_url)
+    if not pdict:
+        return None
+    ok, detail = await test_proxy_connection(pdict, timeout=4.0)
+    cc: Optional[str] = None
+    if ok:
+        m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", detail or "")
+        if m:
+            cc = await lookup_ip_country_code(m.group(1))
+    if cc is None and re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", str(pdict.get("addr") or "")):
+        cc = await lookup_ip_country_code(str(pdict["addr"]))
+    if cc and cached_entry is not None:
+        cached_entry["country_code"] = cc
+    return cc
+
+
+async def current_proxy_matches_country(user_id: int, country: Dict[str, Any]) -> bool:
+    url, pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
+    if not enabled or not pdict or not url:
+        return False
+    target_cc = str(country["code"]).upper()
+    if mode == "public" and pub:
+        if pub.get("country_code"):
+            return str(pub["country_code"]).upper() == target_cc
+        if proxy_label_matches_country(str(pub.get("label") or ""), country):
+            pub["country_code"] = target_cc
+            save_public_proxies_db()
+            return True
+        cc = await resolve_proxy_country_code(url, pub)
+        if cc:
+            save_public_proxies_db()
+            return cc == target_cc
+        return False
+    if mode == "personal":
+        rec = get_user_proxy_record(user_id)
+        if rec and rec.get("country_code"):
+            return str(rec["country_code"]).upper() == target_cc
+        cc = await resolve_proxy_country_code(url, rec)
+        if cc and rec is not None:
+            save_proxies_db()
+            return cc == target_cc
+        return False
+    if mode == "global":
+        cc = await resolve_proxy_country_code(url)
+        return cc == target_cc
+    return False
+
+
+async def find_and_activate_country_vpn(
+    user_id: int, country: Dict[str, Any]
+) -> Tuple[bool, str]:
+    """
+    Ищет ВПН/прокси нужной страны среди сохранённого персонального и пула публичных прокси.
+    При нахождении автоматически активирует его для user_id.
+    """
+    target_cc = str(country["code"]).upper()
+    rec = get_user_proxy_record(user_id)
+
+    # 1. Проверяем сохранённый личный прокси пользователя (даже если он был на паузе или перекрыт другим)
+    if rec and rec.get("url"):
+        personal_cc = rec.get("country_code")
+        if not personal_cc:
+            personal_cc = await resolve_proxy_country_code(str(rec["url"]), rec)
+        if personal_cc and str(personal_cc).upper() == target_cc:
+            rec["mode"] = "personal"
+            rec["enabled"] = True
+            rec["updated_at"] = time.time()
+            rec.pop("public_id", None)
+            save_proxies_db()
+            return True, f"Персональный прокси ({mask_proxy_url(str(rec['url']))})"
+
+    # 2. Ищем среди активных публичных прокси — сначала по метке/кэшу, потом по GeoIP
+    active_pubs = get_active_public_proxies()
+    matched_pub: Optional[Dict[str, Any]] = None
+    for pub in active_pubs:
+        if pub.get("country_code") and str(pub["country_code"]).upper() == target_cc:
+            matched_pub = pub
+            break
+        if proxy_label_matches_country(str(pub.get("label") or ""), country):
+            pub["country_code"] = target_cc
+            save_public_proxies_db()
+            matched_pub = pub
+            break
+
+    if matched_pub is None:
+        for pub in active_pubs:
+            if pub.get("country_code"):
+                continue
+            cc = await resolve_proxy_country_code(str(pub.get("url") or ""), pub)
+            if cc:
+                save_public_proxies_db()
+                if cc == target_cc:
+                    matched_pub = pub
+                    break
+
+    if matched_pub is not None:
+        entry: Dict[str, Any] = {
+            "mode": "public",
+            "public_id": str(matched_pub["id"]),
+            "enabled": True,
+            "updated_at": time.time(),
+        }
+        if rec and isinstance(rec.get("url"), str):
+            entry["url"] = rec["url"]
+        if rec and rec.get("country_code"):
+            entry["country_code"] = rec["country_code"]
+        user_proxies_db[str(user_id)] = entry
+        save_proxies_db()
+        return True, f"Публичный ВПН: {matched_pub['label']}"
+
+    return False, ""
 
 
 # --- ЭКСПОРТ STRINGSESSION (TELETHON / PYROGRAM) ---
@@ -5224,41 +5455,31 @@ def format_sent_code_info(sent_code: Any, phone: str, profile_name: str, has_pro
 # --- ШАГ 1: ПОЛУЧЕНИЕ НОМЕРА ТЕЛЕФОНА И ЗАПРОС КОДА ---
 
 
-@router.message(AuthStates.waiting_for_phone)
-async def process_phone(message: Message, state: FSMContext):
-    if not message.from_user:
-        return
-    user_id = message.from_user.id
-
-    status, record = get_user_access_status(user_id, message.from_user.username)
-    if status not in ("owner", "active"):
-        await state.clear()
-        await cleanup_session(user_id)
-        await deny_access_message(message, status, record)
-        return
-
-    phone = normalize_phone(message.text or "")
-    if not phone:
-        await message.answer(
-            "⚠️ Некорректный формат номера.\n"
-            "Введите номер в международном формате, например: <code>+77051234567</code>, <code>+79991234567</code> или <code>+14155552671</code>.",
-            reply_markup=get_phone_keyboard(),
-        )
-        return
-
+async def start_bot_phone_auth(
+    target_msg: Message,
+    state: FSMContext,
+    user_id: int,
+    phone: str,
+    chosen_format: str,
+    edit_target: bool = False,
+) -> None:
     wait_sec = check_auth_send_cooldown(user_id, phone)
     if wait_sec > 0:
-        await message.answer(
-            f"⏳ Подождите {wait_sec} сек. перед повторным запросом кода — частые запросы вызывают заморозку аккаунта.",
-            reply_markup=get_phone_keyboard(),
+        err_text = (
+            f"⏳ Подождите {wait_sec} сек. перед повторным запросом кода — "
+            "частые запросы вызывают заморозку аккаунта."
         )
+        if edit_target:
+            await target_msg.edit_text(err_text, reply_markup=get_phone_keyboard())
+        else:
+            await target_msg.answer(err_text, reply_markup=get_phone_keyboard())
         return
 
-    state_data = await state.get_data()
-    chosen_format = state_data.get("chosen_format", "tdata")
-
     await cleanup_session(user_id)
-    wait_msg = await message.answer("⏳ Подключаюсь к Telegram и отправляю запрос на код...")
+    if edit_target:
+        wait_msg = await target_msg.edit_text("⏳ Подключаюсь к Telegram и отправляю запрос на код...")
+    else:
+        wait_msg = await target_msg.answer("⏳ Подключаюсь к Telegram и отправляю запрос на код...")
 
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
@@ -5297,6 +5518,7 @@ async def process_phone(message: Message, state: FSMContext):
     except PhoneNumberInvalidError:
         await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
+        await state.set_state(AuthStates.waiting_for_phone)
         await wait_msg.edit_text(
             "❌ Неверный номер телефона. Проверьте правильность номера и отправьте его снова:",
             reply_markup=get_phone_keyboard(),
@@ -5304,6 +5526,7 @@ async def process_phone(message: Message, state: FSMContext):
     except FloodWaitError as e:
         await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
+        await state.set_state(AuthStates.waiting_for_phone)
         await wait_msg.edit_text(
             f"⏳ Слишком много попыток для этого номера. Telegram просит подождать {e.seconds} сек.",
             reply_markup=get_phone_keyboard(),
@@ -5312,10 +5535,132 @@ async def process_phone(message: Message, state: FSMContext):
         logger.error(f"Ошибка при отправке кода для {user_id}: {e}")
         await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
+        await state.set_state(AuthStates.waiting_for_phone)
         await wait_msg.edit_text(
             f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>",
             reply_markup=get_phone_keyboard(),
         )
+
+
+@router.message(AuthStates.waiting_for_phone)
+async def process_phone(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
+    phone = normalize_phone(message.text or "")
+    if not phone:
+        await message.answer(
+            "⚠️ Некорректный формат номера.\n"
+            "Введите номер в международном формате, например: <code>+77051234567</code>, <code>+79991234567</code> или <code>+14155552671</code>.",
+            reply_markup=get_phone_keyboard(),
+        )
+        return
+
+    state_data = await state.get_data()
+    chosen_format = state_data.get("chosen_format", "tdata")
+
+    country = detect_phone_country(phone)
+    if country is not None and not await current_proxy_matches_country(user_id, country):
+        await state.update_data(pending_phone=phone, pending_country=country)
+        await state.set_state(AuthStates.confirming_country_vpn)
+        await message.answer(
+            f"⚠️ <b>Проверка ВПН для страны {html.escape(country['name'])}</b>\n\n"
+            f"Номер: <code>{html.escape(phone)}</code>\n"
+            f"Текущее подключение: {get_proxy_status_label(user_id)}\n\n"
+            f"Вход в аккаунт <b>{html.escape(country['genitive'])}</b> с IP другой страны или без прокси "
+            "может привести к <b>заморозке или блокировке аккаунта Telegram</b>.\n\n"
+            f"Выберите вариант ниже:",
+            reply_markup=get_country_vpn_keyboard(country["name"]),
+        )
+        return
+
+    await start_bot_phone_auth(message, state, user_id, phone, chosen_format, edit_target=False)
+
+
+@router.callback_query(AuthStates.confirming_country_vpn, F.data == "vpn_auto_connect")
+async def process_vpn_auto_connect(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    data = await state.get_data()
+    phone = data.get("pending_phone")
+    country = data.get("pending_country")
+    chosen_format = data.get("chosen_format", "tdata")
+    if not phone or not country:
+        await state.set_state(AuthStates.waiting_for_phone)
+        await callback.answer("⚠️ Введите номер телефона заново.", show_alert=True)
+        return
+
+    await callback.answer(f"🔍 Ищу ВПН для страны {country['name']}...")
+    try:
+        await callback.message.edit_text(
+            f"🔍 Подбираю и проверяю ВПН/прокси для страны <b>{html.escape(country['name'])}</b>..."
+        )
+    except Exception:
+        pass
+
+    found, vpn_label = await find_and_activate_country_vpn(user_id, country)
+    if found:
+        await callback.message.edit_text(
+            f"✅ Подключён ВПН: <b>{html.escape(vpn_label)}</b>\n"
+            f"⏳ Отправляю код на <code>{html.escape(phone)}</code>..."
+        )
+        await start_bot_phone_auth(
+            callback.message, state, user_id, phone, chosen_format, edit_target=True
+        )
+        return
+
+    await callback.message.edit_text(
+        f"❌ <b>ВПН для страны {html.escape(country['name'])} не найден в системе</b>\n\n"
+        f"⚠️ Вход в номер <code>{html.escape(phone)}</code> без ВПН {html.escape(country['genitive'])} "
+        "может привести к <b>блокировке или заморозке аккаунта Telegram</b>!\n\n"
+        "Рекомендуем добавить свой SOCKS5/HTTP прокси этой страны перед входом.",
+        reply_markup=get_vpn_risk_confirm_keyboard(),
+    )
+
+
+@router.callback_query(AuthStates.confirming_country_vpn, F.data == "vpn_missing_warn")
+async def process_vpn_missing_warn(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    data = await state.get_data()
+    phone = data.get("pending_phone") or ""
+    country = data.get("pending_country") or {"name": "нужной страны", "genitive": "нужной страны"}
+    await callback.message.edit_text(
+        f"🚨 <b>Предупреждение о риске блокировки</b>\n\n"
+        f"Без ВПН / прокси страны <b>{html.escape(country['name'])}</b> для номера <code>{html.escape(phone)}</code> "
+        "Telegram может расценить вход с чужого IP как подозрительную активность и "
+        "<b>заморозить или заблокировать аккаунт</b>.\n\n"
+        "Лучше сначала подключить прокси нужной страны. Если хотите рискнуть и продолжить без ВПН — подтвердите действие ниже:",
+        reply_markup=get_vpn_risk_confirm_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(AuthStates.confirming_country_vpn, F.data == "vpn_force_proceed")
+async def process_vpn_force_proceed(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    data = await state.get_data()
+    phone = data.get("pending_phone")
+    chosen_format = data.get("chosen_format", "tdata")
+    if not phone:
+        await state.set_state(AuthStates.waiting_for_phone)
+        await callback.answer("⚠️ Сессия номера устарела, введите номер заново.", show_alert=True)
+        return
+    await callback.answer("Отправляю код...")
+    await start_bot_phone_auth(
+        callback.message, state, user_id, phone, chosen_format, edit_target=True
+    )
 
 
 @router.callback_query(AuthStates.waiting_for_code, F.data == "resend_sms")
@@ -7212,6 +7557,40 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
 
+        proxy_action = str(body.get("proxy_action") or "").strip()
+        country = detect_phone_country(phone)
+        auto_connected_vpn: Optional[str] = None
+
+        if country is not None and proxy_action != "skip_check":
+            if proxy_action == "auto_country":
+                found, vpn_label = await find_and_activate_country_vpn(uid, country)
+                if not found:
+                    return web.json_response(
+                        {
+                            "stage": "proxy_missing",
+                            "phone": phone,
+                            "country_code": country["code"],
+                            "country_name": country["name"],
+                            "country_genitive": country["genitive"],
+                            "proxy": serialize_proxy_summary(uid),
+                        }
+                    )
+                auto_connected_vpn = vpn_label
+            elif not proxy_action:
+                already_matched = await current_proxy_matches_country(uid, country)
+                if not already_matched:
+                    return web.json_response(
+                        {
+                            "stage": "proxy_check",
+                            "phone": phone,
+                            "country_code": country["code"],
+                            "country_name": country["name"],
+                            "country_genitive": country["genitive"],
+                            "current_proxy_label": re.sub(r"<[^>]+>", "", get_proxy_status_label(uid)),
+                            "proxy": serialize_proxy_summary(uid),
+                        }
+                    )
+
         wait_sec = check_auth_send_cooldown(uid, phone)
         if wait_sec > 0:
             return web.json_response(
@@ -7265,6 +7644,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                         "delivery_note": delivery_note,
                         "has_next_type": has_next,
                         "is_sms": is_sms,
+                        "proxy": serialize_proxy_summary(uid),
+                        "auto_connected_vpn": auto_connected_vpn,
                     }
                 )
             except PhoneNumberInvalidError:
