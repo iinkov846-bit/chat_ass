@@ -56,6 +56,14 @@ from telethon.errors import (
 )
 from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.functions.auth import ResendCodeRequest
+try:
+    from telethon.tl.functions.auth import CancelCodeRequest
+except ImportError:
+    CancelCodeRequest = None  # type: ignore[assignment]
+try:
+    from telethon.errors import SendCodeUnavailableError
+except ImportError:
+    SendCodeUnavailableError = None  # type: ignore[assignment]
 from telethon.tl.functions.contacts import (
     DeleteContactsRequest,
     GetBlockedRequest,
@@ -1577,14 +1585,19 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="📲 Отправить код по SMS", callback_data="resend_sms"
+                    text="📲 Отправить код повторно / по SMS", callback_data="resend_sms"
                 )
             ]
         )
+    qr_label = (
+        "📷 Войти по QR-коду"
+        if (has_next_type or is_sms_already)
+        else "📷 Войти по QR-коду (если код не пришёл)"
+    )
     rows.append(
         [
             InlineKeyboardButton(
-                text="📷 Войти по QR-коду", callback_data="login_via_qr"
+                text=qr_label, callback_data="login_via_qr"
             )
         ]
     )
@@ -2092,7 +2105,17 @@ async def test_proxy_connection(
                 pass
 
 
+CANADA_NANP_AREA_CODES = (
+    "204", "226", "236", "249", "250", "263", "289", "306", "343", "354",
+    "365", "367", "368", "382", "403", "416", "418", "428", "431", "437",
+    "438", "450", "468", "474", "506", "514", "519", "548", "579", "581",
+    "584", "587", "604", "613", "639", "647", "672", "683", "705", "709",
+    "742", "753", "778", "780", "782", "807", "819", "825", "867", "873",
+    "902", "905",
+)
+
 COUNTRY_RULES: List[Dict[str, Any]] = [
+    # --- СНГ и Восточная Европа ---
     {"prefix": "+375", "code": "BY", "name": "Беларусь", "genitive": "Беларуси", "keywords": ("by", "belarus", "беларусь", "белорус", "минск", "minsk", "375")},
     {"prefix": "+380", "code": "UA", "name": "Украина", "genitive": "Украины", "keywords": ("ua", "ukraine", "украин", "kyiv", "kiev", "380")},
     {"prefix": "+998", "code": "UZ", "name": "Узбекистан", "genitive": "Узбекистана", "keywords": ("uz", "uzbekistan", "узбекистан", "tashkent", "998")},
@@ -2106,25 +2129,248 @@ COUNTRY_RULES: List[Dict[str, Any]] = [
     {"prefix": "+77", "code": "KZ", "name": "Казахстан", "genitive": "Казахстана", "keywords": ("kz", "kazakhstan", "казахстан", "almaty", "astana")},
     {"prefix": "+76", "code": "KZ", "name": "Казахстан", "genitive": "Казахстана", "keywords": ("kz", "kazakhstan", "казахстан", "almaty", "astana")},
     {"prefix": "+7", "code": "RU", "name": "Россия", "genitive": "России", "keywords": ("ru", "russia", "россия", "рф", "moscow", "msk", "spb")},
+    # --- Европа ---
+    {"prefix": "+43", "code": "AT", "name": "Австрия", "genitive": "Австрии", "keywords": ("at", "austria", "австри", "vienna", "wien", "43")},
     {"prefix": "+44", "code": "GB", "name": "Великобритания", "genitive": "Великобритании", "keywords": ("gb", "uk", "britain", "england", "великобр", "англия", "london")},
     {"prefix": "+49", "code": "DE", "name": "Германия", "genitive": "Германии", "keywords": ("de", "germany", "герман", "berlin", "frankfurt")},
     {"prefix": "+48", "code": "PL", "name": "Польша", "genitive": "Польши", "keywords": ("pl", "poland", "польш", "warsaw")},
     {"prefix": "+33", "code": "FR", "name": "Франция", "genitive": "Франции", "keywords": ("fr", "france", "франц", "paris")},
     {"prefix": "+34", "code": "ES", "name": "Испания", "genitive": "Испании", "keywords": ("es", "spain", "испан", "madrid")},
-    {"prefix": "+39", "code": "IT", "name": "Италия", "genitive": "Италии", "keywords": ("it", "italy", "итал", "rome")},
+    {"prefix": "+39", "code": "IT", "name": "Италия", "genitive": "Италии", "keywords": ("it", "italy", "итал", "rome", "milan")},
     {"prefix": "+31", "code": "NL", "name": "Нидерланды", "genitive": "Нидерландов", "keywords": ("nl", "netherlands", "holland", "нидерланд", "голлан", "amsterdam")},
-    {"prefix": "+90", "code": "TR", "name": "Турция", "genitive": "Турции", "keywords": ("tr", "turkey", "турц", "istanbul")},
-    {"prefix": "+62", "code": "ID", "name": "Индонезия", "genitive": "Индонезии", "keywords": ("id", "indonesia", "индонез")},
-    {"prefix": "+1", "code": "US", "name": "США / Канада", "genitive": "США / Канады", "keywords": ("us", "usa", "ca", "canada", "сша", "америк", "канад")},
+    {"prefix": "+32", "code": "BE", "name": "Бельгия", "genitive": "Бельгии", "keywords": ("be", "belgium", "бельг", "brussels")},
+    {"prefix": "+41", "code": "CH", "name": "Швейцария", "genitive": "Швейцарии", "keywords": ("ch", "switzerland", "швейцар", "zurich", "geneva")},
+    {"prefix": "+46", "code": "SE", "name": "Швеция", "genitive": "Швеции", "keywords": ("se", "sweden", "швец", "stockholm")},
+    {"prefix": "+47", "code": "NO", "name": "Норвегия", "genitive": "Норвегии", "keywords": ("no", "norway", "норвег", "oslo")},
+    {"prefix": "+45", "code": "DK", "name": "Дания", "genitive": "Дании", "keywords": ("dk", "denmark", "дани", "copenhagen")},
+    {"prefix": "+358", "code": "FI", "name": "Финляндия", "genitive": "Финляндии", "keywords": ("fi", "finland", "финлянд", "helsinki")},
+    {"prefix": "+351", "code": "PT", "name": "Португалия", "genitive": "Португалии", "keywords": ("pt", "portugal", "португал", "lisbon")},
+    {"prefix": "+353", "code": "IE", "name": "Ирландия", "genitive": "Ирландии", "keywords": ("ie", "ireland", "ирланд", "dublin")},
+    {"prefix": "+30", "code": "GR", "name": "Греция", "genitive": "Греции", "keywords": ("gr", "greece", "грец", "athens")},
+    {"prefix": "+420", "code": "CZ", "name": "Чехия", "genitive": "Чехии", "keywords": ("cz", "czech", "чехи", "prague")},
+    {"prefix": "+421", "code": "SK", "name": "Словакия", "genitive": "Словакии", "keywords": ("sk", "slovakia", "словак", "bratislava")},
+    {"prefix": "+36", "code": "HU", "name": "Венгрия", "genitive": "Венгрии", "keywords": ("hu", "hungary", "венгр", "budapest")},
+    {"prefix": "+40", "code": "RO", "name": "Румыния", "genitive": "Румынии", "keywords": ("ro", "romania", "румын", "bucharest")},
+    {"prefix": "+359", "code": "BG", "name": "Болгария", "genitive": "Болгарии", "keywords": ("bg", "bulgaria", "болгар", "sofia")},
+    {"prefix": "+381", "code": "RS", "name": "Сербия", "genitive": "Сербии", "keywords": ("rs", "serbia", "серби", "belgrade")},
+    {"prefix": "+385", "code": "HR", "name": "Хорватия", "genitive": "Хорватии", "keywords": ("hr", "croatia", "хорват", "zagreb")},
+    {"prefix": "+386", "code": "SI", "name": "Словения", "genitive": "Словении", "keywords": ("si", "slovenia", "словен", "ljubljana")},
+    {"prefix": "+387", "code": "BA", "name": "Босния и Герцеговина", "genitive": "Боснии и Герцеговины", "keywords": ("ba", "bosnia", "босни", "sarajevo")},
+    {"prefix": "+389", "code": "MK", "name": "Северная Македония", "genitive": "Северной Македонии", "keywords": ("mk", "macedonia", "македон", "skopje")},
+    {"prefix": "+382", "code": "ME", "name": "Черногория", "genitive": "Черногории", "keywords": ("me", "montenegro", "черногор", "podgorica")},
+    {"prefix": "+383", "code": "XK", "name": "Косово", "genitive": "Косово", "keywords": ("xk", "kosovo", "косово")},
+    {"prefix": "+355", "code": "AL", "name": "Албания", "genitive": "Албании", "keywords": ("al", "albania", "албан", "tirana")},
+    {"prefix": "+370", "code": "LT", "name": "Литва", "genitive": "Литвы", "keywords": ("lt", "lithuania", "литв", "vilnius")},
+    {"prefix": "+371", "code": "LV", "name": "Латвия", "genitive": "Латвии", "keywords": ("lv", "latvia", "латв", "riga")},
+    {"prefix": "+372", "code": "EE", "name": "Эстония", "genitive": "Эстонии", "keywords": ("ee", "estonia", "эстон", "tallinn")},
+    {"prefix": "+352", "code": "LU", "name": "Люксембург", "genitive": "Люксембурга", "keywords": ("lu", "luxembourg", "люксембург")},
+    {"prefix": "+354", "code": "IS", "name": "Исландия", "genitive": "Исландии", "keywords": ("is", "iceland", "исланд", "reykjavik")},
+    {"prefix": "+356", "code": "MT", "name": "Мальта", "genitive": "Мальты", "keywords": ("mt", "malta", "мальт")},
+    {"prefix": "+357", "code": "CY", "name": "Кипр", "genitive": "Кипра", "keywords": ("cy", "cyprus", "кипр", "nicosia")},
+    {"prefix": "+350", "code": "GI", "name": "Гибралтар", "genitive": "Гибралтара", "keywords": ("gi", "gibraltar", "гибралтар")},
+    {"prefix": "+376", "code": "AD", "name": "Андорра", "genitive": "Андорры", "keywords": ("ad", "andorra", "андорр")},
+    {"prefix": "+377", "code": "MC", "name": "Монако", "genitive": "Монако", "keywords": ("mc", "monaco", "монако")},
+    {"prefix": "+378", "code": "SM", "name": "Сан-Марино", "genitive": "Сан-Марино", "keywords": ("sm", "san marino", "сан-марино")},
+    {"prefix": "+379", "code": "VA", "name": "Ватикан", "genitive": "Ватикана", "keywords": ("va", "vatican", "ватикан")},
+    {"prefix": "+423", "code": "LI", "name": "Лихтенштейн", "genitive": "Лихтенштейна", "keywords": ("li", "liechtenstein", "лихтенштейн")},
+    {"prefix": "+298", "code": "FO", "name": "Фарерские острова", "genitive": "Фарерских островов", "keywords": ("fo", "faroe", "фарер")},
+    {"prefix": "+299", "code": "GL", "name": "Гренландия", "genitive": "Гренландии", "keywords": ("gl", "greenland", "гренланд")},
+    # --- Ближний Восток и Азия ---
+    {"prefix": "+90", "code": "TR", "name": "Турция", "genitive": "Турции", "keywords": ("tr", "turkey", "turkiye", "турц", "istanbul", "ankara")},
+    {"prefix": "+971", "code": "AE", "name": "ОАЭ", "genitive": "ОАЭ", "keywords": ("ae", "uae", "emirates", "оаэ", "эмират", "dubai")},
+    {"prefix": "+966", "code": "SA", "name": "Саудовская Аравия", "genitive": "Саудовской Аравии", "keywords": ("sa", "saudi", "сауд", "riyadh")},
+    {"prefix": "+972", "code": "IL", "name": "Израиль", "genitive": "Израиля", "keywords": ("il", "israel", "израил", "telaviv")},
+    {"prefix": "+974", "code": "QA", "name": "Катар", "genitive": "Катара", "keywords": ("qa", "qatar", "катар", "doha")},
+    {"prefix": "+965", "code": "KW", "name": "Кувейт", "genitive": "Кувейта", "keywords": ("kw", "kuwait", "кувейт")},
+    {"prefix": "+973", "code": "BH", "name": "Бахрейн", "genitive": "Бахрейна", "keywords": ("bh", "bahrain", "бахрейн")},
+    {"prefix": "+968", "code": "OM", "name": "Оман", "genitive": "Омана", "keywords": ("om", "oman", "оман", "muscat")},
+    {"prefix": "+962", "code": "JO", "name": "Иордания", "genitive": "Иордании", "keywords": ("jo", "jordan", "иордан", "amman")},
+    {"prefix": "+961", "code": "LB", "name": "Ливан", "genitive": "Ливана", "keywords": ("lb", "lebanon", "ливан", "beirut")},
+    {"prefix": "+964", "code": "IQ", "name": "Ирак", "genitive": "Ирака", "keywords": ("iq", "iraq", "ирак", "baghdad")},
+    {"prefix": "+963", "code": "SY", "name": "Сирия", "genitive": "Сирии", "keywords": ("sy", "syria", "сири", "damascus")},
+    {"prefix": "+967", "code": "YE", "name": "Йемен", "genitive": "Йемена", "keywords": ("ye", "yemen", "йемен")},
+    {"prefix": "+970", "code": "PS", "name": "Палестина", "genitive": "Палестины", "keywords": ("ps", "palestine", "палестин")},
+    {"prefix": "+98", "code": "IR", "name": "Иран", "genitive": "Ирана", "keywords": ("ir", "iran", "иран", "tehran")},
+    {"prefix": "+93", "code": "AF", "name": "Афганистан", "genitive": "Афганистана", "keywords": ("af", "afghanistan", "афган", "kabul")},
+    {"prefix": "+92", "code": "PK", "name": "Пакистан", "genitive": "Пакистана", "keywords": ("pk", "pakistan", "пакистан", "karachi")},
+    {"prefix": "+91", "code": "IN", "name": "Индия", "genitive": "Индии", "keywords": ("in", "india", "инди", "mumbai", "delhi")},
+    {"prefix": "+880", "code": "BD", "name": "Бангладеш", "genitive": "Бангладеш", "keywords": ("bd", "bangladesh", "бангладеш", "dhaka")},
+    {"prefix": "+94", "code": "LK", "name": "Шри-Ланка", "genitive": "Шри-Ланки", "keywords": ("lk", "sri lanka", "шри-ланк", "colombo")},
+    {"prefix": "+977", "code": "NP", "name": "Непал", "genitive": "Непала", "keywords": ("np", "nepal", "непал", "kathmandu")},
+    {"prefix": "+975", "code": "BT", "name": "Бутан", "genitive": "Бутана", "keywords": ("bt", "bhutan", "бутан")},
+    {"prefix": "+960", "code": "MV", "name": "Мальдивы", "genitive": "Мальдив", "keywords": ("mv", "maldives", "мальдив")},
+    {"prefix": "+976", "code": "MN", "name": "Монголия", "genitive": "Монголии", "keywords": ("mn", "mongolia", "монгол")},
+    {"prefix": "+86", "code": "CN", "name": "Китай", "genitive": "Китая", "keywords": ("cn", "china", "кита", "beijing", "shanghai")},
+    {"prefix": "+852", "code": "HK", "name": "Гонконг", "genitive": "Гонконга", "keywords": ("hk", "hong kong", "hongkong", "гонконг")},
+    {"prefix": "+853", "code": "MO", "name": "Макао", "genitive": "Макао", "keywords": ("mo", "macau", "macao", "макао")},
+    {"prefix": "+886", "code": "TW", "name": "Тайвань", "genitive": "Тайваня", "keywords": ("tw", "taiwan", "тайван", "taipei")},
+    {"prefix": "+81", "code": "JP", "name": "Япония", "genitive": "Японии", "keywords": ("jp", "japan", "япон", "tokyo", "osaka")},
+    {"prefix": "+82", "code": "KR", "name": "Южная Корея", "genitive": "Южной Кореи", "keywords": ("kr", "korea", "коре", "seoul")},
+    {"prefix": "+850", "code": "KP", "name": "КНДР", "genitive": "КНДР", "keywords": ("kp", "north korea", "кндр")},
+    {"prefix": "+84", "code": "VN", "name": "Вьетнам", "genitive": "Вьетнама", "keywords": ("vn", "vietnam", "вьетнам", "hanoi", "saigon")},
+    {"prefix": "+66", "code": "TH", "name": "Таиланд", "genitive": "Таиланда", "keywords": ("th", "thailand", "таиланд", "тайланд", "bangkok")},
+    {"prefix": "+65", "code": "SG", "name": "Сингапур", "genitive": "Сингапура", "keywords": ("sg", "singapore", "сингапур")},
+    {"prefix": "+60", "code": "MY", "name": "Малайзия", "genitive": "Малайзии", "keywords": ("my", "malaysia", "малайз", "kuala lumpur")},
+    {"prefix": "+62", "code": "ID", "name": "Индонезия", "genitive": "Индонезии", "keywords": ("id", "indonesia", "индонез", "jakarta")},
+    {"prefix": "+63", "code": "PH", "name": "Филиппины", "genitive": "Филиппин", "keywords": ("ph", "philippines", "филиппин", "manila")},
+    {"prefix": "+95", "code": "MM", "name": "Мьянма", "genitive": "Мьянмы", "keywords": ("mm", "myanmar", "burma", "мьянм")},
+    {"prefix": "+855", "code": "KH", "name": "Камбоджа", "genitive": "Камбоджи", "keywords": ("kh", "cambodia", "камбодж")},
+    {"prefix": "+856", "code": "LA", "name": "Лаос", "genitive": "Лаоса", "keywords": ("la", "laos", "лаос")},
+    {"prefix": "+673", "code": "BN", "name": "Бруней", "genitive": "Брунея", "keywords": ("bn", "brunei", "бруней")},
+    {"prefix": "+670", "code": "TL", "name": "Восточный Тимор", "genitive": "Восточного Тимора", "keywords": ("tl", "timor", "тимор")},
+    # --- Африка ---
+    {"prefix": "+20", "code": "EG", "name": "Египет", "genitive": "Египта", "keywords": ("eg", "egypt", "егип", "cairo")},
+    {"prefix": "+27", "code": "ZA", "name": "ЮАР", "genitive": "ЮАР", "keywords": ("za", "south africa", "юар", "johannesburg", "cape town")},
+    {"prefix": "+212", "code": "MA", "name": "Марокко", "genitive": "Марокко", "keywords": ("ma", "morocco", "марокко", "casablanca")},
+    {"prefix": "+213", "code": "DZ", "name": "Алжир", "genitive": "Алжира", "keywords": ("dz", "algeria", "алжир")},
+    {"prefix": "+216", "code": "TN", "name": "Тунис", "genitive": "Туниса", "keywords": ("tn", "tunisia", "тунис")},
+    {"prefix": "+218", "code": "LY", "name": "Ливия", "genitive": "Ливии", "keywords": ("ly", "libya", "ливи")},
+    {"prefix": "+211", "code": "SS", "name": "Южный Судан", "genitive": "Южного Судана", "keywords": ("ss", "south sudan")},
+    {"prefix": "+220", "code": "GM", "name": "Гамбия", "genitive": "Гамбии", "keywords": ("gm", "gambia", "гамби")},
+    {"prefix": "+221", "code": "SN", "name": "Сенегал", "genitive": "Сенегала", "keywords": ("sn", "senegal", "сенегал", "dakar")},
+    {"prefix": "+222", "code": "MR", "name": "Мавритания", "genitive": "Мавритании", "keywords": ("mr", "mauritania", "мавритан")},
+    {"prefix": "+223", "code": "ML", "name": "Мали", "genitive": "Мали", "keywords": ("ml", "mali", "мали")},
+    {"prefix": "+224", "code": "GN", "name": "Гвинея", "genitive": "Гвинеи", "keywords": ("gn", "guinea", "гвине")},
+    {"prefix": "+225", "code": "CI", "name": "Кот-д’Ивуар", "genitive": "Кот-д’Ивуара", "keywords": ("ci", "ivory", "cote d'ivoire", "ивуар")},
+    {"prefix": "+226", "code": "BF", "name": "Буркина-Фасо", "genitive": "Буркина-Фасо", "keywords": ("bf", "burkina")},
+    {"prefix": "+227", "code": "NE", "name": "Нигер", "genitive": "Нигера", "keywords": ("ne", "niger", "нигер")},
+    {"prefix": "+228", "code": "TG", "name": "Того", "genitive": "Того", "keywords": ("tg", "togo", "того")},
+    {"prefix": "+229", "code": "BJ", "name": "Бенин", "genitive": "Бенина", "keywords": ("bj", "benin", "бенин")},
+    {"prefix": "+230", "code": "MU", "name": "Маврикий", "genitive": "Маврикия", "keywords": ("mu", "mauritius", "маврик")},
+    {"prefix": "+231", "code": "LR", "name": "Либерия", "genitive": "Либерии", "keywords": ("lr", "liberia", "либер")},
+    {"prefix": "+232", "code": "SL", "name": "Сьерра-Леоне", "genitive": "Сьерра-Леоне", "keywords": ("sl", "sierra leone", "сьерра")},
+    {"prefix": "+233", "code": "GH", "name": "Гана", "genitive": "Ганы", "keywords": ("gh", "ghana", "гана", "accra")},
+    {"prefix": "+234", "code": "NG", "name": "Нигерия", "genitive": "Нигерии", "keywords": ("ng", "nigeria", "нигер", "lagos")},
+    {"prefix": "+235", "code": "TD", "name": "Чад", "genitive": "Чада", "keywords": ("td", "chad", "чад")},
+    {"prefix": "+236", "code": "CF", "name": "ЦАР", "genitive": "ЦАР", "keywords": ("cf", "central african")},
+    {"prefix": "+237", "code": "CM", "name": "Камерун", "genitive": "Камеруна", "keywords": ("cm", "cameroon", "камерун")},
+    {"prefix": "+238", "code": "CV", "name": "Кабо-Верде", "genitive": "Кабо-Верде", "keywords": ("cv", "cape verde")},
+    {"prefix": "+239", "code": "ST", "name": "Сан-Томе и Принсипи", "genitive": "Сан-Томе и Принсипи", "keywords": ("st", "sao tome")},
+    {"prefix": "+240", "code": "GQ", "name": "Экваториальная Гвинея", "genitive": "Экваториальной Гвинеи", "keywords": ("gq", "equatorial guinea")},
+    {"prefix": "+241", "code": "GA", "name": "Габон", "genitive": "Габона", "keywords": ("ga", "gabon", "габон")},
+    {"prefix": "+242", "code": "CG", "name": "Республика Конго", "genitive": "Республики Конго", "keywords": ("cg", "congo", "конго")},
+    {"prefix": "+243", "code": "CD", "name": "ДР Конго", "genitive": "ДР Конго", "keywords": ("cd", "dr congo", "конго")},
+    {"prefix": "+244", "code": "AO", "name": "Ангола", "genitive": "Анголы", "keywords": ("ao", "angola", "ангол")},
+    {"prefix": "+245", "code": "GW", "name": "Гвинея-Бисау", "genitive": "Гвинеи-Бисау", "keywords": ("gw", "bissau")},
+    {"prefix": "+248", "code": "SC", "name": "Сейшелы", "genitive": "Сейшел", "keywords": ("sc", "seychelles", "сейшел")},
+    {"prefix": "+249", "code": "SD", "name": "Судан", "genitive": "Судана", "keywords": ("sd", "sudan", "судан")},
+    {"prefix": "+250", "code": "RW", "name": "Руанда", "genitive": "Руанды", "keywords": ("rw", "rwanda", "руанд")},
+    {"prefix": "+251", "code": "ET", "name": "Эфиопия", "genitive": "Эфиопии", "keywords": ("et", "ethiopia", "эфиоп")},
+    {"prefix": "+252", "code": "SO", "name": "Сомали", "genitive": "Сомали", "keywords": ("so", "somalia", "сомал")},
+    {"prefix": "+253", "code": "DJ", "name": "Джибути", "genitive": "Джибути", "keywords": ("dj", "djibouti", "джибути")},
+    {"prefix": "+254", "code": "KE", "name": "Кения", "genitive": "Кении", "keywords": ("ke", "kenya", "кени", "nairobi")},
+    {"prefix": "+255", "code": "TZ", "name": "Танзания", "genitive": "Танзании", "keywords": ("tz", "tanzania", "танзан")},
+    {"prefix": "+256", "code": "UG", "name": "Уганда", "genitive": "Уганды", "keywords": ("ug", "uganda", "уганд")},
+    {"prefix": "+257", "code": "BI", "name": "Бурунди", "genitive": "Бурунди", "keywords": ("bi", "burundi", "бурунд")},
+    {"prefix": "+258", "code": "MZ", "name": "Мозамбик", "genitive": "Мозамбика", "keywords": ("mz", "mozambique", "мозамбик")},
+    {"prefix": "+260", "code": "ZM", "name": "Замбия", "genitive": "Замбии", "keywords": ("zm", "zambia", "замби")},
+    {"prefix": "+261", "code": "MG", "name": "Мадагаскар", "genitive": "Мадагаскара", "keywords": ("mg", "madagascar", "мадагаскар")},
+    {"prefix": "+262", "code": "RE", "name": "Реюньон / Майотта", "genitive": "Реюньона", "keywords": ("re", "reunion", "mayotte")},
+    {"prefix": "+263", "code": "ZW", "name": "Зимбабве", "genitive": "Зимбабве", "keywords": ("zw", "zimbabwe", "зимбабве")},
+    {"prefix": "+264", "code": "NA", "name": "Намибия", "genitive": "Намибии", "keywords": ("na", "namibia", "намиб")},
+    {"prefix": "+265", "code": "MW", "name": "Малави", "genitive": "Малави", "keywords": ("mw", "malawi", "малави")},
+    {"prefix": "+266", "code": "LS", "name": "Лесото", "genitive": "Лесото", "keywords": ("ls", "lesotho", "лесото")},
+    {"prefix": "+267", "code": "BW", "name": "Ботсвана", "genitive": "Ботсваны", "keywords": ("bw", "botswana", "ботсван")},
+    {"prefix": "+268", "code": "SZ", "name": "Эсватини", "genitive": "Эсватини", "keywords": ("sz", "eswatini", "swaziland")},
+    {"prefix": "+269", "code": "KM", "name": "Коморы", "genitive": "Комор", "keywords": ("km", "comoros", "комор")},
+    {"prefix": "+290", "code": "SH", "name": "Остров Святой Елены", "genitive": "Острова Святой Елены", "keywords": ("sh", "helena")},
+    {"prefix": "+291", "code": "ER", "name": "Эритрея", "genitive": "Эритреи", "keywords": ("er", "eritrea", "эритре")},
+    {"prefix": "+297", "code": "AW", "name": "Аруба", "genitive": "Арубы", "keywords": ("aw", "aruba", "аруб")},
+    # --- Северная, Центральная и Южная Америка + Карибы ---
+    {"prefix": "+1242", "code": "BS", "name": "Багамы", "genitive": "Багамских островов", "keywords": ("bs", "bahamas", "багам")},
+    {"prefix": "+1246", "code": "BB", "name": "Барбадос", "genitive": "Барбадоса", "keywords": ("bb", "barbados", "барбадос")},
+    {"prefix": "+1264", "code": "AI", "name": "Ангилья", "genitive": "Ангильи", "keywords": ("ai", "anguilla")},
+    {"prefix": "+1268", "code": "AG", "name": "Антигуа и Барбуда", "genitive": "Антигуа и Барбуды", "keywords": ("ag", "antigua")},
+    {"prefix": "+1284", "code": "VG", "name": "Британские Виргинские о-ва", "genitive": "Британских Виргинских о-вов", "keywords": ("vg", "bvi")},
+    {"prefix": "+1340", "code": "VI", "name": "Американские Виргинские о-ва", "genitive": "Виргинских островов", "keywords": ("vi", "usvi")},
+    {"prefix": "+1345", "code": "KY", "name": "Каймановы острова", "genitive": "Каймановых островов", "keywords": ("ky", "cayman", "кайман")},
+    {"prefix": "+1441", "code": "BM", "name": "Бермуды", "genitive": "Бермуд", "keywords": ("bm", "bermuda", "бермуд")},
+    {"prefix": "+1473", "code": "GD", "name": "Гренада", "genitive": "Гренады", "keywords": ("gd", "grenada", "гренад")},
+    {"prefix": "+1649", "code": "TC", "name": "Тёркс и Кайкос", "genitive": "Тёркс и Кайкос", "keywords": ("tc", "turks")},
+    {"prefix": "+1658", "code": "JM", "name": "Ямайка", "genitive": "Ямайки", "keywords": ("jm", "jamaica", "ямайк")},
+    {"prefix": "+1876", "code": "JM", "name": "Ямайка", "genitive": "Ямайки", "keywords": ("jm", "jamaica", "ямайк")},
+    {"prefix": "+1664", "code": "MS", "name": "Монтсеррат", "genitive": "Монтсеррата", "keywords": ("ms", "montserrat")},
+    {"prefix": "+1670", "code": "MP", "name": "Северные Марианские о-ва", "genitive": "Марианских островов", "keywords": ("mp", "mariana")},
+    {"prefix": "+1671", "code": "GU", "name": "Гуам", "genitive": "Гуама", "keywords": ("gu", "guam", "гуам")},
+    {"prefix": "+1684", "code": "AS", "name": "Американское Самоа", "genitive": "Американского Самоа", "keywords": ("as", "samoa")},
+    {"prefix": "+1721", "code": "SX", "name": "Синт-Мартен", "genitive": "Синт-Мартена", "keywords": ("sx", "maarten")},
+    {"prefix": "+1758", "code": "LC", "name": "Сент-Люсия", "genitive": "Сент-Люсии", "keywords": ("lc", "lucia")},
+    {"prefix": "+1767", "code": "DM", "name": "Доминика", "genitive": "Доминики", "keywords": ("dm", "dominica")},
+    {"prefix": "+1784", "code": "VC", "name": "Сент-Винсент и Гренадины", "genitive": "Сент-Винсента", "keywords": ("vc", "vincent")},
+    {"prefix": "+1787", "code": "PR", "name": "Пуэрто-Рико", "genitive": "Пуэрто-Рико", "keywords": ("pr", "puerto rico", "пуэрто")},
+    {"prefix": "+1939", "code": "PR", "name": "Пуэрто-Рико", "genitive": "Пуэрто-Рико", "keywords": ("pr", "puerto rico", "пуэрто")},
+    {"prefix": "+1809", "code": "DO", "name": "Доминикана", "genitive": "Доминиканы", "keywords": ("do", "dominican", "доминикан")},
+    {"prefix": "+1829", "code": "DO", "name": "Доминикана", "genitive": "Доминиканы", "keywords": ("do", "dominican", "доминикан")},
+    {"prefix": "+1849", "code": "DO", "name": "Доминикана", "genitive": "Доминиканы", "keywords": ("do", "dominican", "доминикан")},
+    {"prefix": "+1868", "code": "TT", "name": "Тринидад и Тобаго", "genitive": "Тринидада и Тобаго", "keywords": ("tt", "trinidad")},
+    {"prefix": "+1869", "code": "KN", "name": "Сент-Китс и Невис", "genitive": "Сент-Китса и Невиса", "keywords": ("kn", "kitts")},
+    *[
+        {"prefix": f"+1{ac}", "code": "CA", "name": "Канада", "genitive": "Канады", "keywords": ("ca", "canada", "канад", "toronto", "montreal", "vancouver")}
+        for ac in CANADA_NANP_AREA_CODES
+    ],
+    {"prefix": "+1", "code": "US", "name": "США", "genitive": "США", "keywords": ("us", "usa", "united states", "сша", "америк", "new york", "miami", "los angeles")},
+    {"prefix": "+52", "code": "MX", "name": "Мексика", "genitive": "Мексики", "keywords": ("mx", "mexico", "мексик", "mexico city")},
+    {"prefix": "+53", "code": "CU", "name": "Куба", "genitive": "Кубы", "keywords": ("cu", "cuba", "куба", "кубы", "havana")},
+    {"prefix": "+54", "code": "AR", "name": "Аргентина", "genitive": "Аргентины", "keywords": ("ar", "argentina", "аргентин", "buenos aires")},
+    {"prefix": "+55", "code": "BR", "name": "Бразилия", "genitive": "Бразилии", "keywords": ("br", "brazil", "brasil", "бразил", "sao paulo")},
+    {"prefix": "+56", "code": "CL", "name": "Чили", "genitive": "Чили", "keywords": ("cl", "chile", "чили", "santiago")},
+    {"prefix": "+57", "code": "CO", "name": "Колумбия", "genitive": "Колумбии", "keywords": ("co", "colombia", "колумб", "bogota")},
+    {"prefix": "+58", "code": "VE", "name": "Венесуэла", "genitive": "Венесуэлы", "keywords": ("ve", "venezuela", "венесуэл", "caracas")},
+    {"prefix": "+51", "code": "PE", "name": "Перу", "genitive": "Перу", "keywords": ("pe", "peru", "перу", "lima")},
+    {"prefix": "+591", "code": "BO", "name": "Боливия", "genitive": "Боливии", "keywords": ("bo", "bolivia", "болив")},
+    {"prefix": "+592", "code": "GY", "name": "Гайана", "genitive": "Гайаны", "keywords": ("gy", "guyana", "гайан")},
+    {"prefix": "+593", "code": "EC", "name": "Эквадор", "genitive": "Эквадора", "keywords": ("ec", "ecuador", "эквадор", "quito")},
+    {"prefix": "+594", "code": "GF", "name": "Французская Гвиана", "genitive": "Французской Гвианы", "keywords": ("gf", "guiana")},
+    {"prefix": "+595", "code": "PY", "name": "Парагвай", "genitive": "Парагвая", "keywords": ("py", "paraguay", "парагв")},
+    {"prefix": "+596", "code": "MQ", "name": "Мартиника", "genitive": "Мартиники", "keywords": ("mq", "martinique")},
+    {"prefix": "+597", "code": "SR", "name": "Суринам", "genitive": "Суринама", "keywords": ("sr", "suriname", "суринам")},
+    {"prefix": "+598", "code": "UY", "name": "Уругвай", "genitive": "Уругвая", "keywords": ("uy", "uruguay", "уругв")},
+    {"prefix": "+599", "code": "CW", "name": "Кюрасао", "genitive": "Кюрасао", "keywords": ("cw", "curacao", "кюрасао")},
+    {"prefix": "+590", "code": "GP", "name": "Гваделупа", "genitive": "Гваделупы", "keywords": ("gp", "guadeloupe")},
+    {"prefix": "+500", "code": "FK", "name": "Фолклендские острова", "genitive": "Фолклендских островов", "keywords": ("fk", "falkland")},
+    {"prefix": "+501", "code": "BZ", "name": "Белиз", "genitive": "Белиза", "keywords": ("bz", "belize", "белиз")},
+    {"prefix": "+502", "code": "GT", "name": "Гватемала", "genitive": "Гватемалы", "keywords": ("gt", "guatemala", "гватемал")},
+    {"prefix": "+503", "code": "SV", "name": "Сальвадор", "genitive": "Сальвадора", "keywords": ("sv", "el salvador", "сальвадор")},
+    {"prefix": "+504", "code": "HN", "name": "Гондурас", "genitive": "Гондураса", "keywords": ("hn", "honduras", "гондурас")},
+    {"prefix": "+505", "code": "NI", "name": "Никарагуа", "genitive": "Никарагуа", "keywords": ("ni", "nicaragua", "никарагуа")},
+    {"prefix": "+506", "code": "CR", "name": "Коста-Рика", "genitive": "Коста-Рики", "keywords": ("cr", "costa rica", "коста-рик")},
+    {"prefix": "+507", "code": "PA", "name": "Панама", "genitive": "Панамы", "keywords": ("pa", "panama", "панам")},
+    {"prefix": "+508", "code": "PM", "name": "Сен-Пьер и Микелон", "genitive": "Сен-Пьера и Микелона", "keywords": ("pm", "pierre")},
+    {"prefix": "+509", "code": "HT", "name": "Гаити", "genitive": "Гаити", "keywords": ("ht", "haiti", "гаити")},
+    # --- Австралия и Океания ---
+    {"prefix": "+61", "code": "AU", "name": "Австралия", "genitive": "Австралии", "keywords": ("au", "australia", "австрал", "sydney", "melbourne")},
+    {"prefix": "+64", "code": "NZ", "name": "Новая Зеландия", "genitive": "Новой Зеландии", "keywords": ("nz", "new zealand", "зеланд", "auckland")},
+    {"prefix": "+672", "code": "NF", "name": "Остров Норфолк", "genitive": "Острова Норфолк", "keywords": ("nf", "norfolk")},
+    {"prefix": "+674", "code": "NR", "name": "Науру", "genitive": "Науру", "keywords": ("nr", "nauru")},
+    {"prefix": "+675", "code": "PG", "name": "Папуа — Новая Гвинея", "genitive": "Папуа — Новой Гвинеи", "keywords": ("pg", "papua", "папуа")},
+    {"prefix": "+676", "code": "TO", "name": "Тонга", "genitive": "Тонга", "keywords": ("to", "tonga", "тонга")},
+    {"prefix": "+677", "code": "SB", "name": "Соломоновы острова", "genitive": "Соломоновых островов", "keywords": ("sb", "solomon")},
+    {"prefix": "+678", "code": "VU", "name": "Вануату", "genitive": "Вануату", "keywords": ("vu", "vanuatu", "вануату")},
+    {"prefix": "+679", "code": "FJ", "name": "Фиджи", "genitive": "Фиджи", "keywords": ("fj", "fiji", "фиджи")},
+    {"prefix": "+680", "code": "PW", "name": "Палау", "genitive": "Палау", "keywords": ("pw", "palau", "палау")},
+    {"prefix": "+681", "code": "WF", "name": "Уоллис и Футуна", "genitive": "Уоллис и Футуны", "keywords": ("wf", "wallis")},
+    {"prefix": "+682", "code": "CK", "name": "Острова Кука", "genitive": "Островов Кука", "keywords": ("ck", "cook")},
+    {"prefix": "+683", "code": "NU", "name": "Ниуэ", "genitive": "Ниуэ", "keywords": ("nu", "niue")},
+    {"prefix": "+685", "code": "WS", "name": "Самоа", "genitive": "Самоа", "keywords": ("ws", "samoa", "самоа")},
+    {"prefix": "+686", "code": "KI", "name": "Кирибати", "genitive": "Кирибати", "keywords": ("ki", "kiribati")},
+    {"prefix": "+687", "code": "NC", "name": "Новая Каледония", "genitive": "Новой Каледонии", "keywords": ("nc", "caledonia")},
+    {"prefix": "+688", "code": "TV", "name": "Тувалу", "genitive": "Тувалу", "keywords": ("tv", "tuvalu")},
+    {"prefix": "+689", "code": "PF", "name": "Французская Полинезия", "genitive": "Французской Полинезии", "keywords": ("pf", "polynesia", "tahiti")},
+    {"prefix": "+690", "code": "TK", "name": "Токелау", "genitive": "Токелау", "keywords": ("tk", "tokelau")},
+    {"prefix": "+691", "code": "FM", "name": "Микронезия", "genitive": "Микронезии", "keywords": ("fm", "micronesia")},
+    {"prefix": "+692", "code": "MH", "name": "Маршалловы острова", "genitive": "Маршалловых островов", "keywords": ("mh", "marshall")},
 ]
+COUNTRY_RULES_SORTED: List[Dict[str, Any]] = sorted(
+    COUNTRY_RULES, key=lambda r: len(r["prefix"]), reverse=True
+)
 ip_country_cache: Dict[str, str] = {}
 
 
 def detect_phone_country(phone: str) -> Optional[Dict[str, Any]]:
     norm = (phone or "").strip()
-    if not norm.startswith("+"):
+    if not norm.startswith("+") or norm.startswith("+888"):
         return None
-    for rule in sorted(COUNTRY_RULES, key=lambda r: len(r["prefix"]), reverse=True):
+    for rule in COUNTRY_RULES_SORTED:
         if norm.startswith(rule["prefix"]):
             return rule
     return None
@@ -2416,12 +2662,87 @@ CIS_PHONE_PREFIXES = (
 )
 
 
+COUNTRY_LOCALES: Dict[str, Tuple[str, str]] = {
+    "AT": ("de", "de-AT"),
+    "DE": ("de", "de-DE"),
+    "CH": ("de", "de-CH"),
+    "LI": ("de", "de-LI"),
+    "FR": ("fr", "fr-FR"),
+    "MC": ("fr", "fr-MC"),
+    "LU": ("fr", "fr-LU"),
+    "BE": ("nl", "nl-BE"),
+    "NL": ("nl", "nl-NL"),
+    "ES": ("es", "es-ES"),
+    "MX": ("es", "es-MX"),
+    "AR": ("es", "es-AR"),
+    "CO": ("es", "es-CO"),
+    "CL": ("es", "es-CL"),
+    "PE": ("es", "es-PE"),
+    "VE": ("es", "es-VE"),
+    "EC": ("es", "es-EC"),
+    "BO": ("es", "es-BO"),
+    "PY": ("es", "es-PY"),
+    "UY": ("es", "es-UY"),
+    "CR": ("es", "es-CR"),
+    "PA": ("es", "es-PA"),
+    "GT": ("es", "es-GT"),
+    "SV": ("es", "es-SV"),
+    "HN": ("es", "es-HN"),
+    "NI": ("es", "es-NI"),
+    "DO": ("es", "es-DO"),
+    "CU": ("es", "es-CU"),
+    "PR": ("es", "es-PR"),
+    "IT": ("it", "it-IT"),
+    "SM": ("it", "it-IT"),
+    "VA": ("it", "it-IT"),
+    "PT": ("pt-br", "pt-PT"),
+    "BR": ("pt-br", "pt-BR"),
+    "PL": ("pl", "pl-PL"),
+    "TR": ("tr", "tr-TR"),
+    "ID": ("id", "id-ID"),
+    "JP": ("ja", "ja-JP"),
+    "KR": ("ko", "ko-KR"),
+    "CN": ("zh-hans", "zh-CN"),
+    "HK": ("zh-hant", "zh-HK"),
+    "MO": ("zh-hant", "zh-MO"),
+    "TW": ("zh-hant", "zh-TW"),
+    "IR": ("fa", "fa-IR"),
+    "IL": ("he", "he-IL"),
+    "AE": ("ar", "ar-AE"),
+    "SA": ("ar", "ar-SA"),
+    "EG": ("ar", "ar-EG"),
+    "QA": ("ar", "ar-QA"),
+    "KW": ("ar", "ar-KW"),
+    "BH": ("ar", "ar-BH"),
+    "OM": ("ar", "ar-OM"),
+    "JO": ("ar", "ar-JO"),
+    "LB": ("ar", "ar-LB"),
+    "IQ": ("ar", "ar-IQ"),
+    "MA": ("ar", "ar-MA"),
+    "DZ": ("ar", "ar-DZ"),
+    "TN": ("ar", "ar-TN"),
+    "GB": ("en", "en-GB"),
+    "IE": ("en", "en-IE"),
+    "AU": ("en", "en-AU"),
+    "NZ": ("en", "en-NZ"),
+    "CA": ("en", "en-CA"),
+    "US": ("en", "en-US"),
+    "SG": ("en", "en-SG"),
+    "IN": ("en", "en-IN"),
+}
+
+
 def infer_desktop_locale_for_phone(phone: Optional[str] = None) -> Tuple[str, str]:
-    """Подбирает естественную локаль Telegram Desktop под страну номера, снижая риск антифрода."""
+    """Подбирает естественную локаль Telegram Desktop под страну номера для снижения риска антифрода."""
     normalized = (phone or "").strip()
-    if normalized and not normalized.startswith(CIS_PHONE_PREFIXES):
-        return "en", "en-US"
-    return "ru", "ru-RU"
+    if not normalized or normalized.startswith(CIS_PHONE_PREFIXES):
+        return "ru", "ru-RU"
+    country = detect_phone_country(normalized)
+    if country:
+        loc = COUNTRY_LOCALES.get(str(country.get("code") or "").upper())
+        if loc:
+            return loc
+    return "en", "en-US"
 
 
 def check_auth_send_cooldown(user_id: int, phone: str) -> int:
@@ -2441,18 +2762,19 @@ def check_auth_send_cooldown(user_id: int, phone: str) -> int:
 
 def create_api_profile(_profile_name: str = "desktop", phone: Optional[str] = None) -> Tuple[str, Any]:
     """
-    Создаёт единый стабильный профиль Telegram Desktop (API 2040) с актуальной версией и локалью.
+    Создаёт единый стабильный профиль Telegram Desktop (официальный API 2040) с актуальной версией и локалью страны.
     Смена профилей (Android/iOS/macOS) отключена, чтобы не вызывать блокировки за смену устройства.
     """
     api_obj = API.TelegramDesktop.Generate()
-    env_api_id = (os.getenv("TELEGRAM_API_ID") or os.getenv("API_ID") or "").strip()
-    env_api_hash = (os.getenv("TELEGRAM_API_HASH") or os.getenv("API_HASH") or "").strip()
-    if env_api_id and env_api_hash:
-        try:
-            api_obj.api_id = int(env_api_id)
-            api_obj.api_hash = env_api_hash
-        except ValueError:
-            pass
+    if os.getenv("TELEGRAM_FORCE_CUSTOM_API", "").strip() == "1":
+        env_api_id = (os.getenv("TELEGRAM_API_ID") or os.getenv("API_ID") or "").strip()
+        env_api_hash = (os.getenv("TELEGRAM_API_HASH") or os.getenv("API_HASH") or "").strip()
+        if env_api_id and env_api_hash:
+            try:
+                api_obj.api_id = int(env_api_id)
+                api_obj.api_hash = env_api_hash
+            except ValueError:
+                pass
 
     if not getattr(api_obj, "api_id", None):
         api_obj.api_id = OFFICIAL_DESKTOP_API_ID
@@ -2505,9 +2827,14 @@ async def send_telegram_code(client: TelegramClient, phone: str, _api_params: An
     return await client.send_code_request(phone)
 
 
+ASIAN_8_COUNTRY_PREFIXES = (
+    "81", "82", "84", "850", "852", "853", "855", "856", "86", "880", "886", "888",
+)
+
+
 def normalize_phone(raw_phone: str) -> Optional[str]:
     """
-    Универсальная нормализация телефонных номеров любых стран (включая +77 Казахстан, +7 РФ, +1 США и др.).
+    Универсальная нормализация телефонных номеров любых стран мира (E.164, включая +43, +77, +7, +1, +852 и др.).
     Возвращает номер формата '+<цифры>' или None.
     """
     raw = (raw_phone or "").strip()
@@ -2515,17 +2842,23 @@ def normalize_phone(raw_phone: str) -> Optional[str]:
     if not digits:
         return None
 
-    # Если ввели 80XXXXXXXXX (11 цифр, локальный формат Беларуси без +), преобразуем 80 -> 375
-    if not raw.startswith("+") and len(digits) == 11 and digits.startswith("80"):
-        digits = "375" + digits[2:]
-    # Если ввели 8XXXXXXXXXX (11 цифр, локальный формат РФ/РК без +), преобразуем 8 -> 7
-    elif not raw.startswith("+") and len(digits) == 11 and digits.startswith("8"):
-        digits = "7" + digits[1:]
-    # Если ввели 00... (международный префикс), убираем 00
-    if not raw.startswith("+") and digits.startswith("00") and len(digits) > 9:
+    # Если ввели 00... (международный префикс без +), убираем ведущие 00
+    if not raw.startswith("+") and digits.startswith("00") and len(digits) >= 9:
         digits = digits[2:]
+    # Если ввели 80XXXXXXXXX (11 цифр, локальный формат Беларуси без +), преобразуем 80 -> 375
+    elif not raw.startswith("+") and len(digits) == 11 and digits.startswith("80"):
+        digits = "375" + digits[2:]
+    # Если ввели 8XXXXXXXXXX (11 цифр, локальный формат РФ/РК без +), преобразуем 8 -> 7,
+    # не затрагивая международные коды Восточной/ЮВА Азии (81, 82, 84, 852, 86, 886 и т.п.)
+    elif (
+        not raw.startswith("+")
+        and len(digits) == 11
+        and digits.startswith("8")
+        and not digits.startswith(ASIAN_8_COUNTRY_PREFIXES)
+    ):
+        digits = "7" + digits[1:]
 
-    if len(digits) < 7 or len(digits) > 15:
+    if len(digits) < 6 or len(digits) > 15:
         return None
 
     return f"+{digits}"
@@ -3847,6 +4180,26 @@ async def cleanup_session(user_id: int) -> None:
             pass
 
     client: Optional[TelegramClient] = session_data.get("client")
+    if (
+        CancelCodeRequest is not None
+        and client is not None
+        and not session_data.get("authorized")
+        and session_data.get("phone")
+        and session_data.get("phone_code_hash")
+    ):
+        try:
+            if client.is_connected():
+                await asyncio.wait_for(
+                    client(
+                        CancelCodeRequest(
+                            phone_number=str(session_data["phone"]),
+                            phone_code_hash=str(session_data["phone_code_hash"]),
+                        )
+                    ),
+                    timeout=2.0,
+                )
+        except Exception:
+            pass
     await safe_disconnect_client(client, save_session=False)
 
     temp_dir = session_data.get("temp_dir")
@@ -5644,11 +5997,15 @@ def extract_code(text: str) -> str:
     return re.sub(r"\D", "", text)
 
 
-def describe_sent_code(sent_code: Any, has_proxy: bool = False) -> Tuple[str, Optional[str], bool, bool]:
+def describe_sent_code(
+    sent_code: Any, has_proxy: bool = False, phone: Optional[str] = None
+) -> Tuple[str, Optional[str], bool, bool]:
     sent_type = type(getattr(sent_code, "type", None)).__name__
     next_type = getattr(sent_code, "next_type", None)
     has_next = next_type is not None
     is_sms = "Sms" in sent_type or "Call" in sent_type
+    country = detect_phone_country(phone or "") if phone else None
+    country_gen = country["genitive"] if country else "страны номера"
 
     type_labels = {
         "SentCodeTypeApp": "Чат Telegram (777000)",
@@ -5666,27 +6023,34 @@ def describe_sent_code(sent_code: Any, has_proxy: bool = False) -> Tuple[str, Op
     delivery_note: Optional[str] = None
     if "FlashCall" in sent_type or "MissedCall" in sent_type:
         delivery_note = "Введите последние цифры номера входящего звонка."
+    elif "FragmentSms" in sent_type:
+        delivery_note = "Код отправлен через платформу Fragment (проверьте уведомления Fragment / кошелёк)."
+    elif "EmailCode" in sent_type or "SetUpEmailRequired" in sent_type:
+        delivery_note = (
+            "Telegram запросил подтверждение через привязанный e-mail. Проверьте почту (включая «Спам») "
+            "или войдите по QR-коду."
+        )
     elif "App" in sent_type:
         if has_next:
             delivery_note = (
                 "Код отправлен в сервисный чат Telegram (777000). "
-                "Если доступа к активному устройству нет, нажмите кнопку запроса SMS ниже."
+                "Проверьте «Архив» и другие устройства; если код не приходит — нажмите кнопку повторной отправки / SMS ниже."
             )
         else:
             proxy_hint = (
-                "или переключите персональный прокси в разделе «Прокси и поддержка»."
+                f"или подключите чистый резидентский прокси {country_gen} в разделе «Прокси»."
                 if has_proxy
-                else "или добавьте персональный SOCKS5/HTTP прокси страны номера в разделе «Прокси и поддержка»."
+                else f"или подключите прокси {country_gen} (без него с IP сервера Telegram часто скрывает код в 777000)."
             )
             delivery_note = (
-                "Telegram отправил код только в приложение (чат 777000) и отключил SMS с IP сервера "
-                "(часто для +375 и СНГ). Проверьте Telegram на другом устройстве, войдите по QR-коду "
+                "Telegram отправил код только внутрь приложения (чат 777000, проверьте «Архив» и все активные сессии) "
+                "и отключил SMS (next_type=None). Если код не появляется — войдите по QR-коду (работает для всех стран без 777000) "
                 + proxy_hint
             )
     elif not is_sms and not has_next:
         delivery_note = (
-            "Telegram не предложил SMS для Desktop-клиента. Проверьте чат 777000, "
-            "используйте вход по QR-коду или настройте персональный/публичный прокси страны номера."
+            f"Telegram не предложил SMS для Desktop-клиента. Проверьте чат 777000, "
+            f"используйте вход по QR-коду или настройте прокси {country_gen}."
         )
 
     return code_type_label, delivery_note, has_next, is_sms
@@ -5701,7 +6065,9 @@ def format_sent_code_info(sent_code: Any, phone: str, profile_name: str, has_pro
         f"send_code_request {phone} [desktop]: type={sent_type}, next_type={next_type_name}, timeout={timeout}"
     )
 
-    _code_label, delivery_note, has_next, is_sms = describe_sent_code(sent_code, has_proxy=has_proxy)
+    _code_label, delivery_note, has_next, is_sms = describe_sent_code(
+        sent_code, has_proxy=has_proxy, phone=phone
+    )
     if is_sms:
         delivery_hint = "📲 <b>Код отправлен по SMS (или звонком)</b> на номер "
     elif "App" in sent_type:
@@ -5711,7 +6077,7 @@ def format_sent_code_info(sent_code: Any, phone: str, profile_name: str, has_pro
 
     extra = ""
     if has_next and not is_sms:
-        extra = "\n<i>Если код в Telegram не приходит, нажмите «📲 Отправить код по SMS».</i>\n"
+        extra = "\n<i>Если код в Telegram не приходит, нажмите «📲 Отправить код повторно / по SMS».</i>\n"
     elif not is_sms:
         extra = (
             f"\n<i>{html.escape(delivery_note or 'Telegram не предложил SMS — проверьте чат 777000 или войдите по QR-коду.')}</i>\n"
@@ -5836,7 +6202,7 @@ async def process_phone(message: Message, state: FSMContext):
     if not phone:
         await message.answer(
             "⚠️ Некорректный формат номера.\n"
-            "Введите номер в международном формате, например: <code>+77051234567</code>, <code>+79991234567</code> или <code>+14155552671</code>.",
+            "Введите номер любой страны в международном формате, например: <code>+436641234567</code>, <code>+79991234567</code> или <code>+14155552671</code>.",
             reply_markup=get_phone_keyboard(),
         )
         return
@@ -5963,8 +6329,14 @@ async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
         return
     except Exception as e:
         logger.warning(f"ResendCodeRequest error for {phone}: {e}")
+        if SendCodeUnavailableError is not None and isinstance(e, SendCodeUnavailableError):
+            await callback.answer(
+                "⚠️ Telegram запретил повторную отправку / SMS для этой попытки. Используйте вход по QR-коду или прокси страны номера.",
+                show_alert=True,
+            )
+            return
         await callback.answer(
-            "⚠️ Не удалось переотправить SMS. Попробуйте вход по QR-коду.",
+            "⚠️ Не удалось переотправить код. Попробуйте вход по QR-коду.",
             show_alert=True,
         )
         return
@@ -6020,6 +6392,7 @@ async def qr_login_waiter(user_id: int, state: FSMContext, max_attempts: int = 5
                     pass
 
                 status_msg = await qr_msg.answer("✅ QR-код отсканирован!\n⚙️ Подготавливаю файлы...")
+                current["authorized"] = True
                 await generate_and_send_files(qr_msg, state, status_msg, user_id=user_id)
                 return
 
@@ -6301,6 +6674,7 @@ async def process_code(message: Message, state: FSMContext):
 
     try:
         await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+        session_data["authorized"] = True
         await generate_and_send_files(message, state, wait_msg)
 
     except SessionPasswordNeededError:
@@ -6367,6 +6741,7 @@ async def process_password(message: Message, state: FSMContext):
     try:
         await client.sign_in(password=password)
         session_data["2fa"] = password
+        session_data["authorized"] = True
         await generate_and_send_files(message, state, wait_msg)
 
     except PasswordHashInvalidError:
@@ -7565,6 +7940,26 @@ async def cleanup_webapp_auth_session(user_id: int, keep_temp_dir: bool = False)
             pass
 
     client = session_data.get("client")
+    if (
+        CancelCodeRequest is not None
+        and client is not None
+        and not session_data.get("authorized")
+        and session_data.get("phone")
+        and session_data.get("phone_code_hash")
+    ):
+        try:
+            if client.is_connected():
+                await asyncio.wait_for(
+                    client(
+                        CancelCodeRequest(
+                            phone_number=str(session_data["phone"]),
+                            phone_code_hash=str(session_data["phone_code_hash"]),
+                        )
+                    ),
+                    timeout=2.0,
+                )
+        except Exception:
+            pass
     await safe_disconnect_client(client, save_session=False)
 
     if not keep_temp_dir:
@@ -7621,6 +8016,7 @@ async def finalize_webapp_auth_session(
     session_data = webapp_auth_sessions.get(user_id)
     if not session_data:
         raise ValueError("Активная сессия авторизации не найдена.")
+    session_data["authorized"] = True
 
     client: TelegramClient = session_data["client"]
     temp_dir: str = session_data["temp_dir"]
@@ -7759,8 +8155,8 @@ async def finalize_webapp_auth_session(
 
 
 CLEAR_UNAUTHORIZED_MSG = (
-    "Очистка аккаунта не выполнена: у вас нет дополнительной подписки на очистку."
-    "Выполнено только создание файла."
+    "Очистка аккаунта не выполнена: у вас нет дополнительной подписки на очистку. "
+    "Выполнено только разрешённое создание файлов."
 )
 
 
@@ -8141,7 +8537,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         phone = normalize_phone(str(body.get("phone") or ""))
         if not phone:
             return web.json_response(
-                {"error": "Введите корректный номер телефона (например, +375255174710 или +79991234567)."},
+                {"error": "Введите корректный номер телефона любой страны (например, +436641234567 или +79991234567)."},
                 status=400,
             )
 
@@ -8239,7 +8635,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     sent_code, phone, profile_name, has_proxy=has_proxy
                 )
                 code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
-                    sent_code, has_proxy=has_proxy
+                    sent_code, has_proxy=has_proxy, phone=phone
                 )
                 return web.json_response(
                     {
@@ -8294,7 +8690,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     sent_code, phone, profile_name, has_proxy=has_proxy
                 )
                 code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
-                    sent_code, has_proxy=has_proxy
+                    sent_code, has_proxy=has_proxy, phone=phone
                 )
                 return web.json_response(
                     {
@@ -8311,6 +8707,16 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 return web.json_response({"error": f"Подождите {e.seconds} сек."}, status=429)
             except Exception as e:
                 logger.warning(f"WebApp ResendCodeRequest error for {phone}: {e}")
+                if SendCodeUnavailableError is not None and isinstance(e, SendCodeUnavailableError):
+                    return web.json_response(
+                        {
+                            "error": (
+                                "Telegram отключил альтернативную отправку кода для этой сессии. "
+                                "Войдите по QR-коду ниже или подключите прокси страны номера."
+                            )
+                        },
+                        status=400,
+                    )
                 return web.json_response({"error": f"Не удалось переотправить код: {e}"}, status=400)
 
     async def handle_auth_switch_api(request: web.Request) -> web.Response:
@@ -8359,6 +8765,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 try:
                     await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
                     session_data["2fa"] = pwd
+                    session_data["authorized"] = True
                     return await complete_webapp_login_response(uid, uname, session_data)
                 except PasswordHashInvalidError:
                     logger.warning(f"WebApp sign-in 2FA invalid for {uid}")
@@ -8381,6 +8788,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     ),
                     timeout=15.0,
                 )
+                session_data["authorized"] = True
                 return await complete_webapp_login_response(uid, uname, session_data)
             except SessionPasswordNeededError:
                 return web.json_response({"stage": "password", "hint": None})

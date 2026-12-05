@@ -1332,7 +1332,7 @@ const SessionStudioTab: React.FC<{
                     id="studio-phone"
                     type="tel"
                     inputMode="tel"
-                    placeholder="+7 999 123 45 67"
+                    placeholder="+43 664 1234567 или +7 999 1234567"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
                     className="liquid-input w-full rounded-xl px-3.5 py-3 text-sm font-mono min-h-[46px]"
@@ -1419,8 +1419,7 @@ const SessionStudioTab: React.FC<{
 
               {clearAccount && !hasClearAccess ? (
                 <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 leading-relaxed">
-                  У вас нет дополнительной подписки на очистку аккаунта (выдаётся владельцем командой{' '}
-                  <span className="font-mono text-white">/license clear add ID</span>). Будет выполнено только разрешённое создание файлов.
+                  У вас нет дополнительной подписки на очистку аккаунта. Будет выполнено только разрешённое создание файлов.
                 </div>
               ) : null}
             </div>
@@ -1620,7 +1619,9 @@ const SessionStudioTab: React.FC<{
               className="liquid-btn-ghost w-full rounded-xl py-2.5 px-3 text-xs inline-flex items-center justify-center gap-2 min-h-[42px]"
             >
               <QrCode className="h-3.5 w-3.5 text-sky-400" />
-              Войти по QR-коду (без SMS)
+              {codeInfo.hasNextType || codeInfo.isSms
+                ? 'Войти по QR-коду (без SMS)'
+                : 'Войти по QR-коду (без кода 777000 и SMS)'}
             </button>
           </div>
         </div>
