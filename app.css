@@ -6,6 +6,9 @@
   --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-sans: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --clear-r: 56;
+  --clear-g: 189;
+  --clear-b: 248;
 }
 
 html,
@@ -169,6 +172,119 @@ body {
   transform: scale(0.985);
 }
 
+/* Dynamic RGB Shimmer for Account Cleanup */
+@keyframes rgb-shimmer-shift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes rgb-rainbow-cycle {
+  0% {
+    filter: hue-rotate(0deg);
+  }
+  100% {
+    filter: hue-rotate(360deg);
+  }
+}
+
+@keyframes clear-icon-float {
+  0%,
+  100% {
+    transform: translateY(0px) scale(1);
+  }
+  50% {
+    transform: translateY(-4px) scale(1.04);
+  }
+}
+
+.rgb-shimmer-backdrop {
+  background:
+    radial-gradient(
+      circle at 22% 18%,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.24),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 78% 28%,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.18),
+      transparent 54%
+    ),
+    radial-gradient(
+      circle at 50% 88%,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.20),
+      transparent 60%
+    ),
+    linear-gradient(
+      125deg,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.11) 0%,
+      rgba(255, 255, 255, 0.04) 35%,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.14) 68%,
+      rgba(5, 5, 7, 0.2) 100%
+    );
+  background-size: 200% 200%;
+  animation: rgb-shimmer-shift 6s ease-in-out infinite;
+}
+
+.rgb-shimmer-rainbow {
+  animation:
+    rgb-shimmer-shift 6s ease-in-out infinite,
+    rgb-rainbow-cycle 7s linear infinite;
+}
+
+.rgb-shimmer-orb {
+  background: radial-gradient(
+    circle at 30% 30%,
+    rgba(255, 255, 255, 0.26),
+    rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.34) 55%,
+    rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.08) 100%
+  );
+  border: 1px solid rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.62);
+  box-shadow:
+    0 0 42px -4px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  animation: clear-icon-float 3s ease-in-out infinite;
+}
+
+.rgb-shimmer-orb-rainbow {
+  animation:
+    clear-icon-float 3s ease-in-out infinite,
+    rgb-rainbow-cycle 5s linear infinite;
+}
+
+.rgb-shimmer-bar {
+  background: linear-gradient(
+    90deg,
+    rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.72) 0%,
+    rgba(255, 255, 255, 0.92) 48%,
+    rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.85) 100%
+  );
+  background-size: 200% 100%;
+  box-shadow: 0 0 18px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.55);
+  animation: rgb-shimmer-shift 2.2s linear infinite;
+}
+
+.rgb-shimmer-bar-rainbow {
+  background: linear-gradient(
+    90deg,
+    #38bdf8,
+    #818cf8,
+    #ec4899,
+    #f59e0b,
+    #34d399,
+    #38bdf8
+  );
+  background-size: 240% 100%;
+  box-shadow: 0 0 20px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.55);
+  animation: rgb-shimmer-shift 3s linear infinite;
+}
+
 .pb-safe {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
@@ -179,5 +295,13 @@ body {
   .liquid-btn-ghost,
   .liquid-input {
     transition: none;
+  }
+  .rgb-shimmer-backdrop,
+  .rgb-shimmer-rainbow,
+  .rgb-shimmer-orb,
+  .rgb-shimmer-orb-rainbow,
+  .rgb-shimmer-bar,
+  .rgb-shimmer-bar-rainbow {
+    animation: none;
   }
 }

@@ -12,6 +12,7 @@ import {
   Copy,
   Database,
   Download,
+  Eraser,
   FileArchive,
   FileCode2,
   FolderArchive,
@@ -21,6 +22,7 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  Palette,
   Paperclip,
   Phone,
   Plus,
@@ -67,6 +69,42 @@ interface AccessSummary {
   quota_remaining_seconds: number | null;
   converted_count: number;
   denial_message: string;
+  clear_access?: boolean;
+  clear_expires_at?: number | null;
+}
+
+interface UiSettings {
+  clear_rgb: [number, number, number];
+  clear_hex: string;
+  clear_rgb_mode: 'custom' | 'rainbow';
+  updated_at?: number | null;
+}
+
+interface ClearSummary {
+  chats_deleted: number;
+  chats_total: number;
+  contacts_deleted: number;
+  unblocked: number;
+}
+
+interface ClearJobStep {
+  id: string;
+  label: string;
+  status: 'pending' | 'active' | 'done';
+  detail: string;
+}
+
+interface ClearJobState {
+  job_id: string;
+  user_id: number;
+  is_qr: boolean;
+  status: 'running' | 'done' | 'error';
+  percent: number;
+  current_step: string;
+  steps: ClearJobStep[];
+  summary: ClearSummary;
+  result?: AuthDonePayload | null;
+  error?: string | null;
 }
 
 interface PublicProxyOption {
@@ -104,6 +142,7 @@ interface BootstrapResponse {
   user: UserProfile;
   access: AccessSummary;
   proxy: ProxySummary;
+  ui_settings?: UiSettings;
   admin_contact: string;
   open_ticket_id: number | null;
 }
@@ -133,10 +172,12 @@ interface AuthDonePayload {
   strings: AuthStringsPayload | null;
   access: AccessSummary;
   notice: string | null;
+  clear_summary?: ClearSummary | null;
+  clear_denied_message?: string | null;
 }
 
 interface AuthStepResponse {
-  stage: 'proxy_check' | 'proxy_missing' | 'code' | 'password' | 'done';
+  stage: 'proxy_check' | 'proxy_missing' | 'code' | 'password' | 'cleaning' | 'done';
   phone?: string;
   profile?: ApiProfile;
   code_type?: string;
@@ -150,16 +191,18 @@ interface AuthStepResponse {
   current_proxy_label?: string;
   auto_connected_vpn?: string | null;
   proxy?: ProxySummary;
+  clear_job?: ClearJobState | null;
   result?: AuthDonePayload;
 }
 
 interface QrStatusResponse {
-  state: 'idle' | 'waiting' | 'password' | 'done' | 'expired' | 'error';
+  state: 'idle' | 'waiting' | 'password' | 'cleaning' | 'done' | 'expired' | 'error';
   qr_image: string | null;
   attempt: number;
   max_attempts: number;
   hint?: string | null;
   error?: string | null;
+  clear_job?: ClearJobState | null;
   result?: AuthDonePayload;
 }
 
@@ -223,6 +266,8 @@ interface AdminLicenseItem {
   quota_burned: boolean;
   ever_had_quota: boolean;
   converted_count: number;
+  clear_active?: boolean;
+  clear_expires_at?: number | null;
 }
 
 interface AdminPublicProxyItem {
@@ -249,6 +294,29 @@ interface AdminOverviewResponse {
   licenses: AdminLicenseItem[];
   tickets: SupportTicket[];
   public_proxies?: AdminPublicProxyItem[];
+  ui_settings?: UiSettings;
+}
+
+function rgbToHex(rgb: [number, number, number]): string {
+  const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return (
+    '#' +
+    [clamp(rgb[0]), clamp(rgb[1]), clamp(rgb[2])]
+      .map((n) => n.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '').trim();
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      Number.parseInt(clean.slice(0, 2), 16),
+      Number.parseInt(clean.slice(2, 4), 16),
+      Number.parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  return [56, 189, 248];
 }
 
 // ============================================================================
@@ -561,6 +629,8 @@ const ArtifactOutputs: React.FC<{
     return <FileCode2 className="h-4 w-4 text-slate-300 shrink-0" />;
   };
 
+  const allSentToChat = artifacts.length > 0 && artifacts.every((a) => sentTokens[a.token]);
+
   return (
     <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
@@ -568,19 +638,29 @@ const ArtifactOutputs: React.FC<{
           <h3 className="font-display text-base font-semibold text-white">{title}</h3>
           {subtitle ? <p className="text-xs text-slate-400 mt-0.5 font-mono">{subtitle}</p> : null}
         </div>
-        {artifacts.length > 1 ? (
+        {artifacts.length > 0 ? (
           <button
             type="button"
             onClick={handleSendAllToChat}
             disabled={sendingToken !== null}
-            className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs font-medium inline-flex items-center gap-2 min-h-[40px] whitespace-nowrap"
+            className={`rounded-xl px-3.5 py-2 text-xs font-medium inline-flex items-center gap-2 min-h-[40px] whitespace-nowrap ${
+              allSentToChat ? 'liquid-btn-ghost text-emerald-300' : 'liquid-tile-active text-white hover:opacity-95'
+            }`}
           >
             {sendingToken === '__all__' ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : allSentToChat ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
             ) : (
               <Send className="h-3.5 w-3.5 text-sky-400" />
             )}
-            Отправить всё в чат
+            {allSentToChat
+              ? artifacts.length > 1
+                ? 'Всё отправлено в чат'
+                : 'Отправлено в чат'
+              : artifacts.length > 1
+                ? 'Отправить всё в чат'
+                : 'Отправить в чат'}
           </button>
         ) : null}
       </div>
@@ -748,15 +828,29 @@ const FORMAT_OPTIONS: {
 ];
 
 const SessionStudioTab: React.FC<{
+  access: AccessSummary;
+  uiSettings: UiSettings;
   proxy: ProxySummary;
   onProxyUpdate: (proxy: ProxySummary) => void;
   onOpenProxyTab: () => void;
   onAccessUpdate: (access: AccessSummary) => void;
+  onCleaningStateChange: (job: ClearJobState | null) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
-}> = ({ proxy, onProxyUpdate, onOpenProxyTab, onAccessUpdate, onNotice, onError }) => {
+}> = ({
+  access,
+  uiSettings,
+  proxy,
+  onProxyUpdate,
+  onOpenProxyTab,
+  onAccessUpdate,
+  onCleaningStateChange,
+  onNotice,
+  onError,
+}) => {
   const [format, setFormat] = useState<OutputFormat>('tdata');
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
+  const [clearAccount, setClearAccount] = useState(false);
   const profile: ApiProfile = 'desktop';
 
   const [phone, setPhone] = useState('');
@@ -764,7 +858,7 @@ const SessionStudioTab: React.FC<{
   const [password, setPassword] = useState('');
 
   const [stage, setStage] = useState<
-    'setup' | 'proxy_check' | 'proxy_missing' | 'proxy_risk_confirm' | 'code' | 'qr' | 'password' | 'done'
+    'setup' | 'proxy_check' | 'proxy_missing' | 'proxy_risk_confirm' | 'code' | 'qr' | 'password' | 'cleaning' | 'done'
   >('setup');
   const [proxyCheckInfo, setProxyCheckInfo] = useState<{
     phone: string;
@@ -784,10 +878,40 @@ const SessionStudioTab: React.FC<{
   const [passwordHint, setPasswordHint] = useState<string | null>(null);
 
   const [qrState, setQrState] = useState<QrStatusResponse | null>(null);
+  const [clearJob, setClearJob] = useState<ClearJobState | null>(null);
   const [doneResult, setDoneResult] = useState<AuthDonePayload | null>(null);
+  const [sendingFooterChat, setSendingFooterChat] = useState(false);
+  const [sentFooterChat, setSentFooterChat] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const inTelegram = isInsideTelegram();
+  const hasClearAccess = Boolean(access.is_owner || access.clear_access);
+  const isRainbow = uiSettings.clear_rgb_mode === 'rainbow';
+
+  const completeDoneFlow = useCallback(
+    (res: AuthDonePayload) => {
+      setDoneResult(res);
+      setSentFooterChat(false);
+      onAccessUpdate(res.access);
+      setClearJob(null);
+      onCleaningStateChange(null);
+      setStage('done');
+      if (res.clear_denied_message) {
+        hapticNotify('warning');
+        onError(res.clear_denied_message);
+      } else {
+        hapticNotify('success');
+      }
+      if (res.notice) onNotice(res.notice);
+    },
+    [onAccessUpdate, onCleaningStateChange, onError, onNotice]
+  );
+
+  useEffect(() => {
+    return () => {
+      onCleaningStateChange(null);
+    };
+  }, [onCleaningStateChange]);
 
   useEffect(() => {
     if (stage !== 'qr') return;
@@ -802,12 +926,12 @@ const SessionStudioTab: React.FC<{
           setPasswordHint(res.hint ?? null);
           setStage('password');
           hapticNotify('warning');
+        } else if (res.state === 'cleaning' && res.clear_job) {
+          setClearJob(res.clear_job);
+          onCleaningStateChange(res.clear_job);
+          setStage('cleaning');
         } else if (res.state === 'done' && res.result) {
-          setDoneResult(res.result);
-          onAccessUpdate(res.result.access);
-          setStage('done');
-          hapticNotify('success');
-          if (res.result.notice) onNotice(res.result.notice);
+          completeDoneFlow(res.result);
         } else if (res.state === 'error' && res.error) {
           onError(res.error);
         }
@@ -822,7 +946,42 @@ const SessionStudioTab: React.FC<{
       active = false;
       window.clearInterval(timer);
     };
-  }, [stage, onAccessUpdate, onError, onNotice]);
+  }, [stage, completeDoneFlow, onCleaningStateChange, onError]);
+
+  useEffect(() => {
+    if (stage !== 'cleaning') return;
+    let active = true;
+    const pollClear = async () => {
+      try {
+        const job = await apiFetch<ClearJobState>('/api/webapp/auth/clear-status');
+        if (!active) return;
+        setClearJob(job);
+        onCleaningStateChange(job);
+
+        if (job.status === 'done' && job.result) {
+          completeDoneFlow(job.result);
+        } else if (job.status === 'error') {
+          setClearJob(null);
+          onCleaningStateChange(null);
+          setStage('setup');
+          hapticNotify('error');
+          onError(job.error || 'Ошибка очистки аккаунта.');
+        }
+      } catch (err) {
+        if (!active) return;
+        setClearJob(null);
+        onCleaningStateChange(null);
+        setStage('setup');
+        onError(err instanceof Error ? err.message : 'Не удалось получить статус очистки.');
+      }
+    };
+
+    const timer = window.setInterval(pollClear, 550);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [stage, completeDoneFlow, onCleaningStateChange, onError]);
 
   const resetFlow = async (cancelServer = true) => {
     if (cancelServer && inTelegram) {
@@ -839,7 +998,10 @@ const SessionStudioTab: React.FC<{
     setProxyCheckInfo(null);
     setPasswordHint(null);
     setQrState(null);
+    setClearJob(null);
+    onCleaningStateChange(null);
     setDoneResult(null);
+    setSentFooterChat(false);
   };
 
   const runStartPhone = async (proxyAction?: 'auto_country' | 'skip_check') => {
@@ -861,6 +1023,7 @@ const SessionStudioTab: React.FC<{
           phone: targetPhone,
           format,
           profile,
+          clear_account: clearAccount,
           supports_proxy_check: true,
           ...(proxyAction ? { proxy_action: proxyAction } : {}),
         }),
@@ -956,19 +1119,20 @@ const SessionStudioTab: React.FC<{
     try {
       const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/sign-in', {
         method: 'POST',
-        body: JSON.stringify({ code: code.trim() }),
+        body: JSON.stringify({ code: code.trim(), clear_account: clearAccount }),
       });
 
       if (res.stage === 'password') {
         setPasswordHint(res.hint ?? null);
         setStage('password');
         hapticNotify('warning');
+      } else if (res.stage === 'cleaning' && res.clear_job) {
+        setClearJob(res.clear_job);
+        onCleaningStateChange(res.clear_job);
+        setStage('cleaning');
+        hapticImpact('medium');
       } else if (res.stage === 'done' && res.result) {
-        setDoneResult(res.result);
-        onAccessUpdate(res.result.access);
-        setStage('done');
-        hapticNotify('success');
-        if (res.result.notice) onNotice(res.result.notice);
+        completeDoneFlow(res.result);
       }
     } catch (err) {
       hapticNotify('error');
@@ -989,15 +1153,16 @@ const SessionStudioTab: React.FC<{
     try {
       const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/sign-in', {
         method: 'POST',
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, clear_account: clearAccount }),
       });
 
-      if (res.stage === 'done' && res.result) {
-        setDoneResult(res.result);
-        onAccessUpdate(res.result.access);
-        setStage('done');
-        hapticNotify('success');
-        if (res.result.notice) onNotice(res.result.notice);
+      if (res.stage === 'cleaning' && res.clear_job) {
+        setClearJob(res.clear_job);
+        onCleaningStateChange(res.clear_job);
+        setStage('cleaning');
+        hapticImpact('medium');
+      } else if (res.stage === 'done' && res.result) {
+        completeDoneFlow(res.result);
       }
     } catch (err) {
       hapticNotify('error');
@@ -1017,7 +1182,7 @@ const SessionStudioTab: React.FC<{
     try {
       const res = await apiFetch<QrStatusResponse>('/api/webapp/auth/qr/start', {
         method: 'POST',
-        body: JSON.stringify({ format }),
+        body: JSON.stringify({ format, clear_account: clearAccount }),
       });
       setQrState(res);
       setStage('qr');
@@ -1027,6 +1192,29 @@ const SessionStudioTab: React.FC<{
       onError(err instanceof Error ? err.message : 'Не удалось сгенерировать QR-код.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSendDoneToChat = async () => {
+    if (!doneResult || doneResult.artifacts.length === 0) return;
+    setSendingFooterChat(true);
+    try {
+      await apiFetch<{ ok: boolean }>('/api/webapp/send-to-chat', {
+        method: 'POST',
+        body: JSON.stringify({ tokens: doneResult.artifacts.map((a) => a.token) }),
+      });
+      setSentFooterChat(true);
+      hapticNotify('success');
+      onNotice(
+        doneResult.artifacts.length > 1
+          ? 'Все созданные файлы отправлены в чат с ботом.'
+          : 'Файл аккаунта отправлен в чат с ботом.'
+      );
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось отправить файлы в чат.');
+    } finally {
+      setSendingFooterChat(false);
     }
   };
 
@@ -1190,6 +1378,52 @@ const SessionStudioTab: React.FC<{
                 </button>
               </div>
             )}
+
+            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  hapticImpact('light');
+                  setClearAccount((prev) => !prev);
+                }}
+                className={`w-full rounded-xl p-3.5 text-left flex items-start justify-between gap-3 transition ${
+                  clearAccount ? 'liquid-tile-active' : 'liquid-tile'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  {clearAccount ? (
+                    <CheckSquare className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <Square className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 flex-wrap">
+                      <Eraser className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                      <span>Очистить аккаунт</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                      Удалит все чаты, контакты и чёрный список строго до создания TData / .session
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-md ${
+                    hasClearAccess
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-200 border border-amber-500/30'
+                  }`}
+                >
+                  {hasClearAccess ? 'Доступ активен' : 'Доп. подписка'}
+                </span>
+              </button>
+
+              {clearAccount && !hasClearAccess ? (
+                <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 leading-relaxed">
+                  У вас нет дополнительной подписки на очистку аккаунта (выдаётся владельцем командой{' '}
+                  <span className="font-mono text-white">/license clear add ID</span>). Будет выполнено только разрешённое создание файлов.
+                </div>
+              ) : null}
+            </div>
 
             {!(proxy.configured && proxy.enabled) ? (
               <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 flex items-start gap-2 leading-relaxed">
@@ -1474,8 +1708,128 @@ const SessionStudioTab: React.FC<{
         </div>
       ) : null}
 
+      {stage === 'cleaning' && clearJob ? (
+        <div className="liquid-glass rounded-2xl p-5 sm:p-6 max-w-xl mx-auto space-y-5 relative overflow-hidden">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-4 min-w-0">
+              <div
+                className={`h-16 w-16 rounded-2xl rgb-shimmer-orb flex flex-col items-center justify-center shrink-0 ${
+                  isRainbow ? 'rgb-shimmer-orb-rainbow' : ''
+                }`}
+              >
+                <Eraser className="h-6 w-6 text-white drop-shadow" />
+                <span className="font-mono text-[11px] font-bold text-white tabular-nums mt-0.5">
+                  {clearJob.percent}%
+                </span>
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-display text-base sm:text-lg font-semibold text-white">
+                  Очистка аккаунта перед экспортом
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
+                  Сначала удаляются все чаты, контакты и чёрный список — файлы будут собраны сразу после этого.
+                </p>
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div className="font-display text-2xl font-bold text-white font-mono tabular-nums">
+                {clearJob.percent}%
+              </div>
+              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Прогресс</div>
+            </div>
+          </div>
+
+          <div className="h-2.5 w-full rounded-full bg-black/60 border border-white/[0.08] overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-500 ${
+                isRainbow ? 'rgb-shimmer-bar-rainbow' : 'rgb-shimmer-bar'
+              }`}
+              style={{ width: `${Math.max(4, Math.min(100, clearJob.percent))}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 text-center font-mono">
+            <div className="liquid-tile rounded-xl p-2.5">
+              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Чаты</div>
+              <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                {clearJob.summary.chats_deleted}/{clearJob.summary.chats_total}
+              </div>
+            </div>
+            <div className="liquid-tile rounded-xl p-2.5">
+              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Контакты</div>
+              <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                {clearJob.summary.contacts_deleted}
+              </div>
+            </div>
+            <div className="liquid-tile rounded-xl p-2.5">
+              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Чёрный список</div>
+              <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                {clearJob.summary.unblocked}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {clearJob.steps.map((st) => {
+              const isDone = st.status === 'done';
+              const isActive = st.status === 'active';
+              return (
+                <div
+                  key={st.id}
+                  className={`rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-3 ${
+                    isActive ? 'liquid-tile-active' : 'liquid-tile'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {isDone ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                    ) : isActive ? (
+                      <Loader2 className="h-4 w-4 text-sky-400 animate-spin shrink-0 mt-0.5" />
+                    ) : (
+                      <div className="h-4 w-4 rounded-full border border-white/25 shrink-0 mt-0.5" />
+                    )}
+                    <div className="min-w-0">
+                      <div className={`text-xs font-medium ${isDone ? 'text-emerald-200' : 'text-white'}`}>
+                        {st.label}
+                      </div>
+                      {st.detail ? (
+                        <div className="text-[11px] font-mono text-slate-400 mt-0.5 break-words">{st.detail}</div>
+                      ) : null}
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400 shrink-0">
+                    {isDone ? 'Готово' : isActive ? 'В процессе' : 'Ожидание'}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       {stage === 'done' && doneResult ? (
         <div className="space-y-4">
+          {doneResult.clear_denied_message ? (
+            <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-amber-500/12 border border-amber-500/35 text-amber-100 flex items-start gap-2.5 leading-relaxed">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>{doneResult.clear_denied_message}</span>
+            </div>
+          ) : null}
+
+          {doneResult.clear_summary ? (
+            <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-emerald-500/12 border border-emerald-500/35 text-emerald-100 flex items-start gap-2.5 leading-relaxed">
+              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span>
+                Аккаунт очищен перед созданием файлов: удалено чатов{' '}
+                <span className="font-mono font-semibold text-white">{doneResult.clear_summary.chats_deleted}</span>,
+                контактов{' '}
+                <span className="font-mono font-semibold text-white">{doneResult.clear_summary.contacts_deleted}</span>,
+                разблокировано{' '}
+                <span className="font-mono font-semibold text-white">{doneResult.clear_summary.unblocked}</span>.
+              </span>
+            </div>
+          ) : null}
+
           <ArtifactOutputs
             title={`Сессия создана: ${doneResult.phone_label}`}
             subtitle={`Формат: ${doneResult.format.toUpperCase()}`}
@@ -1484,14 +1838,35 @@ const SessionStudioTab: React.FC<{
             onNotice={onNotice}
             onError={onError}
           />
-          <button
-            type="button"
-            onClick={() => resetFlow(false)}
-            className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
-          >
-            <RotateCcw className="h-4 w-4" />
-            Создать ещё одну сессию
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {doneResult.artifacts.length > 0 ? (
+              <button
+                type="button"
+                disabled={sendingFooterChat}
+                onClick={handleSendDoneToChat}
+                className="liquid-btn-primary rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
+              >
+                {sendingFooterChat ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : sentFooterChat ? (
+                  <Check className="h-4 w-4 text-emerald-700" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
+                {sentFooterChat ? 'Отправлено в чат' : 'Отправить в чат'}
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => resetFlow(false)}
+              className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
+            >
+              <RotateCcw className="h-4 w-4" />
+              Создать ещё одну сессию
+            </button>
+          </div>
         </div>
       ) : null}
     </div>
@@ -2368,12 +2743,22 @@ const SettingsSupportTab: React.FC<{
 // TAB 4: ADMIN PANEL (OWNER_ID ONLY)
 // ============================================================================
 
-type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'database';
+type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'design' | 'database';
+
+const RGB_PRESETS: { label: string; rgb: [number, number, number] }[] = [
+  { label: 'Неон Cyan', rgb: [56, 189, 248] },
+  { label: 'Фиолет', rgb: [168, 85, 247] },
+  { label: 'Изумруд', rgb: [16, 185, 129] },
+  { label: 'Рубин', rgb: [244, 63, 94] },
+  { label: 'Янтарь', rgb: [245, 158, 11] },
+];
 
 const AdminTab: React.FC<{
+  uiSettings: UiSettings;
+  onUiSettingsUpdate: (settings: UiSettings) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
-}> = ({ onNotice, onError }) => {
+}> = ({ uiSettings, onUiSettingsUpdate, onNotice, onError }) => {
   const [section, setSection] = useState<AdminSection>('licenses');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -2384,7 +2769,13 @@ const AdminTab: React.FC<{
   const [quotaTarget, setQuotaTarget] = useState('');
   const [quotaAmount, setQuotaAmount] = useState('5');
   const [quotaDuration, setQuotaDuration] = useState('');
+  const [clearTarget, setClearTarget] = useState('');
+  const [clearDuration, setClearDuration] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
+
+  const [rgbDraft, setRgbDraft] = useState<[number, number, number]>(uiSettings.clear_rgb);
+  const [rgbModeDraft, setRgbModeDraft] = useState<'custom' | 'rainbow'>(uiSettings.clear_rgb_mode);
+  const [rgbBusy, setRgbBusy] = useState(false);
 
   const [ticketFilter, setTicketFilter] = useState<'open' | 'closed'>('open');
   const [selectedTicketId, setSelectedTicketId] = useState<number | null>(null);
@@ -2410,12 +2801,17 @@ const AdminTab: React.FC<{
     try {
       const data = await apiFetch<AdminOverviewResponse>('/api/webapp/admin/overview');
       setOverview(data);
+      if (data.ui_settings) {
+        onUiSettingsUpdate(data.ui_settings);
+        setRgbDraft(data.ui_settings.clear_rgb);
+        setRgbModeDraft(data.ui_settings.clear_rgb_mode);
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Не удалось загрузить админ-панель.');
     } finally {
       setLoading(false);
     }
-  }, [inTelegram, onError]);
+  }, [inTelegram, onError, onUiSettingsUpdate]);
 
   useEffect(() => {
     void loadOverview();
@@ -2491,6 +2887,57 @@ const AdminTab: React.FC<{
       onError(err instanceof Error ? err.message : 'Не удалось удалить лицензию.');
     } finally {
       setLicenseBusy(false);
+    }
+  };
+
+  const handleClearLicenseAction = async (targetStr: string, action: 'add' | 'del', duration?: string | null) => {
+    if (!targetStr.trim()) {
+      onError('Укажите ID или @username.');
+      return;
+    }
+    setLicenseBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/webapp/admin/license/clear', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: targetStr.trim(),
+          action,
+          duration: duration?.trim() || null,
+        }),
+      });
+      hapticNotify('success');
+      onNotice(res.message);
+      if (targetStr === clearTarget) setClearTarget('');
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка обновления лицензии очистки.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const handleSaveRgbSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRgbBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; ui_settings: UiSettings }>('/api/webapp/admin/settings/rgb', {
+        method: 'POST',
+        body: JSON.stringify({
+          clear_rgb: rgbDraft,
+          clear_rgb_mode: rgbModeDraft,
+        }),
+      });
+      onUiSettingsUpdate(res.ui_settings);
+      setRgbDraft(res.ui_settings.clear_rgb);
+      setRgbModeDraft(res.ui_settings.clear_rgb_mode);
+      hapticNotify('success');
+      onNotice('RGB-оформление очистки сохранено в локальной базе.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось сохранить RGB-настройки.');
+    } finally {
+      setRgbBusy(false);
     }
   };
 
@@ -2738,7 +3185,7 @@ const AdminTab: React.FC<{
         </button>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <div className="liquid-glass rounded-2xl p-3.5">
           <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Лицензий</div>
           <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
@@ -2773,37 +3220,37 @@ const AdminTab: React.FC<{
             Личных: {overview?.stats.proxies_count ?? 0}
           </div>
         </div>
-        <div className="liquid-glass rounded-2xl p-3.5 col-span-2 sm:col-span-1 flex items-center gap-2">
-          <div className="grid grid-cols-4 gap-1 w-full">
-            {(
-              [
-                { id: 'licenses', label: 'Доступ', icon: KeyRound },
-                { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
-                { id: 'proxies', label: 'Прокси', icon: Globe },
-                { id: 'database', label: 'БД', icon: Database },
-              ] as const
-            ).map((s) => {
-              const Icon = s.icon;
-              const active = section === s.id;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => {
-                    hapticImpact('light');
-                    setSection(s.id);
-                  }}
-                  className={`rounded-xl py-2 px-1 text-[10px] sm:text-[11px] font-medium flex flex-col items-center justify-center gap-1 min-h-[48px] ${
-                    active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {s.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+      </div>
+
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-5 gap-1.5">
+        {(
+          [
+            { id: 'licenses', label: 'Доступ', icon: KeyRound },
+            { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
+            { id: 'proxies', label: 'Прокси', icon: Globe },
+            { id: 'design', label: 'RGB-фон', icon: Palette },
+            { id: 'database', label: 'БД', icon: Database },
+          ] as const
+        ).map((s) => {
+          const Icon = s.icon;
+          const active = section === s.id;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => {
+                hapticImpact('light');
+                setSection(s.id);
+              }}
+              className={`rounded-xl py-2 px-1 text-[10px] sm:text-xs font-medium flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] ${
+                active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span>{s.label}</span>
+            </button>
+          );
+        })}
       </div>
 
       {section === 'licenses' ? (
@@ -2888,6 +3335,49 @@ const AdminTab: React.FC<{
                 Начислить конвертации
               </button>
             </form>
+
+            <div className="liquid-glass rounded-2xl p-4 space-y-3">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <Eraser className="h-4 w-4 text-sky-400" />
+                Доп. подписка: Очистка аккаунта
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Эквивалентно командам бота <span className="font-mono text-slate-200">/license clear add ID</span> и{' '}
+                <span className="font-mono text-slate-200">/license clear del ID</span>.
+              </p>
+              <input
+                type="text"
+                placeholder="ID или @username"
+                value={clearTarget}
+                onChange={(e) => setClearTarget(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+              />
+              <input
+                type="text"
+                placeholder="Срок (например 1m) или пусто = бессрочно"
+                value={clearDuration}
+                onChange={(e) => setClearDuration(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={licenseBusy}
+                  onClick={() => handleClearLicenseAction(clearTarget, 'add', clearDuration)}
+                  className="liquid-btn-primary rounded-xl py-2.5 text-xs min-h-[42px]"
+                >
+                  Выдать очистку
+                </button>
+                <button
+                  type="button"
+                  disabled={licenseBusy}
+                  onClick={() => handleClearLicenseAction(clearTarget, 'del')}
+                  className="liquid-btn-ghost rounded-xl py-2.5 text-xs text-rose-300 min-h-[42px]"
+                >
+                  Снять очистку
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 space-y-3">
@@ -2912,51 +3402,84 @@ const AdminTab: React.FC<{
               </button>
             </div>
 
-            <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
+            <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
               {filteredLicenses.length === 0 ? (
                 <div className="liquid-tile rounded-xl p-6 text-center text-xs text-slate-400">
                   Список лицензий пуст.
                 </div>
               ) : (
-                filteredLicenses.map((item, idx) => (
-                  <div
-                    key={`${item.user_id ?? item.username ?? idx}`}
-                    className="liquid-tile rounded-xl p-3 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className={`text-xs font-mono ${item.is_active ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {item.is_active ? 'АКТИВНА' : 'ИСТЕКЛА'}
-                        </span>
-                        <span className="text-sm font-medium text-white font-mono truncate">{item.label}</span>
-                      </div>
-                      <div className="text-xs text-slate-400 font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
-                        {item.sub_active ? (
-                          <span>Подписка: {formatRemainingShort(item.sub_remaining_seconds)}</span>
-                        ) : null}
-                        {item.quota_active ? (
-                          <span>
-                            Квота: {item.quota_remaining} шт.
-                            {item.quota_remaining_seconds != null
-                              ? ` (${formatRemainingShort(item.quota_remaining_seconds)})`
-                              : ' (бессрочно)'}
+                filteredLicenses.map((item, idx) => {
+                  const targetStr =
+                    item.user_id != null ? String(item.user_id) : item.username ? `@${item.username}` : '';
+                  return (
+                    <div
+                      key={`${item.user_id ?? item.username ?? idx}`}
+                      className="liquid-tile rounded-xl p-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`text-xs font-mono ${item.is_active ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {item.is_active ? 'АКТИВНА' : 'ИСТЕКЛА'}
                           </span>
+                          <span className="text-sm font-medium text-white font-mono truncate">{item.label}</span>
+                          {item.clear_active ? (
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30">
+                              ОЧИСТКА
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-xs text-slate-400 font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
+                          {item.sub_active ? (
+                            <span>Подписка: {formatRemainingShort(item.sub_remaining_seconds)}</span>
+                          ) : null}
+                          {item.quota_active ? (
+                            <span>
+                              Квота: {item.quota_remaining} шт.
+                              {item.quota_remaining_seconds != null
+                                ? ` (${formatRemainingShort(item.quota_remaining_seconds)})`
+                                : ' (бессрочно)'}
+                            </span>
+                          ) : null}
+                          {item.clear_active ? (
+                            <span>
+                              Очистка: {item.clear_expires_at ? formatDateTimeRu(item.clear_expires_at) : 'бессрочно'}
+                            </span>
+                          ) : null}
+                          <span>Конвертаций: {item.converted_count}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {targetStr ? (
+                          <button
+                            type="button"
+                            disabled={licenseBusy}
+                            onClick={() =>
+                              handleClearLicenseAction(targetStr, item.clear_active ? 'del' : 'add')
+                            }
+                            className={`liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11px] font-mono inline-flex items-center gap-1 min-h-[40px] ${
+                              item.clear_active ? 'text-sky-300' : 'text-slate-300'
+                            }`}
+                            title={item.clear_active ? 'Снять очистку' : 'Выдать очистку'}
+                          >
+                            <Eraser className="h-3.5 w-3.5" />
+                            {item.clear_active ? '−' : '+'}
+                          </button>
                         ) : null}
-                        <span>Конвертаций: {item.converted_count}</span>
+
+                        <button
+                          type="button"
+                          disabled={licenseBusy}
+                          onClick={() => handleDeleteLicense(item)}
+                          className="liquid-btn-ghost rounded-xl p-2 text-rose-300 shrink-0 min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
+                          aria-label={`Удалить ${item.label}`}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
                       </div>
                     </div>
-
-                    <button
-                      type="button"
-                      disabled={licenseBusy}
-                      onClick={() => handleDeleteLicense(item)}
-                      className="liquid-btn-ghost rounded-xl p-2 text-rose-300 shrink-0 min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
-                      aria-label={`Удалить ${item.label}`}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -3237,6 +3760,164 @@ const AdminTab: React.FC<{
         </div>
       ) : null}
 
+      {section === 'design' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form onSubmit={handleSaveRgbSettings} className="lg:col-span-6 liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+              <div className="flex items-center gap-2">
+                <Palette className="h-4 w-4 text-sky-400" />
+                <h3 className="font-display text-base font-semibold text-white">RGB переливание при очистке</h3>
+              </div>
+              <span className="font-mono text-xs text-slate-400">{rgbToHex(rgbDraft)}</span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setRgbModeDraft('custom')}
+                className={`rounded-xl py-2.5 px-3 text-xs font-medium min-h-[42px] ${
+                  rgbModeDraft === 'custom' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                }`}
+              >
+                Выбранный RGB
+              </button>
+              <button
+                type="button"
+                onClick={() => setRgbModeDraft('rainbow')}
+                className={`rounded-xl py-2.5 px-3 text-xs font-medium min-h-[42px] ${
+                  rgbModeDraft === 'rainbow' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                }`}
+              >
+                RGB-спектр перелив
+              </button>
+            </div>
+
+            <div className="liquid-tile rounded-xl p-3.5 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-white">Палитра цвета</div>
+                <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                  rgb({rgbDraft[0]}, {rgbDraft[1]}, {rgbDraft[2]})
+                </div>
+              </div>
+              <input
+                type="color"
+                aria-label="Выбор цвета RGB"
+                value={rgbToHex(rgbDraft)}
+                onChange={(e) => setRgbDraft(hexToRgb(e.target.value))}
+                className="h-10 w-16 rounded-lg bg-transparent border border-white/20 cursor-pointer"
+              />
+            </div>
+
+            <div className="space-y-3">
+              {(['R', 'G', 'B'] as const).map((ch, idx) => (
+                <div key={ch} className="space-y-1">
+                  <div className="flex items-center justify-between text-xs font-mono">
+                    <span className="text-slate-300">{ch} (канал)</span>
+                    <span className="text-white tabular-nums">{rgbDraft[idx]}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={255}
+                    value={rgbDraft[idx]}
+                    onChange={(e) => {
+                      const val = Number.parseInt(e.target.value, 10) || 0;
+                      setRgbDraft((prev) => {
+                        const next: [number, number, number] = [...prev] as [number, number, number];
+                        next[idx] = val;
+                        return next;
+                      });
+                    }}
+                    className="w-full accent-sky-400 cursor-pointer"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {RGB_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setRgbDraft(preset.rgb)}
+                  className="liquid-tile rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 inline-flex items-center gap-1.5"
+                >
+                  <span
+                    className="h-2.5 w-2.5 rounded-full border border-white/30"
+                    style={{ backgroundColor: rgbToHex(preset.rgb) }}
+                  />
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="submit"
+              disabled={rgbBusy}
+              className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[44px]"
+            >
+              {rgbBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Palette className="h-4 w-4" />}
+              Сохранить RGB-фон в БД
+            </button>
+          </form>
+
+          <div
+            className="lg:col-span-6 liquid-glass rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden min-h-[280px]"
+            style={
+              {
+                '--clear-r': rgbDraft[0],
+                '--clear-g': rgbDraft[1],
+                '--clear-b': rgbDraft[2],
+              } as React.CSSProperties
+            }
+          >
+            <div
+              className={`absolute inset-0 pointer-events-none rgb-shimmer-backdrop ${
+                rgbModeDraft === 'rainbow' ? 'rgb-shimmer-rainbow' : ''
+              }`}
+            />
+            <div className="relative z-10 flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-[0.08em] text-slate-300 font-medium">
+                Предпросмотр фона очистки
+              </span>
+              <span className="font-mono text-xs text-white/90">
+                {rgbModeDraft === 'rainbow' ? 'RGB-спектр' : rgbToHex(rgbDraft)}
+              </span>
+            </div>
+
+            <div className="relative z-10 my-6 flex flex-col items-center text-center gap-3">
+              <div
+                className={`h-20 w-20 rounded-2xl rgb-shimmer-orb flex flex-col items-center justify-center ${
+                  rgbModeDraft === 'rainbow' ? 'rgb-shimmer-orb-rainbow' : ''
+                }`}
+              >
+                <Eraser className="h-7 w-7 text-white" />
+                <span className="font-mono text-xs font-bold text-white mt-0.5">64%</span>
+              </div>
+              <div>
+                <div className="font-display text-base font-semibold text-white">Очистка аккаунта</div>
+                <div className="text-xs text-slate-300 font-mono mt-0.5">
+                  Удаление чатов, контактов и чёрного списка...
+                </div>
+              </div>
+            </div>
+
+            <div className="relative z-10 space-y-2">
+              <div className="h-2.5 w-full rounded-full bg-black/60 border border-white/15 overflow-hidden">
+                <div
+                  className={`h-full rounded-full w-2/3 ${
+                    rgbModeDraft === 'rainbow' ? 'rgb-shimmer-bar-rainbow' : 'rgb-shimmer-bar'
+                  }`}
+                />
+              </div>
+              <p className="text-[11px] text-slate-300/90 text-center">
+                Цвет переливания сохраняется в <span className="font-mono">settings.json</span> и бэкапе БД.
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {section === 'database' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="liquid-glass rounded-2xl p-5 space-y-4">
@@ -3247,8 +3928,9 @@ const AdminTab: React.FC<{
             <p className="text-xs text-slate-400 leading-relaxed">
               Единый ZIP-архив включает <span className="font-mono text-slate-200">licenses.json</span>,{' '}
               <span className="font-mono text-slate-200">tickets.json</span>,{' '}
-              <span className="font-mono text-slate-200">proxies.json</span> и{' '}
-              <span className="font-mono text-slate-200">public_proxies.json</span>.
+              <span className="font-mono text-slate-200">proxies.json</span>,{' '}
+              <span className="font-mono text-slate-200">public_proxies.json</span> и{' '}
+              <span className="font-mono text-slate-200">settings.json</span>.
             </p>
             <button
               type="button"
@@ -3331,12 +4013,22 @@ const DEFAULT_ACCESS: AccessSummary = {
   quota_remaining_seconds: null,
   converted_count: 0,
   denial_message: '',
+  clear_access: false,
+  clear_expires_at: null,
+};
+
+const DEFAULT_UI_SETTINGS: UiSettings = {
+  clear_rgb: [56, 189, 248],
+  clear_hex: '#38bdf8',
+  clear_rgb_mode: 'custom',
+  updated_at: null,
 };
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('studio');
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
 
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -3374,6 +4066,16 @@ export function App() {
 
   const access = bootstrap?.access ?? DEFAULT_ACCESS;
   const proxy = bootstrap?.proxy ?? DEFAULT_PROXY;
+  const uiSettings = bootstrap?.ui_settings ?? DEFAULT_UI_SETTINGS;
+
+  useEffect(() => {
+    const [r, g, b] = uiSettings.clear_rgb ?? DEFAULT_UI_SETTINGS.clear_rgb;
+    const root = document.documentElement;
+    root.style.setProperty('--clear-r', String(r));
+    root.style.setProperty('--clear-g', String(g));
+    root.style.setProperty('--clear-b', String(b));
+  }, [uiSettings]);
+
   const tgUnsafeUser = getTelegramWebApp()?.initDataUnsafe?.user;
   const userId = bootstrap?.user.id ?? tgUnsafeUser?.id ?? null;
   const userLabel =
@@ -3390,6 +4092,10 @@ export function App() {
 
   const handleProxyUpdate = useCallback((nextProxy: ProxySummary) => {
     setBootstrap((prev) => (prev ? { ...prev, proxy: nextProxy } : prev));
+  }, []);
+
+  const handleUiSettingsUpdate = useCallback((nextSettings: UiSettings) => {
+    setBootstrap((prev) => (prev ? { ...prev, ui_settings: nextSettings } : prev));
   }, []);
 
   const navItems: {
@@ -3409,22 +4115,53 @@ export function App() {
   const renderAccessLine = () => {
     if (!inTelegram) return 'Автономный предпросмотр интерфейса';
     if (!bootstrap) return loading ? 'Синхронизация профиля...' : 'Подключение...';
+    const clearSuffix = access.clear_access && !isOwner ? ' · Очистка ✓' : '';
     if (isOwner) return `Владелец · Конвертаций: ${access.converted_count}`;
     if (access.mode === 'subscription') {
-      return `Подписка: ${formatRemainingShort(access.remaining_seconds)} · Конв.: ${access.converted_count}`;
+      return `Подписка: ${formatRemainingShort(access.remaining_seconds)} · Конв.: ${access.converted_count}${clearSuffix}`;
     }
     if (access.mode === 'quota') {
       const exp =
         access.quota_remaining_seconds != null
           ? ` (${formatRemainingShort(access.quota_remaining_seconds)})`
           : ' (бессрочно)';
-      return `Осталось: ${access.quota_remaining} шт.${exp}`;
+      return `Осталось: ${access.quota_remaining} шт.${exp}${clearSuffix}`;
     }
     return 'Нет активного доступа';
   };
 
+  const isRainbowBg = uiSettings.clear_rgb_mode === 'rainbow';
+  const activeStepObj = activeClearJob?.steps.find((s) => s.status === 'active');
+
   return (
-    <div className="obsidian-canvas min-h-screen text-slate-100 overflow-x-hidden flex flex-col lg:flex-row">
+    <div className="obsidian-canvas relative min-h-screen text-slate-100 overflow-x-hidden flex flex-col lg:flex-row">
+      {activeClearJob ? (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-0 pointer-events-none overflow-hidden"
+        >
+          <div
+            className={`absolute inset-0 rgb-shimmer-backdrop ${isRainbowBg ? 'rgb-shimmer-rainbow' : ''}`}
+          />
+          <div className="absolute inset-0 flex flex-col items-center justify-center opacity-25 select-none px-6 text-center">
+            <div
+              className={`h-36 w-36 sm:h-44 sm:w-44 rounded-3xl rgb-shimmer-orb flex flex-col items-center justify-center ${
+                isRainbowBg ? 'rgb-shimmer-orb-rainbow' : ''
+              }`}
+            >
+              <Eraser className="h-14 w-14 sm:h-16 sm:w-16 text-white" />
+              <div className="font-mono text-2xl sm:text-3xl font-bold text-white tabular-nums mt-1">
+                {activeClearJob.percent}%
+              </div>
+            </div>
+            {activeStepObj ? (
+              <div className="mt-4 font-display text-sm sm:text-base font-medium text-white/90 max-w-md">
+                {activeStepObj.label}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
       {isAllowed ? (
         <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 p-4 border-r border-white/[0.07] liquid-glass-dock sticky top-0 h-screen justify-between">
           <div className="space-y-6">
@@ -3475,7 +4212,7 @@ export function App() {
         </aside>
       ) : null}
 
-      <div className="flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
+      <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
         <header className="sticky top-0 z-20 px-4 sm:px-6 pt-3 pb-2 bg-[#050507]/70 backdrop-blur-xl border-b border-white/[0.06]">
           <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
             <div className="min-w-0">
@@ -3594,10 +4331,13 @@ export function App() {
               <>
                 {activeTab === 'studio' ? (
                   <SessionStudioTab
+                    access={access}
+                    uiSettings={uiSettings}
                     proxy={proxy}
                     onProxyUpdate={handleProxyUpdate}
                     onOpenProxyTab={() => setActiveTab('settings')}
                     onAccessUpdate={handleAccessUpdate}
+                    onCleaningStateChange={setActiveClearJob}
                     onNotice={showNotice}
                     onError={showError}
                   />
@@ -3623,7 +4363,12 @@ export function App() {
                 ) : null}
 
                 {activeTab === 'admin' && isOwner ? (
-                  <AdminTab onNotice={showNotice} onError={showError} />
+                  <AdminTab
+                    uiSettings={uiSettings}
+                    onUiSettingsUpdate={handleUiSettingsUpdate}
+                    onNotice={showNotice}
+                    onError={showError}
+                  />
                 ) : null}
               </>
             )}

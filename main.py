@@ -56,6 +56,18 @@ from telethon.errors import (
 )
 from telethon.sessions import SQLiteSession, StringSession
 from telethon.tl.functions.auth import ResendCodeRequest
+from telethon.tl.functions.contacts import (
+    DeleteContactsRequest,
+    GetBlockedRequest,
+    GetContactsRequest,
+    UnblockRequest,
+)
+from telethon.utils import get_input_peer
+
+try:
+    from telethon.tl.functions.contacts import ResetSavedRequest
+except ImportError:
+    ResetSavedRequest = None  # type: ignore[assignment]
 
 # Настройка логирования
 logging.basicConfig(
@@ -74,6 +86,7 @@ DB_FILE = os.path.join(DATA_DIR, "licenses.json")
 TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
 PROXIES_FILE = os.path.join(DATA_DIR, "proxies.json")
 PUBLIC_PROXIES_FILE = os.path.join(DATA_DIR, "public_proxies.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 WEBAPP_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
@@ -125,9 +138,15 @@ licenses_db: List[Dict[str, Any]] = []
 # Хранилище тикетов поддержки
 tickets_db: Dict[str, Any] = {"next_id": 1, "tickets": []}
 
-# Хранилище персональных прокси пользователей и публичных прокси от админа
+# Хранилище персональных прокси пользователей, публичных прокси и настроек интерфейса
 user_proxies_db: Dict[str, Dict[str, Any]] = {}
 public_proxies_db: List[Dict[str, Any]] = []
+DEFAULT_UI_SETTINGS: Dict[str, Any] = {
+    "clear_rgb": [56, 189, 248],
+    "clear_rgb_mode": "custom",
+    "updated_at": 0.0,
+}
+ui_settings_db: Dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
 
 # Временное хранилище активных клиентов Telethon:
 active_sessions: Dict[int, Dict[str, Any]] = {}
@@ -139,6 +158,7 @@ convert_sessions: Dict[int, Dict[str, Any]] = {}
 webapp_auth_sessions: Dict[int, Dict[str, Any]] = {}
 webapp_auth_locks: Dict[int, asyncio.Lock] = {}
 webapp_convert_jobs: Dict[str, Dict[str, Any]] = {}
+webapp_clear_jobs: Dict[int, Dict[str, Any]] = {}
 webapp_downloads: Dict[str, Dict[str, Any]] = {}
 auth_send_cooldowns: Dict[str, float] = {}
 AUTH_SEND_COOLDOWN_SEC = 10
@@ -280,8 +300,96 @@ def has_active_quota(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
     return q_exp is None or q_exp > ts
 
 
+def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    rgb_raw = data.get("clear_rgb")
+    rgb = [56, 189, 248]
+    if isinstance(rgb_raw, (list, tuple)) and len(rgb_raw) == 3:
+        parsed_rgb: List[int] = []
+        valid = True
+        for ch in rgb_raw:
+            try:
+                val = int(ch)
+                parsed_rgb.append(max(0, min(255, val)))
+            except (TypeError, ValueError):
+                valid = False
+                break
+        if valid and len(parsed_rgb) == 3:
+            rgb = parsed_rgb
+    mode = str(data.get("clear_rgb_mode") or "custom").strip().lower()
+    if mode not in ("custom", "rainbow"):
+        mode = "custom"
+    try:
+        updated_at = float(data.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        updated_at = 0.0
+    return {
+        "clear_rgb": rgb,
+        "clear_rgb_mode": mode,
+        "updated_at": updated_at,
+    }
+
+
+def save_ui_settings_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{SETTINGS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(ui_settings_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, SETTINGS_FILE)
+
+
+def load_ui_settings_db() -> None:
+    global ui_settings_db
+    if not os.path.exists(SETTINGS_FILE):
+        ui_settings_db = dict(DEFAULT_UI_SETTINGS)
+        return
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        ui_settings_db = normalize_ui_settings(raw)
+        logger.info(f"Загружены настройки интерфейса: RGB={ui_settings_db['clear_rgb']}")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {SETTINGS_FILE}: {e}")
+        ui_settings_db = dict(DEFAULT_UI_SETTINGS)
+
+
+def serialize_ui_settings() -> Dict[str, Any]:
+    norm = normalize_ui_settings(ui_settings_db)
+    r, g, b = norm["clear_rgb"]
+    return {
+        "clear_rgb": [r, g, b],
+        "clear_hex": f"#{r:02x}{g:02x}{b:02x}",
+        "clear_rgb_mode": norm["clear_rgb_mode"],
+        "updated_at": norm["updated_at"],
+    }
+
+
+def has_clear_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    if not rec or not bool(rec.get("clear_access", False)):
+        return False
+    ts = now if now is not None else time.time()
+    c_exp = rec.get("clear_expires_at")
+    if c_exp is not None and float(c_exp) <= ts:
+        return False
+    return True
+
+
+def has_user_clear_access(user_id: int, username: Optional[str]) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    rec = find_license_record(user_id=user_id, username=username)
+    if not rec:
+        return False
+    bind_user_identity(rec, user_id, username)
+    return has_clear_access_record(rec)
+
+
 def is_record_active(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
-    return has_active_subscription(rec, now) or has_active_quota(rec, now)
+    return (
+        has_active_subscription(rec, now)
+        or has_active_quota(rec, now)
+        or has_clear_access_record(rec, now)
+    )
 
 
 def build_export_payload() -> Dict[str, Any]:
@@ -291,9 +399,11 @@ def build_export_payload() -> Dict[str, Any]:
     for rec in licenses_db:
         exp = rec.get("expires_at")
         q_exp = rec.get("quota_expires_at")
+        c_exp = rec.get("clear_expires_at")
         sub_active = has_active_subscription(rec, now)
         quota_active = has_active_quota(rec, now)
-        is_active = sub_active or quota_active
+        clear_active = has_clear_access_record(rec, now)
+        is_active = sub_active or quota_active or clear_active
 
         remaining = max(0, int(exp - now)) if exp is not None else 0
         q_remaining_sec = max(0, int(q_exp - now)) if q_exp is not None else None
@@ -321,6 +431,10 @@ def build_export_payload() -> Dict[str, Any]:
                 "quota_burned": bool(rec.get("quota_burned", False)),
                 "ever_had_quota": bool(rec.get("ever_had_quota", False)),
                 "converted_count": int(rec.get("converted_count") or 0),
+                "clear_access": bool(rec.get("clear_access", False)),
+                "clear_granted_at": rec.get("clear_granted_at"),
+                "clear_expires_at": c_exp,
+                "clear_expires_at_utc": format_timestamp(c_exp) if c_exp is not None else None,
             }
         )
 
@@ -395,7 +509,12 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
             item.get("ever_had_quota", quota_remaining > 0 or quota_expires_ts is not None)
         )
 
-        if expires_at is None and not ever_had_quota:
+        clear_access = bool(item.get("clear_access", False))
+        clear_granted_raw = item.get("clear_granted_at")
+        clear_expires_raw = item.get("clear_expires_at")
+        clear_expires_ts = float(clear_expires_raw) if clear_expires_raw is not None else None
+
+        if expires_at is None and not ever_had_quota and not clear_access:
             raise ValueError(f"В записи #{idx + 1} отсутствуют expires_at и параметры лимита.")
 
         expires_ts = float(expires_at) if expires_at is not None else None
@@ -417,6 +536,9 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
                 "quota_burned": bool(item.get("quota_burned", False)),
                 "ever_had_quota": ever_had_quota,
                 "converted_count": max(0, int(item.get("converted_count") or 0)),
+                "clear_access": clear_access,
+                "clear_granted_at": float(clear_granted_raw) if clear_granted_raw is not None else None,
+                "clear_expires_at": clear_expires_ts,
             }
         )
 
@@ -496,6 +618,15 @@ def bind_user_identity(
                 record["notified_quota_expired"] = False
                 record["notified_quota_exhausted"] = False
                 record["quota_burned"] = False
+
+            if existing_by_id.get("clear_access"):
+                record["clear_access"] = True
+                if existing_by_id.get("clear_granted_at"):
+                    record["clear_granted_at"] = record.get("clear_granted_at") or existing_by_id.get("clear_granted_at")
+                other_c_exp = existing_by_id.get("clear_expires_at")
+                cur_c_exp = record.get("clear_expires_at")
+                if other_c_exp is None or (cur_c_exp is not None and other_c_exp > cur_c_exp):
+                    record["clear_expires_at"] = other_c_exp
 
             licenses_db.remove(existing_by_id)
         record["user_id"] = user_id
@@ -741,9 +872,10 @@ def create_database_zip() -> Tuple[str, int, int, int]:
                 if rec.get("expires_at")
                 else "Подписка: нет"
             )
+            clear_info = "Очистка: ДА" if rec.get("clear_access") else "Очистка: нет"
             report_lines.append(
                 f"{i}. ID: {uid_str} | Username: {uname_str} | Статус: {status_str} | "
-                f"{sub_info} | Лимит: {q_rem} шт. ({q_exp}) | Сконвертировано: {conv_cnt} шт."
+                f"{sub_info} | Лимит: {q_rem} шт. ({q_exp}) | {clear_info} | Сконвертировано: {conv_cnt} шт."
             )
 
     stamp = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -758,22 +890,24 @@ def create_database_zip() -> Tuple[str, int, int, int]:
             zf.writestr("proxies.json", json.dumps(user_proxies_db, ensure_ascii=False, indent=2))
         if public_proxies_db:
             zf.writestr("public_proxies.json", json.dumps(public_proxies_db, ensure_ascii=False, indent=2))
+        zf.writestr("settings.json", json.dumps(ui_settings_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
 
 
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
-    Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json) из загруженного .zip архива
+    Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json, settings.json) из загруженного .zip архива
     и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db, public_proxies_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
         tickets_member: Optional[str] = None
         proxies_member: Optional[str] = None
         public_proxies_member: Optional[str] = None
+        settings_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -789,6 +923,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 proxies_member = info.filename
             elif base_name == "public_proxies.json" and public_proxies_member is None:
                 public_proxies_member = info.filename
+            elif base_name == "settings.json" and settings_member is None:
+                settings_member = info.filename
 
         if not json_member:
             raise ValueError("Внутри .zip архива не найден файл licenses.json.")
@@ -806,6 +942,9 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         public_proxies_raw: Optional[bytes] = None
         if public_proxies_member and zf.getinfo(public_proxies_member).file_size <= 10 * 1024 * 1024:
             public_proxies_raw = zf.read(public_proxies_member)
+        settings_raw: Optional[bytes] = None
+        if settings_member and zf.getinfo(settings_member).file_size <= 1 * 1024 * 1024:
+            settings_raw = zf.read(settings_member)
 
     parsed_json = json.loads(raw_bytes.decode("utf-8"))
     restored = parse_and_validate_db_data(parsed_json)
@@ -868,6 +1007,14 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 save_public_proxies_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить public_proxies.json из архива: {e}")
+
+    if settings_raw is not None:
+        try:
+            parsed_settings = json.loads(settings_raw.decode("utf-8"))
+            ui_settings_db = normalize_ui_settings(parsed_settings)
+            save_ui_settings_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить settings.json из архива: {e}")
 
     now = time.time()
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
@@ -2465,6 +2612,13 @@ def build_licenses_list_text() -> str:
             else:
                 parts.append("Лимит исчерпан (0 шт.)")
 
+        if has_clear_access_record(rec, now):
+            c_exp = rec.get("clear_expires_at")
+            if c_exp is not None:
+                parts.append(f"Очистка: <b>до {format_remaining(c_exp - now)}</b>")
+            else:
+                parts.append("Очистка: <b>Да</b>")
+
         access_info = " | ".join(parts) if parts else "Нет активного доступа"
         lines.append(
             f"{idx}. {status_icon} {label}\n"
@@ -2718,6 +2872,80 @@ async def process_admin_panel(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+def grant_clear_license_to_target(
+    uid: Optional[int], uname: Optional[str], duration_arg: Optional[str] = None
+) -> Tuple[bool, str]:
+    now = time.time()
+    existing = find_license_record(user_id=uid, username=uname)
+
+    new_c_exp: Optional[float] = None
+    norm_c_label = ""
+    if duration_arg:
+        base_ts = (
+            existing["clear_expires_at"]
+            if existing and has_clear_access_record(existing, now) and existing.get("clear_expires_at")
+            else now
+        )
+        new_c_exp, norm_c_label = parse_duration(duration_arg, base_ts=base_ts)
+        if new_c_exp is None or norm_c_label is None:
+            return False, "⚠️ Неверный формат срока для подписки очистки (например: <code>1m</code>, <code>14d</code>)."
+
+    if existing:
+        existing["clear_access"] = True
+        existing["clear_granted_at"] = now
+        existing["clear_expires_at"] = new_c_exp
+        if uid is not None and existing.get("user_id") is None:
+            existing["user_id"] = uid
+        if uname is not None and not existing.get("username"):
+            existing["username"] = uname
+        target_label = format_target_label(existing)
+    else:
+        new_rec = {
+            "user_id": uid,
+            "username": uname,
+            "granted_at": now,
+            "expires_at": None,
+            "duration_label": "",
+            "notified_expired": False,
+            "quota_remaining": 0,
+            "quota_expires_at": None,
+            "quota_duration_label": "",
+            "notified_quota_expired": False,
+            "notified_quota_exhausted": False,
+            "quota_burned": False,
+            "ever_had_quota": False,
+            "converted_count": 0,
+            "clear_access": True,
+            "clear_granted_at": now,
+            "clear_expires_at": new_c_exp,
+        }
+        licenses_db.append(new_rec)
+        target_label = format_target_label(new_rec)
+
+    save_licenses_db()
+    if new_c_exp is not None:
+        return True, (
+            f"🧹 Дополнительная подписка <b>«Очистка аккаунта»</b> выдана пользователю {target_label} "
+            f"(+<code>{norm_c_label}</code>, до <code>{format_timestamp(new_c_exp)}</code>)."
+        )
+    return True, (
+        f"🧹 Дополнительная подписка <b>«Очистка аккаунта»</b> выдана пользователю {target_label} (бессрочно)."
+    )
+
+
+def revoke_clear_license_from_target(
+    uid: Optional[int], uname: Optional[str]
+) -> Tuple[bool, str]:
+    existing = find_license_record(user_id=uid, username=uname)
+    if not existing or not existing.get("clear_access"):
+        return False, "⚠️ У этого пользователя нет активной подписки на очистку аккаунта."
+    label = format_target_label(existing)
+    existing["clear_access"] = False
+    existing["clear_expires_at"] = None
+    save_licenses_db()
+    return True, f"🗑 Дополнительная подписка <b>«Очистка аккаунта»</b> удалена у пользователя {label}."
+
+
 @router.message(Command("license"), StateFilter("*"))
 async def cmd_license(message: Message):
     if not message.from_user or message.from_user.id != OWNER_ID:
@@ -2737,6 +2965,8 @@ async def cmd_license(message: Message):
             "• <code>/license amount @username 5</code> (5 конвертаций без срока)\n"
             "• <code>/license amount @username 5 2h</code> (5 конвертаций на 2 часа)\n"
             "• <code>/license amount 123456789 10 3d</code> (10 конвертаций на 3 дня)\n\n"
+            "<code>/license clear add ID_или_@username</code> — выдать доп. подписку очистки аккаунта\n"
+            "<code>/license clear del ID_или_@username</code> — забрать подписку очистки аккаунта\n\n"
             "<code>/license del ID_или_@username</code> — забрать доступ\n"
             "<code>/license list</code> — список лицензий, остаток и статистика конвертаций\n"
             "<code>/license clean</code> — удалить неактивные лицензии",
@@ -2746,6 +2976,28 @@ async def cmd_license(message: Message):
 
     action = args[1].lower()
     now = time.time()
+
+    if action == "clear":
+        if len(args) < 4 or args[2].lower() not in ("add", "del"):
+            await message.answer(
+                "🧹 <b>Дополнительная подписка «Очистка аккаунта»:</b>\n\n"
+                "<code>/license clear add ID</code> — выдать доступ к очистке\n"
+                "<code>/license clear del ID</code> — забрать доступ к очистке"
+            )
+            return
+        sub_action = args[2].lower()
+        c_uid, c_uname = parse_target_str(args[3])
+        if c_uid is None and not c_uname:
+            await message.answer("⚠️ Некорректный ID или @username.")
+            return
+        if sub_action == "add":
+            dur_arg = args[4].strip() if len(args) >= 5 else None
+            _, resp_text = grant_clear_license_to_target(c_uid, c_uname, dur_arg)
+            await message.answer(resp_text)
+        else:
+            _, resp_text = revoke_clear_license_from_target(c_uid, c_uname)
+            await message.answer(resp_text)
+        return
 
     if action == "list":
         await message.answer(
@@ -2822,7 +3074,7 @@ async def cmd_license(message: Message):
         else:
             await message.answer("⚠️ Пользователь не найден в списке лицензий.")
     else:
-        await message.answer("⚠️ Неизвестное действие. Используйте add, amount, del, list или clean.")
+        await message.answer("⚠️ Неизвестное действие. Используйте add, amount, clear, del, list или clean.")
 
 
 async def send_database_backup_to_owner(target_message: Message) -> None:
@@ -7147,6 +7399,8 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
             "quota_expires_at": None,
             "quota_remaining_seconds": None,
             "converted_count": converted_count,
+            "clear_access": True,
+            "clear_expires_at": None,
             "denial_message": "",
         }
 
@@ -7166,6 +7420,10 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
             remaining_seconds = max(0, int(expires_at - now)) if expires_at else None
         elif has_active_quota(record, now):
             mode = "quota"
+
+    clear_rec = record or find_license_record(user_id=user_id, username=username)
+    clear_active = has_clear_access_record(clear_rec, now)
+    clear_expires_at = clear_rec.get("clear_expires_at") if (clear_rec and clear_active) else None
 
     denial_msg = ""
     if status not in ("owner", "active"):
@@ -7188,6 +7446,8 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
         "quota_expires_at": quota_expires_at,
         "quota_remaining_seconds": quota_remaining_seconds,
         "converted_count": converted_count,
+        "clear_access": clear_active,
+        "clear_expires_at": clear_expires_at,
         "denial_message": denial_msg,
     }
 
@@ -7296,7 +7556,8 @@ async def cleanup_webapp_auth_session(user_id: int, keep_temp_dir: bool = False)
         return
 
     qr_task = session_data.get("qr_task")
-    if qr_task and not qr_task.done():
+    cur_task = asyncio.current_task()
+    if qr_task and not qr_task.done() and qr_task is not cur_task:
         qr_task.cancel()
         try:
             await qr_task
@@ -7497,6 +7758,299 @@ async def finalize_webapp_auth_session(
     }
 
 
+CLEAR_UNAUTHORIZED_MSG = (
+    "Очистка аккаунта не выполнена: у вас нет дополнительной подписки на очистку."
+    "Выполнено только создание файла."
+)
+
+
+def init_clear_job(user_id: int, is_qr: bool = False) -> Dict[str, Any]:
+    job = {
+        "job_id": secrets.token_hex(8),
+        "user_id": user_id,
+        "is_qr": is_qr,
+        "status": "running",
+        "percent": 3,
+        "current_step": "init",
+        "steps": [
+            {"id": "init", "label": "Проверка авторизованной сессии", "status": "active", "detail": ""},
+            {"id": "chats", "label": "Очистка всех чатов, групп и каналов", "status": "pending", "detail": ""},
+            {"id": "contacts", "label": "Удаление всех контактов", "status": "pending", "detail": ""},
+            {"id": "blocked", "label": "Разблокировка чёрного списка", "status": "pending", "detail": ""},
+            {"id": "export", "label": "Создание TData / .session + .json (после очистки)", "status": "pending", "detail": ""},
+        ],
+        "summary": {
+            "chats_deleted": 0,
+            "chats_total": 0,
+            "contacts_deleted": 0,
+            "unblocked": 0,
+        },
+        "result": None,
+        "error": None,
+        "updated_at": time.time(),
+    }
+    webapp_clear_jobs[user_id] = job
+    return job
+
+
+def update_clear_job_step(
+    job: Dict[str, Any],
+    active_step_id: str,
+    percent: int,
+    *,
+    detail: str = "",
+    completed_steps: Optional[List[str]] = None,
+) -> None:
+    done_set = set(completed_steps or [])
+    for st in job["steps"]:
+        sid = st["id"]
+        if sid in done_set:
+            st["status"] = "done"
+        elif sid == active_step_id:
+            st["status"] = "active"
+            if detail:
+                st["detail"] = detail
+        elif st["status"] != "done":
+            st["status"] = "pending"
+        if sid == active_step_id and detail:
+            st["detail"] = detail
+    job["current_step"] = active_step_id
+    job["percent"] = max(int(job.get("percent") or 0), min(100, int(percent)))
+    job["updated_at"] = time.time()
+
+
+async def perform_account_cleanup(
+    client: TelegramClient, job: Dict[str, Any]
+) -> Dict[str, int]:
+    """
+    Выполняет полную очистку аккаунта Telegram (все чаты/диалоги, все контакты, чёрный список)
+    строго ДО создания и экспорта файлов TData/.session/StringSession.
+    """
+    summary = {
+        "chats_deleted": 0,
+        "chats_total": 0,
+        "contacts_deleted": 0,
+        "unblocked": 0,
+    }
+
+    update_clear_job_step(job, "init", 6, detail="Соединение установлено")
+    me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+    me_id = getattr(me, "id", None)
+    update_clear_job_step(job, "chats", 10, detail="Сканирование диалогов...", completed_steps=["init"])
+
+    # 1. Очистка всех диалогов (личные, боты, группы, каналы, архив)
+    dialogs: List[Any] = []
+    try:
+        dialogs = await asyncio.wait_for(client.get_dialogs(limit=500), timeout=45.0)
+    except Exception as e:
+        logger.warning(f"Account cleanup get_dialogs error: {e}")
+
+    total_dialogs = len(dialogs)
+    summary["chats_total"] = total_dialogs
+    job["summary"] = dict(summary)
+    update_clear_job_step(job, "chats", 14, detail=f"Найдено диалогов: {total_dialogs}")
+
+    for idx, dialog in enumerate(dialogs, start=1):
+        target_peer = getattr(dialog, "input_entity", None) or getattr(dialog, "entity", None)
+        if target_peer is not None:
+            deleted = False
+            for revoke_flag in (True, False):
+                try:
+                    await asyncio.wait_for(
+                        client.delete_dialog(target_peer, revoke=revoke_flag),
+                        timeout=12.0,
+                    )
+                    deleted = True
+                    break
+                except FloodWaitError as fw:
+                    if fw.seconds <= 12:
+                        await asyncio.sleep(fw.seconds + 0.5)
+                        try:
+                            await asyncio.wait_for(
+                                client.delete_dialog(target_peer, revoke=revoke_flag),
+                                timeout=12.0,
+                            )
+                            deleted = True
+                            break
+                        except Exception:
+                            pass
+                    break
+                except Exception:
+                    continue
+            if deleted:
+                summary["chats_deleted"] += 1
+
+        pct = 14 + int((idx / max(1, total_dialogs)) * 41)
+        job["summary"] = dict(summary)
+        update_clear_job_step(
+            job,
+            "chats",
+            pct,
+            detail=f"Обработано {idx} из {total_dialogs} (удалено: {summary['chats_deleted']})",
+        )
+        await asyncio.sleep(0.06)
+
+    if total_dialogs == 0:
+        update_clear_job_step(job, "chats", 55, detail="Чаты отсутствуют")
+
+    # 2. Удаление всех контактов
+    update_clear_job_step(
+        job,
+        "contacts",
+        58,
+        detail="Загрузка контактов...",
+        completed_steps=["init", "chats"],
+    )
+    try:
+        contacts_res = await asyncio.wait_for(client(GetContactsRequest(hash=0)), timeout=20.0)
+        contact_users = [
+            u
+            for u in (getattr(contacts_res, "users", None) or [])
+            if not getattr(u, "is_self", False) and getattr(u, "id", None) != me_id
+        ]
+        total_contacts = len(contact_users)
+        if total_contacts > 0:
+            batch_size = 50
+            for start in range(0, total_contacts, batch_size):
+                chunk = contact_users[start : start + batch_size]
+                peers = [get_input_peer(u) for u in chunk]
+                try:
+                    await asyncio.wait_for(client(DeleteContactsRequest(id=peers)), timeout=20.0)
+                    summary["contacts_deleted"] += len(chunk)
+                except FloodWaitError as fw:
+                    if fw.seconds <= 12:
+                        await asyncio.sleep(fw.seconds + 0.5)
+                        try:
+                            await asyncio.wait_for(client(DeleteContactsRequest(id=peers)), timeout=20.0)
+                            summary["contacts_deleted"] += len(chunk)
+                        except Exception:
+                            pass
+                except Exception as e:
+                    logger.warning(f"DeleteContactsRequest chunk error: {e}")
+                pct = 60 + int((min(total_contacts, start + len(chunk)) / total_contacts) * 14)
+                job["summary"] = dict(summary)
+                update_clear_job_step(
+                    job,
+                    "contacts",
+                    pct,
+                    detail=f"Удалено контактов: {summary['contacts_deleted']} из {total_contacts}",
+                )
+        else:
+            update_clear_job_step(job, "contacts", 74, detail="Контакты отсутствуют")
+
+        if ResetSavedRequest is not None:
+            try:
+                await asyncio.wait_for(client(ResetSavedRequest()), timeout=10.0)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"Account cleanup contacts error: {e}")
+        update_clear_job_step(job, "contacts", 74, detail="Завершено с пропуском недоступных")
+
+    # 3. Очистка чёрного списка
+    update_clear_job_step(
+        job,
+        "blocked",
+        76,
+        detail="Проверка чёрного списка...",
+        completed_steps=["init", "chats", "contacts"],
+    )
+    try:
+        for _ in range(30):
+            blk = await asyncio.wait_for(client(GetBlockedRequest(offset=0, limit=100)), timeout=20.0)
+            blocked_items = getattr(blk, "blocked", None) or []
+            if not blocked_items:
+                break
+            user_map = {getattr(u, "id", None): u for u in (getattr(blk, "users", None) or [])}
+            chat_map = {getattr(c, "id", None): c for c in (getattr(blk, "chats", None) or [])}
+            round_unblocked = 0
+            for item in blocked_items:
+                p_obj = getattr(item, "peer_id", None)
+                pid = (
+                    getattr(p_obj, "user_id", None)
+                    or getattr(p_obj, "channel_id", None)
+                    or getattr(p_obj, "chat_id", None)
+                )
+                entity = user_map.get(pid) or chat_map.get(pid)
+                try:
+                    in_peer = get_input_peer(entity) if entity is not None else await client.get_input_entity(p_obj)
+                    await asyncio.wait_for(client(UnblockRequest(id=in_peer)), timeout=10.0)
+                    summary["unblocked"] += 1
+                    round_unblocked += 1
+                except FloodWaitError as fw:
+                    if fw.seconds <= 12:
+                        await asyncio.sleep(fw.seconds + 0.5)
+                        try:
+                            in_peer = get_input_peer(entity) if entity is not None else await client.get_input_entity(p_obj)
+                            await asyncio.wait_for(client(UnblockRequest(id=in_peer)), timeout=10.0)
+                            summary["unblocked"] += 1
+                            round_unblocked += 1
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
+                job["summary"] = dict(summary)
+                update_clear_job_step(
+                    job,
+                    "blocked",
+                    82,
+                    detail=f"Разблокировано: {summary['unblocked']}",
+                )
+                await asyncio.sleep(0.05)
+            if round_unblocked == 0:
+                break
+        if summary["unblocked"] == 0:
+            update_clear_job_step(job, "blocked", 88, detail="Чёрный список пуст")
+    except Exception as e:
+        logger.warning(f"Account cleanup blocked users error: {e}")
+
+    job["summary"] = dict(summary)
+    update_clear_job_step(
+        job,
+        "export",
+        90,
+        detail="Очистка завершена, собираю файлы аккаунта...",
+        completed_steps=["init", "chats", "contacts", "blocked"],
+    )
+    return summary
+
+
+async def run_webapp_clear_and_export_job(
+    user_id: int, username: Optional[str], job: Dict[str, Any]
+) -> None:
+    try:
+        session_data = webapp_auth_sessions.get(user_id)
+        if not session_data:
+            raise ValueError("Сессия авторизации не найдена.")
+        client: TelegramClient = session_data["client"]
+        summary = await perform_account_cleanup(client, job)
+
+        update_clear_job_step(
+            job,
+            "export",
+            94,
+            detail="Экспорт TData / .session / StringSession...",
+            completed_steps=["init", "chats", "contacts", "blocked"],
+        )
+        done_res = await finalize_webapp_auth_session(user_id, username)
+        done_res["clear_summary"] = summary
+
+        for st in job["steps"]:
+            st["status"] = "done"
+            if st["id"] == "export":
+                st["detail"] = "Файлы успешно собраны"
+        job["percent"] = 100
+        job["status"] = "done"
+        job["result"] = done_res
+        job["updated_at"] = time.time()
+    except Exception as e:
+        logger.warning(f"WebApp clear+export job failed for {user_id}: {e}")
+        job["status"] = "error"
+        job["error"] = f"Ошибка во время очистки аккаунта: {e}"
+        job["updated_at"] = time.time()
+        await cleanup_webapp_auth_session(user_id)
+
+
 async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: int = 5) -> None:
     session_data = webapp_auth_sessions.get(user_id)
     if not session_data:
@@ -7513,6 +8067,18 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
                 await qr_login.wait(timeout=30)
                 current = webapp_auth_sessions.get(user_id)
                 if not current or current.get("client") is not client:
+                    return
+                want_clear = bool(current.get("clear_account"))
+                if want_clear:
+                    if has_user_clear_access(user_id, username):
+                        job = init_clear_job(user_id, is_qr=True)
+                        current["qr_state"] = "cleaning"
+                        await run_webapp_clear_and_export_job(user_id, username, job)
+                        return
+                    res = await finalize_webapp_auth_session(user_id, username)
+                    res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
+                    current["qr_state"] = "done"
+                    current["qr_result"] = res
                     return
                 res = await finalize_webapp_auth_session(user_id, username)
                 current["qr_state"] = "done"
@@ -7561,6 +8127,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "user": user,
                 "access": serialize_access_summary(uid, uname),
                 "proxy": serialize_proxy_summary(uid),
+                "ui_settings": serialize_ui_settings(),
                 "admin_contact": ADMIN_CONTACT,
                 "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
             }
@@ -7581,6 +8148,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         chosen_format = str(body.get("format") or "tdata")
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
+        clear_account = bool(body.get("clear_account", False))
 
         proxy_action = str(body.get("proxy_action") or "").strip()
         supports_proxy_check = bool(body.get("supports_proxy_check"))
@@ -7635,6 +8203,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             )
 
         async with get_webapp_auth_lock(uid):
+            webapp_clear_jobs.pop(uid, None)
             await cleanup_webapp_auth_session(uid)
             temp_dir = f"/tmp/wa_td_{uid}_{int(time.time())}"
             os.makedirs(temp_dir, exist_ok=True)
@@ -7655,6 +8224,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "temp_dir": temp_dir,
                     "phone": phone,
                     "format": chosen_format,
+                    "clear_account": clear_account,
                     "2fa": None,
                     "api": api_params,
                     "api_profile": profile_name,
@@ -7752,6 +8322,19 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             status=400,
         )
 
+    async def complete_webapp_login_response(uid: int, uname: Optional[str], session_data: Dict[str, Any]) -> web.Response:
+        want_clear = bool(session_data.get("clear_account"))
+        if want_clear:
+            if has_user_clear_access(uid, uname):
+                job = init_clear_job(uid, is_qr=False)
+                asyncio.create_task(run_webapp_clear_and_export_job(uid, uname, job))
+                return web.json_response({"stage": "cleaning", "clear_job": job})
+            done_res = await finalize_webapp_auth_session(uid, uname)
+            done_res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
+            return web.json_response({"stage": "done", "result": done_res})
+        done_res = await finalize_webapp_auth_session(uid, uname)
+        return web.json_response({"stage": "done", "result": done_res})
+
     async def handle_auth_sign_in(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
@@ -7764,6 +8347,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 logger.warning(f"WebApp sign-in failed for {uid}: session expired")
                 return web.json_response({"error": "Сессия авторизации истекла."}, status=400)
 
+            if "clear_account" in body:
+                session_data["clear_account"] = bool(body.get("clear_account"))
+
             client: TelegramClient = session_data["client"]
 
             if "password" in body and body.get("password") is not None:
@@ -7773,8 +8359,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 try:
                     await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
                     session_data["2fa"] = pwd
-                    done_res = await finalize_webapp_auth_session(uid, uname)
-                    return web.json_response({"stage": "done", "result": done_res})
+                    return await complete_webapp_login_response(uid, uname, session_data)
                 except PasswordHashInvalidError:
                     logger.warning(f"WebApp sign-in 2FA invalid for {uid}")
                     return web.json_response({"error": "Неверный облачный пароль 2FA."}, status=400)
@@ -7796,8 +8381,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     ),
                     timeout=15.0,
                 )
-                done_res = await finalize_webapp_auth_session(uid, uname)
-                return web.json_response({"stage": "done", "result": done_res})
+                return await complete_webapp_login_response(uid, uname, session_data)
             except SessionPasswordNeededError:
                 return web.json_response({"stage": "password", "hint": None})
             except PhoneCodeInvalidError:
@@ -7810,6 +8394,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): {e}")
                 return web.json_response({"error": f"Ошибка авторизации: {e}"}, status=400)
 
+    async def handle_auth_clear_status(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        job = webapp_clear_jobs.get(uid)
+        if not job:
+            return web.json_response({"error": "Задача очистки не найдена."}, status=404)
+        return web.json_response(job)
+
     async def handle_auth_qr_start(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
@@ -7818,8 +8410,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         chosen_format = str(body.get("format") or "tdata")
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
+        clear_account = bool(body.get("clear_account", False))
 
         async with get_webapp_auth_lock(uid):
+            webapp_clear_jobs.pop(uid, None)
             await cleanup_webapp_auth_session(uid)
             temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
             os.makedirs(temp_dir, exist_ok=True)
@@ -7838,6 +8432,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "temp_dir": temp_dir,
                     "phone": None,
                     "format": chosen_format,
+                    "clear_account": clear_account,
                     "2fa": None,
                     "api": api_params,
                     "api_profile": profile_name,
@@ -7871,7 +8466,40 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
         session_data = webapp_auth_sessions.get(uid)
+        job = webapp_clear_jobs.get(uid)
         if not session_data:
+            if job and job.get("is_qr"):
+                if job.get("status") == "done":
+                    return web.json_response(
+                        {
+                            "state": "done",
+                            "qr_image": None,
+                            "attempt": 1,
+                            "max_attempts": 5,
+                            "result": job.get("result"),
+                            "clear_job": job,
+                        }
+                    )
+                if job.get("status") == "error":
+                    return web.json_response(
+                        {
+                            "state": "error",
+                            "qr_image": None,
+                            "attempt": 1,
+                            "max_attempts": 5,
+                            "error": job.get("error"),
+                            "clear_job": job,
+                        }
+                    )
+                return web.json_response(
+                    {
+                        "state": "cleaning",
+                        "qr_image": None,
+                        "attempt": 1,
+                        "max_attempts": 5,
+                        "clear_job": job,
+                    }
+                )
             return web.json_response(
                 {
                     "state": "expired",
@@ -7889,12 +8517,15 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "max_attempts": int(session_data.get("qr_max_attempts", 5)),
                 "error": session_data.get("qr_error"),
                 "result": session_data.get("qr_result"),
+                "clear_job": job if session_data.get("qr_state") == "cleaning" else None,
             }
         )
 
     async def handle_auth_cancel(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=False)
-        await cleanup_webapp_auth_session(int(user["id"]))
+        uid = int(user["id"])
+        webapp_clear_jobs.pop(uid, None)
+        await cleanup_webapp_auth_session(uid)
         return web.json_response({"ok": True})
 
     async def handle_convert_session(request: web.Request) -> web.Response:
@@ -8432,14 +9063,16 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         for rec in licenses_db:
             sub_act = has_active_subscription(rec, now)
             q_act = has_active_quota(rec, now)
+            c_act = has_clear_access_record(rec, now)
             exp = rec.get("expires_at")
             q_exp = rec.get("quota_expires_at")
+            c_exp = rec.get("clear_expires_at")
             licenses_out.append(
                 {
                     "user_id": rec.get("user_id"),
                     "username": rec.get("username"),
                     "label": re.sub(r"<[^>]+>", "", format_target_label(rec)),
-                    "is_active": bool(sub_act or q_act),
+                    "is_active": bool(sub_act or q_act or c_act),
                     "sub_active": sub_act,
                     "expires_at": exp,
                     "sub_remaining_seconds": max(0, int(exp - now)) if sub_act and exp else None,
@@ -8450,6 +9083,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "quota_burned": bool(rec.get("quota_burned", False)),
                     "ever_had_quota": bool(rec.get("ever_had_quota", False)),
                     "converted_count": int(rec.get("converted_count") or 0),
+                    "clear_active": c_act,
+                    "clear_expires_at": c_exp,
                 }
             )
 
@@ -8470,6 +9105,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "licenses": licenses_out,
                 "tickets": all_tickets,
                 "public_proxies": serialize_public_proxies_for_admin(),
+                "ui_settings": serialize_ui_settings(),
             }
         )
 
@@ -8505,6 +9141,45 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if not ok:
             return web.json_response({"error": clean_msg}, status=400)
         return web.json_response({"ok": True, "message": clean_msg})
+
+    async def handle_admin_license_clear(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        uid, uname = parse_target_str(str(body.get("target") or ""))
+        action = str(body.get("action") or "add").strip().lower()
+        if uid is None and uname is None:
+            return web.json_response({"error": "Укажите корректный Telegram ID или @username."}, status=400)
+        if action == "del":
+            ok, msg = revoke_clear_license_from_target(uid, uname)
+        else:
+            dur = body.get("duration")
+            dur_arg = str(dur).strip() if dur else None
+            ok, msg = grant_clear_license_to_target(uid, uname, dur_arg)
+        clean_msg = re.sub(r"<[^>]+>", "", msg)
+        if not ok:
+            return web.json_response({"error": clean_msg}, status=400)
+        return web.json_response({"ok": True, "message": clean_msg})
+
+    async def handle_admin_settings_rgb(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        rgb = body.get("clear_rgb")
+        if not isinstance(rgb, list) or len(rgb) != 3:
+            return web.json_response({"error": "Укажите массив [R, G, B] от 0 до 255."}, status=400)
+        mode = str(body.get("clear_rgb_mode") or "custom").strip().lower()
+        if mode not in ("custom", "rainbow"):
+            mode = "custom"
+        ui_settings_db.update(
+            normalize_ui_settings(
+                {
+                    "clear_rgb": rgb,
+                    "clear_rgb_mode": mode,
+                    "updated_at": time.time(),
+                }
+            )
+        )
+        save_ui_settings_db()
+        return web.json_response({"ok": True, "ui_settings": serialize_ui_settings()})
 
     async def handle_admin_license_delete(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
@@ -8749,6 +9424,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/auth/resend-code", handle_auth_resend_code)
     app.router.add_post("/api/webapp/auth/switch-api", handle_auth_switch_api)
     app.router.add_post("/api/webapp/auth/sign-in", handle_auth_sign_in)
+    app.router.add_get("/api/webapp/auth/clear-status", handle_auth_clear_status)
     app.router.add_post("/api/webapp/auth/qr/start", handle_auth_qr_start)
     app.router.add_get("/api/webapp/auth/qr/status", handle_auth_qr_status)
     app.router.add_post("/api/webapp/auth/cancel", handle_auth_cancel)
@@ -8768,8 +9444,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/webapp/admin/overview", handle_admin_overview)
     app.router.add_post("/api/webapp/admin/license/add", handle_admin_license_add)
     app.router.add_post("/api/webapp/admin/license/amount", handle_admin_license_amount)
+    app.router.add_post("/api/webapp/admin/license/clear", handle_admin_license_clear)
     app.router.add_post("/api/webapp/admin/license/delete", handle_admin_license_delete)
     app.router.add_post("/api/webapp/admin/license/clean", handle_admin_license_clean)
+    app.router.add_post("/api/webapp/admin/settings/rgb", handle_admin_settings_rgb)
     app.router.add_get("/api/webapp/admin/db/download", handle_admin_db_download)
     app.router.add_post("/api/webapp/admin/db/restore", handle_admin_db_restore)
     app.router.add_post("/api/webapp/admin/tickets/reply", handle_admin_ticket_reply)
@@ -8861,6 +9539,7 @@ async def main():
     load_tickets_db()
     load_proxies_db()
     load_public_proxies_db()
+    load_ui_settings_db()
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
