@@ -49,7 +49,7 @@ import './app.css';
 
 type TabId = 'studio' | 'converter' | 'settings' | 'admin';
 type OutputFormat = 'tdata' | 'session' | 'string' | 'both';
-type ApiProfile = 'desktop' | 'ios' | 'macos' | 'android';
+type ApiProfile = 'desktop';
 type ConverterDirection =
   | 'session_to_tdata'
   | 'tdata_to_session'
@@ -741,13 +741,6 @@ const FORMAT_OPTIONS: {
   { id: 'both', title: 'Все форматы', desc: 'Полный комплект в одном архиве', icon: Archive },
 ];
 
-const API_PROFILES: { id: ApiProfile; label: string }[] = [
-  { id: 'android', label: 'Android' },
-  { id: 'ios', label: 'iOS' },
-  { id: 'macos', label: 'macOS' },
-  { id: 'desktop', label: 'Desktop' },
-];
-
 const SessionStudioTab: React.FC<{
   proxy: ProxySummary;
   onAccessUpdate: (access: AccessSummary) => void;
@@ -756,7 +749,7 @@ const SessionStudioTab: React.FC<{
 }> = ({ proxy, onAccessUpdate, onNotice, onError }) => {
   const [format, setFormat] = useState<OutputFormat>('tdata');
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
-  const [profile, setProfile] = useState<ApiProfile>('android');
+  const profile: ApiProfile = 'desktop';
 
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
@@ -885,32 +878,6 @@ const SessionStudioTab: React.FC<{
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось запросить SMS.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSwitchApi = async (nextProfile: ApiProfile) => {
-    setBusy(true);
-    try {
-      const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/switch-api', {
-        method: 'POST',
-        body: JSON.stringify({ profile: nextProfile }),
-      });
-      setProfile(nextProfile);
-      setCodeInfo({
-        phone: res.phone ?? codeInfo?.phone ?? phone,
-        profile: res.profile ?? nextProfile,
-        codeType: res.code_type || 'Новый профиль',
-        deliveryNote: res.delivery_note ?? null,
-        hasNextType: Boolean(res.has_next_type),
-        isSms: Boolean(res.is_sms),
-      });
-      hapticNotify('success');
-      onNotice(`Код переотправлен через клиент ${nextProfile}.`);
-    } catch (err) {
-      hapticNotify('error');
-      onError(err instanceof Error ? err.message : 'Ошибка переключения клиента API.');
     } finally {
       setBusy(false);
     }
@@ -1122,25 +1089,12 @@ const SessionStudioTab: React.FC<{
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="text-xs text-slate-300 font-medium flex items-center gap-1.5">
-                    <Smartphone className="h-3.5 w-3.5 text-slate-400" />
-                    Профиль устройства (API)
-                  </div>
-                  <div className="grid grid-cols-4 gap-2">
-                    {API_PROFILES.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => setProfile(p.id)}
-                        className={`rounded-xl py-2 px-2 text-xs font-medium whitespace-nowrap min-h-[40px] ${
-                          profile === p.id ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
-                        }`}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
+                <div className="liquid-tile rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-400 inline-flex items-center gap-1.5">
+                    <Smartphone className="h-3.5 w-3.5 text-sky-400" />
+                    Клиент авторизации
+                  </span>
+                  <span className="font-mono text-slate-200">Telegram Desktop</span>
                 </div>
 
                 <button
@@ -1174,6 +1128,24 @@ const SessionStudioTab: React.FC<{
                 </button>
               </div>
             )}
+
+            {!(proxy.configured && proxy.enabled) ? (
+              <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 flex items-start gap-2 leading-relaxed">
+                <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Прокси не подключён — вход пойдёт с общего IP сервера. Для защиты от заморозки выберите публичный или свой SOCKS5-прокси страны номера во вкладке «Прокси».
+                </span>
+              </div>
+            ) : null}
+
+            <div className="liquid-tile rounded-xl px-3.5 py-2.5 text-[11px] text-slate-400 space-y-1 leading-relaxed">
+              <div className="text-slate-300 font-medium flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
+                Защита от заморозки аккаунта
+              </div>
+              <div>• Используйте прокси страны номера и не запрашивайте код чаще 1 раза в минуту.</div>
+              <div>• На прогретых аккаунтах безопаснее входить по QR-коду с заранее включённой 2FA.</div>
+            </div>
           </div>
         </div>
       ) : null}
@@ -1246,27 +1218,6 @@ const SessionStudioTab: React.FC<{
               <QrCode className="h-3.5 w-3.5 text-sky-400" />
               Войти по QR-коду (без SMS)
             </button>
-
-            <div>
-              <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400 mb-2">
-                Сменить клиент API и переотправить
-              </div>
-              <div className="grid grid-cols-4 gap-2">
-                {API_PROFILES.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    disabled={busy || p.id === codeInfo.profile}
-                    onClick={() => handleSwitchApi(p.id)}
-                    className={`rounded-xl py-2 px-2 text-xs font-medium min-h-[40px] whitespace-nowrap ${
-                      p.id === codeInfo.profile ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
           </div>
         </div>
       ) : null}
