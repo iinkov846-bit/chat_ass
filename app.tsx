@@ -6,13 +6,18 @@ import {
   Archive,
   ArrowLeft,
   ArrowRightLeft,
+  Bell,
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Database,
   Download,
   Eraser,
+  Eye,
+  EyeOff,
   FileArchive,
   FileCode2,
   FolderArchive,
@@ -21,6 +26,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Megaphone,
   MessageSquare,
   Palette,
   Paperclip,
@@ -114,6 +120,12 @@ interface PublicProxyOption {
   scheme: string | null;
   host: string | null;
   port: number | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  dial_code?: string | null;
+  flag?: string | null;
+  ip?: string | null;
+  display_label?: string | null;
   selected: boolean;
 }
 
@@ -127,6 +139,12 @@ interface ProxySummary {
   scheme: string | null;
   host: string | null;
   port: number | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  dial_code?: string | null;
+  flag?: string | null;
+  ip?: string | null;
+  display_label?: string | null;
   public_proxies: PublicProxyOption[];
 }
 
@@ -138,11 +156,27 @@ interface UserProfile {
   full_name: string;
 }
 
+type AnnouncementTone = 'info' | 'warning' | 'success';
+
+interface AnnouncementItem {
+  id: string;
+  title: string;
+  body: string;
+  tone: AnnouncementTone;
+  active: boolean;
+  created_at: number;
+  updated_at: number;
+  last_sent_at?: number | null;
+  last_sent_ok?: number;
+  last_sent_fail?: number;
+}
+
 interface BootstrapResponse {
   user: UserProfile;
   access: AccessSummary;
   proxy: ProxySummary;
   ui_settings?: UiSettings;
+  announcements?: AnnouncementItem[];
   admin_contact: string;
   open_ticket_id: number | null;
 }
@@ -294,6 +328,8 @@ interface AdminOverviewResponse {
   licenses: AdminLicenseItem[];
   tickets: SupportTicket[];
   public_proxies?: AdminPublicProxyItem[];
+  announcements?: AnnouncementItem[];
+  recipients_count?: number;
   ui_settings?: UiSettings;
 }
 
@@ -519,6 +555,32 @@ function formatRemainingShort(seconds: number | null | undefined): string {
   if (h > 0) parts.push(`${h} ч.`);
   if (m > 0 || parts.length === 0) parts.push(`${m} мин.`);
   return parts.join(' ');
+}
+
+function formatProxyShortLabel(
+  item:
+    | {
+        display_label?: string | null;
+        country_name?: string | null;
+        flag?: string | null;
+        dial_code?: string | null;
+        ip?: string | null;
+        host?: string | null;
+        masked_url?: string | null;
+      }
+    | null
+    | undefined
+): string {
+  if (!item) return 'Прямое подключение';
+  if (item.display_label) return item.display_label;
+  const ip = item.ip || item.host || '';
+  const parts = [item.country_name, item.flag, item.dial_code].filter(Boolean);
+  if (parts.length > 0 && ip) {
+    return `${parts.join(' ')}  ▪  iP: ${ip}`;
+  }
+  if (parts.length > 0) return parts.join(' ');
+  if (ip) return `🌐 iP: ${ip}`;
+  return item.masked_url || 'Прокси';
 }
 
 function formatDateTimeRu(ts: number | null | undefined): string {
@@ -1230,13 +1292,11 @@ const SessionStudioTab: React.FC<{
           </p>
         </div>
 
-        <div className="liquid-tile rounded-xl px-3 py-2 text-xs font-mono text-slate-300 flex items-center gap-2">
-          <Globe className={`h-3.5 w-3.5 ${proxy.configured && proxy.enabled ? 'text-sky-400' : 'text-slate-500'}`} />
-          <span>
+        <div className="liquid-tile rounded-xl px-3 py-2 text-xs font-medium text-slate-200 flex items-center gap-2 max-w-full">
+          <Globe className={`h-3.5 w-3.5 shrink-0 ${proxy.configured && proxy.enabled ? 'text-sky-400' : 'text-slate-500'}`} />
+          <span className="truncate">
             {proxy.configured && proxy.enabled
-              ? proxy.mode === 'public'
-                ? `Публичный: ${proxy.public_label || proxy.masked_url}`
-                : proxy.masked_url
+              ? formatProxyShortLabel(proxy)
               : 'Прямое подключение'}
           </span>
         </div>
@@ -2267,6 +2327,8 @@ const SettingsSupportTab: React.FC<{
   const [proxyInput, setProxyInput] = useState('');
   const [proxyBusy, setProxyBusy] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
+  const [pubProxySearch, setPubProxySearch] = useState('');
+  const [pubProxyPage, setPubProxyPage] = useState(0);
 
   const [ticket, setTicket] = useState<SupportTicket | null>(null);
   const [ticketLoading, setTicketLoading] = useState(false);
@@ -2352,7 +2414,13 @@ const SettingsSupportTab: React.FC<{
     setProxyBusy(true);
     setTestResult(null);
     try {
-      const res = await apiFetch<{ ok: boolean; detail: string }>('/api/webapp/proxy/test', { method: 'POST' });
+      const res = await apiFetch<{ ok: boolean; detail: string; proxy?: ProxySummary }>(
+        '/api/webapp/proxy/test',
+        { method: 'POST' }
+      );
+      if (res.proxy) {
+        onProxyUpdate(res.proxy);
+      }
       setTestResult(res);
       hapticNotify(res.ok ? 'success' : 'error');
     } catch (err) {
@@ -2398,7 +2466,7 @@ const SettingsSupportTab: React.FC<{
       hapticNotify(res.test.ok ? 'success' : 'warning');
       onNotice(
         res.test.ok
-          ? `Выбран публичный прокси: ${res.proxy.public_label || res.proxy.masked_url}`
+          ? `Выбран прокси: ${formatProxyShortLabel(res.proxy)}`
           : 'Публичный прокси выбран, но проверка IP завершилась с предупреждением.'
       );
     } catch (err) {
@@ -2491,11 +2559,11 @@ const SettingsSupportTab: React.FC<{
               <div className="liquid-tile rounded-xl p-3.5 space-y-3">
                 <div className="space-y-1">
                   <div className="text-[11px] uppercase tracking-[0.08em] text-slate-500">
-                    {proxy.mode === 'public'
-                      ? `Публичный прокси${proxy.public_label ? `: ${proxy.public_label}` : ''}`
-                      : 'Персональный прокси'}
+                    {proxy.mode === 'public' ? 'Публичный прокси' : 'Персональный прокси'}
                   </div>
-                  <div className="font-mono text-xs text-slate-100 break-all">{proxy.masked_url}</div>
+                  <div className="text-xs font-medium text-slate-100 break-all">
+                    {formatProxyShortLabel(proxy)}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
@@ -2547,43 +2615,116 @@ const SettingsSupportTab: React.FC<{
               </div>
             ) : null}
 
-            {(proxy.public_proxies ?? []).length > 0 ? (
-              <div className="space-y-2 border-t border-white/[0.08] pt-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-200">Публичные прокси от админа</span>
-                  <span className="text-[11px] font-mono text-slate-400">
-                    {(proxy.public_proxies ?? []).length} шт.
-                  </span>
-                </div>
-                <div className="space-y-1.5 max-h-[210px] overflow-y-auto pr-0.5">
-                  {(proxy.public_proxies ?? []).map((pub) => (
-                    <button
-                      key={pub.id}
-                      type="button"
-                      disabled={proxyBusy}
-                      onClick={() => handleSelectPublicProxy(pub.id)}
-                      className={`w-full rounded-xl px-3 py-2.5 text-left transition flex items-center justify-between gap-2 min-h-[44px] ${
-                        pub.selected ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-200'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium truncate">{pub.label}</div>
-                        <div className="text-[11px] font-mono text-slate-400 truncate">{pub.masked_url}</div>
-                      </div>
-                      <span
-                        className={`text-[11px] font-mono shrink-0 px-2 py-0.5 rounded-md ${
-                          pub.selected
-                            ? 'bg-sky-400/20 text-sky-200'
-                            : 'bg-white/[0.06] text-slate-300'
-                        }`}
+            {(proxy.public_proxies ?? []).length > 0 ? (() => {
+              const allPubs = proxy.public_proxies ?? [];
+              const q = pubProxySearch.trim().toLowerCase();
+              const filteredPubs = q
+                ? allPubs.filter((pub) => {
+                    const haystack = [
+                      formatProxyShortLabel(pub),
+                      pub.label,
+                      pub.masked_url,
+                      pub.country_name || '',
+                      pub.country_code || '',
+                      pub.dial_code || '',
+                      pub.ip || '',
+                    ]
+                      .join(' ')
+                      .toLowerCase();
+                    return haystack.includes(q);
+                  })
+                : allPubs;
+              const pageSize = 16;
+              const totalPages = Math.max(1, Math.ceil(filteredPubs.length / pageSize));
+              const safePage = Math.max(0, Math.min(pubProxyPage, totalPages - 1));
+              const pageItems = filteredPubs.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
+              return (
+                <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-200">Публичные прокси от админа</span>
+                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                      {filteredPubs.length === allPubs.length
+                        ? `${allPubs.length} шт.`
+                        : `${filteredPubs.length} из ${allPubs.length}`}
+                    </span>
+                  </div>
+
+                  {allPubs.length > 8 ? (
+                    <div className="relative">
+                      <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        placeholder="Поиск по стране, коду или IP..."
+                        value={pubProxySearch}
+                        onChange={(e) => {
+                          setPubProxySearch(e.target.value);
+                          setPubProxyPage(0);
+                        }}
+                        className="liquid-input w-full rounded-xl pl-8 pr-3 py-2 text-xs min-h-[38px]"
+                      />
+                    </div>
+                  ) : null}
+
+                  <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-0.5">
+                    {pageItems.length === 0 ? (
+                      <div className="py-4 text-center text-xs text-slate-500">По запросу прокси не найдены</div>
+                    ) : (
+                      pageItems.map((pub) => (
+                        <button
+                          key={pub.id}
+                          type="button"
+                          disabled={proxyBusy}
+                          onClick={() => handleSelectPublicProxy(pub.id)}
+                          className={`w-full rounded-xl px-3 py-2.5 text-left transition flex items-center justify-between gap-2 min-h-[44px] ${
+                            pub.selected ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-200'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium truncate">{formatProxyShortLabel(pub)}</div>
+                          </div>
+                          <span
+                            className={`text-[11px] font-mono shrink-0 px-2 py-0.5 rounded-md ${
+                              pub.selected
+                                ? 'bg-sky-400/20 text-sky-200'
+                                : 'bg-white/[0.06] text-slate-300'
+                            }`}
+                          >
+                            {pub.selected ? 'Выбран' : 'Выбрать'}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  {totalPages > 1 ? (
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={safePage === 0}
+                        onClick={() => setPubProxyPage(Math.max(0, safePage - 1))}
+                        className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 min-h-[32px]"
                       >
-                        {pub.selected ? 'Выбран' : 'Выбрать'}
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        Назад
+                      </button>
+                      <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                        Стр. {safePage + 1} / {totalPages}
                       </span>
-                    </button>
-                  ))}
+                      <button
+                        type="button"
+                        disabled={safePage + 1 >= totalPages}
+                        onClick={() => setPubProxyPage(Math.min(totalPages - 1, safePage + 1))}
+                        className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 min-h-[32px]"
+                      >
+                        Вперёд
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
-              </div>
-            ) : null}
+              );
+            })() : null}
 
             <form onSubmit={handleSaveProxy} className="space-y-3 border-t border-white/[0.08] pt-3">
               <div className="space-y-1.5">
@@ -2744,7 +2885,7 @@ const SettingsSupportTab: React.FC<{
 // TAB 4: ADMIN PANEL (OWNER_ID ONLY)
 // ============================================================================
 
-type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'design' | 'database';
+type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'announcements' | 'design' | 'database';
 
 const RGB_PRESETS: { label: string; rgb: [number, number, number] }[] = [
   { label: 'Неон Cyan', rgb: [56, 189, 248] },
@@ -2757,9 +2898,10 @@ const RGB_PRESETS: { label: string; rgb: [number, number, number] }[] = [
 const AdminTab: React.FC<{
   uiSettings: UiSettings;
   onUiSettingsUpdate: (settings: UiSettings) => void;
+  onAnnouncementsRefresh: () => Promise<void> | void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
-}> = ({ uiSettings, onUiSettingsUpdate, onNotice, onError }) => {
+}> = ({ uiSettings, onUiSettingsUpdate, onAnnouncementsRefresh, onNotice, onError }) => {
   const [section, setSection] = useState<AdminSection>('licenses');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -2787,8 +2929,18 @@ const AdminTab: React.FC<{
 
   const [pubProxyLabel, setPubProxyLabel] = useState('');
   const [pubProxyRaw, setPubProxyRaw] = useState('');
+  const [pubProxySearch, setPubProxySearch] = useState('');
+  const [pubProxyPage, setPubProxyPage] = useState(0);
+  const [confirmClearAllProxies, setConfirmClearAllProxies] = useState(false);
   const [pubProxyBusy, setPubProxyBusy] = useState(false);
   const [pubProxyTest, setPubProxyTest] = useState<{ id: string; ok: boolean; detail: string } | null>(null);
+
+  const [annTitle, setAnnTitle] = useState('');
+  const [annBody, setAnnBody] = useState('');
+  const [annTone, setAnnTone] = useState<AnnouncementTone>('info');
+  const [annActive, setAnnActive] = useState(true);
+  const [annBusy, setAnnBusy] = useState(false);
+  const [annConfirmDelId, setAnnConfirmDelId] = useState<string | null>(null);
 
   const [dbZipFile, setDbZipFile] = useState<File | null>(null);
   const [dbBusy, setDbBusy] = useState(false);
@@ -3162,6 +3314,126 @@ const AdminTab: React.FC<{
     }
   };
 
+  const handleDeleteAllPublicProxies = async () => {
+    setPubProxyBusy(true);
+    try {
+      const res = await apiFetch<{ deleted_count: number }>('/api/webapp/admin/public-proxies/delete-all', {
+        method: 'POST',
+      });
+      setConfirmClearAllProxies(false);
+      setPubProxyTest(null);
+      setPubProxyPage(0);
+      hapticNotify('success');
+      onNotice(`Удалено всех публичных прокси: ${res.deleted_count}.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить все прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
+  const handleCreateAnnouncement = async (broadcastToDm: boolean) => {
+    if (!annTitle.trim() && !annBody.trim()) {
+      onError('Укажите заголовок или текст объявления.');
+      return;
+    }
+    setAnnBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        broadcast?: { total: number; sent_ok: number; sent_fail: number } | null;
+      }>('/api/webapp/admin/announcements/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: annTitle.trim() || 'Объявление',
+          body: annBody.trim(),
+          tone: annTone,
+          active: annActive,
+          broadcast: broadcastToDm,
+        }),
+      });
+      setAnnTitle('');
+      setAnnBody('');
+      hapticNotify('success');
+      if (res.broadcast) {
+        onNotice(
+          `Объявление опубликовано и отправлено в ЛС: доставлено ${res.broadcast.sent_ok} из ${res.broadcast.total}.`
+        );
+      } else {
+        onNotice('Объявление сохранено.');
+      }
+      await loadOverview();
+      await onAnnouncementsRefresh();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось создать объявление.');
+    } finally {
+      setAnnBusy(false);
+    }
+  };
+
+  const handleToggleAnnouncement = async (ann: AnnouncementItem) => {
+    setAnnBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/announcements/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ id: ann.id }),
+      });
+      hapticImpact('light');
+      onNotice(ann.active ? `Объявление "${ann.title}" скрыто из Mini App.` : `Объявление "${ann.title}" включено в Mini App.`);
+      await loadOverview();
+      await onAnnouncementsRefresh();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось обновить статус объявления.');
+    } finally {
+      setAnnBusy(false);
+    }
+  };
+
+  const handleBroadcastAnnouncement = async (ann: AnnouncementItem) => {
+    setAnnBusy(true);
+    try {
+      const res = await apiFetch<{ total: number; sent_ok: number; sent_fail: number }>(
+        '/api/webapp/admin/announcements/broadcast',
+        {
+          method: 'POST',
+          body: JSON.stringify({ id: ann.id }),
+        }
+      );
+      hapticNotify('success');
+      onNotice(`Рассылка завершена: доставлено ${res.sent_ok} из ${res.total} (не доставлено: ${res.sent_fail}).`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка при отправке объявления пользователям.');
+    } finally {
+      setAnnBusy(false);
+    }
+  };
+
+  const handleDeleteAnnouncement = async (ann: AnnouncementItem) => {
+    setAnnBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/announcements/delete', {
+        method: 'POST',
+        body: JSON.stringify({ id: ann.id }),
+      });
+      setAnnConfirmDelId(null);
+      hapticImpact('medium');
+      onNotice(`Объявление "${ann.title}" удалено.`);
+      await loadOverview();
+      await onAnnouncementsRefresh();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить объявление.');
+    } finally {
+      setAnnBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3223,12 +3495,13 @@ const AdminTab: React.FC<{
         </div>
       </div>
 
-      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-5 gap-1.5">
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-6 gap-1.5">
         {(
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
             { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
             { id: 'proxies', label: 'Прокси', icon: Globe },
+            { id: 'announcements', label: 'Объявл.', icon: Megaphone },
             { id: 'design', label: 'RGB-фон', icon: Palette },
             { id: 'database', label: 'БД', icon: Database },
           ] as const
@@ -3677,82 +3950,397 @@ const AdminTab: React.FC<{
           </form>
 
           <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
-            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
-              <h3 className="font-display text-base font-semibold text-white">
-                Пул публичных прокси ({(overview?.public_proxies ?? []).length})
-              </h3>
-              <span className="text-xs font-mono text-slate-400">
-                Активно: {overview?.stats.public_proxies_count ?? 0}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+              <div>
+                <h3 className="font-display text-base font-semibold text-white">
+                  Пул публичных прокси ({(overview?.public_proxies ?? []).length})
+                </h3>
+                <span className="text-xs font-mono text-slate-400">
+                  Активно: {overview?.stats.public_proxies_count ?? 0}
+                </span>
+              </div>
+
+              {(overview?.public_proxies ?? []).length > 0 ? (
+                confirmClearAllProxies ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={pubProxyBusy}
+                      onClick={handleDeleteAllPublicProxies}
+                      className="rounded-xl px-3 py-1.5 text-xs font-medium bg-rose-500/20 border border-rose-500/45 text-rose-200 hover:bg-rose-500/30 min-h-[36px]"
+                    >
+                      Подтвердить удаление ({(overview?.public_proxies ?? []).length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pubProxyBusy}
+                      onClick={() => setConfirmClearAllProxies(false)}
+                      className="liquid-btn-ghost rounded-xl px-2.5 py-1.5 text-xs min-h-[36px]"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={pubProxyBusy}
+                    onClick={() => setConfirmClearAllProxies(true)}
+                    className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs text-rose-300 inline-flex items-center gap-1.5 min-h-[36px]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Удалить все
+                  </button>
+                )
+              ) : null}
             </div>
+
+            {(overview?.public_proxies ?? []).length > 8 ? (
+              <div className="relative">
+                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Поиск по метке или адресу..."
+                  value={pubProxySearch}
+                  onChange={(e) => {
+                    setPubProxySearch(e.target.value);
+                    setPubProxyPage(0);
+                  }}
+                  className="liquid-input w-full rounded-xl pl-8 pr-3 py-2 text-xs min-h-[38px]"
+                />
+              </div>
+            ) : null}
 
             {(overview?.public_proxies ?? []).length === 0 ? (
               <div className="py-10 text-center text-xs text-slate-500">
                 Публичных прокси пока нет. Добавьте хотя бы один слева — он сразу появится у лицензионных пользователей.
               </div>
+            ) : (() => {
+              const allAdminPubs = overview?.public_proxies ?? [];
+              const pq = pubProxySearch.trim().toLowerCase();
+              const filteredAdminPubs = pq
+                ? allAdminPubs.filter(
+                    (pub) =>
+                      pub.label.toLowerCase().includes(pq) || pub.masked_url.toLowerCase().includes(pq)
+                  )
+                : allAdminPubs;
+              const pageSize = 20;
+              const totalPages = Math.max(1, Math.ceil(filteredAdminPubs.length / pageSize));
+              const safePage = Math.max(0, Math.min(pubProxyPage, totalPages - 1));
+              const pageItems = filteredAdminPubs.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
+              return (
+                <div className="space-y-2.5">
+                  <div className="space-y-2 max-h-[460px] overflow-y-auto pr-0.5">
+                    {pageItems.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-500">Ничего не найдено</div>
+                    ) : (
+                      pageItems.map((pub) => (
+                        <div key={pub.id} className="liquid-tile rounded-xl p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`h-2 w-2 rounded-full shrink-0 ${
+                                    pub.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+                                  }`}
+                                />
+                                <span className="text-xs font-semibold text-white truncate">{pub.label}</span>
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
+                                  {pub.enabled ? 'Вкл' : 'Пауза'}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400 mt-0.5 break-all">
+                                {pub.masked_url}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={pubProxyBusy}
+                                onClick={() => handleTestPublicProxy(pub)}
+                                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                              >
+                                <Activity className="h-3 w-3 text-sky-400" />
+                                Тест
+                              </button>
+                              <button
+                                type="button"
+                                disabled={pubProxyBusy}
+                                onClick={() => handleTogglePublicProxy(pub)}
+                                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                              >
+                                <Power className={`h-3 w-3 ${pub.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
+                                {pub.enabled ? 'Пауза' : 'Вкл.'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={pubProxyBusy}
+                                onClick={() => handleDeletePublicProxy(pub)}
+                                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {pubProxyTest?.id === pub.id ? (
+                            <div
+                              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono border ${
+                                pubProxyTest.ok
+                                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                                  : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                              }`}
+                            >
+                              {pubProxyTest.detail}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {totalPages > 1 ? (
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
+                      <button
+                        type="button"
+                        disabled={safePage === 0}
+                        onClick={() => setPubProxyPage(Math.max(0, safePage - 1))}
+                        className="liquid-btn-ghost rounded-lg px-3 py-1.5 text-xs inline-flex items-center gap-1 disabled:opacity-40 min-h-[36px]"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        Назад
+                      </button>
+                      <span className="text-xs font-mono text-slate-400 tabular-nums">
+                        Стр. {safePage + 1} / {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage + 1 >= totalPages}
+                        onClick={() => setPubProxyPage(Math.min(totalPages - 1, safePage + 1))}
+                        className="liquid-btn-ghost rounded-lg px-3 py-1.5 text-xs inline-flex items-center gap-1 disabled:opacity-40 min-h-[36px]"
+                      >
+                        Вперёд
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      ) : null}
+
+      {section === 'announcements' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-5 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Megaphone className="h-4 w-4 text-sky-400" />
+                <h3 className="font-display text-base font-semibold text-white">Новое объявление</h3>
+              </div>
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                В базе ЛС: {overview?.recipients_count ?? 0} чел.
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-300 font-medium" htmlFor="admin-ann-title">
+                Заголовок
+              </label>
+              <input
+                id="admin-ann-title"
+                type="text"
+                placeholder="Например: Добавлены новые прокси или обновление бота"
+                value={annTitle}
+                onChange={(e) => setAnnTitle(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs min-h-[42px]"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-300 font-medium" htmlFor="admin-ann-body">
+                Текст объявления
+              </label>
+              <textarea
+                id="admin-ann-body"
+                rows={4}
+                placeholder="Опишите новость, обновление или важное предупреждение для пользователей..."
+                value={annBody}
+                onChange={(e) => setAnnBody(e.target.value)}
+                className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-xs resize-y"
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'info', label: 'Инфо' },
+                  { id: 'warning', label: 'Важно' },
+                  { id: 'success', label: 'Новинка' },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setAnnTone(t.id)}
+                  className={`rounded-xl py-2 px-2 text-xs font-medium min-h-[38px] ${
+                    annTone === t.id ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setAnnActive((v) => !v)}
+              className="w-full liquid-tile rounded-xl px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 min-h-[42px]"
+            >
+              <span className="text-slate-200">Показывать баннер в Mini App</span>
+              <span
+                className={`font-mono px-2 py-0.5 rounded ${
+                  annActive ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/[0.06] text-slate-400'
+                }`}
+              >
+                {annActive ? 'Да' : 'Нет'}
+              </span>
+            </button>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={annBusy || (!annTitle.trim() && !annBody.trim())}
+                onClick={() => handleCreateAnnouncement(false)}
+                className="liquid-btn-ghost rounded-xl py-2.5 px-3 text-xs inline-flex items-center justify-center gap-1.5 min-h-[44px]"
+              >
+                {annBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bell className="h-3.5 w-3.5 text-sky-400" />}
+                Опубликовать
+              </button>
+              <button
+                type="button"
+                disabled={annBusy || (!annTitle.trim() && !annBody.trim())}
+                onClick={() => handleCreateAnnouncement(true)}
+                className="liquid-btn-primary rounded-xl py-2.5 px-3 text-xs inline-flex items-center justify-center gap-1.5 min-h-[44px]"
+              >
+                {annBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                И разослать в ЛС
+              </button>
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <h3 className="font-display text-base font-semibold text-white">
+                Список объявлений ({(overview?.announcements ?? []).length})
+              </h3>
+              <span className="text-xs font-mono text-slate-400">
+                Активных: {(overview?.announcements ?? []).filter((a) => a.active).length}
+              </span>
+            </div>
+
+            {(overview?.announcements ?? []).length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500">
+                Объявлений пока нет. Создайте первое объявление слева — пользователи увидят его вверху Mini App или получат в личные сообщения.
+              </div>
             ) : (
-              <div className="space-y-2 max-h-[480px] overflow-y-auto pr-0.5">
-                {(overview?.public_proxies ?? []).map((pub) => (
-                  <div key={pub.id} className="liquid-tile rounded-xl p-3 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+              <div className="space-y-2.5 max-h-[500px] overflow-y-auto pr-0.5">
+                {(overview?.announcements ?? []).map((ann) => (
+                  <div key={ann.id} className="liquid-tile rounded-xl p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`h-2 w-2 rounded-full shrink-0 ${
-                              pub.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+                              ann.active ? 'bg-emerald-400' : 'bg-slate-500'
                             }`}
                           />
-                          <span className="text-xs font-semibold text-white truncate">{pub.label}</span>
+                          <span className="text-xs sm:text-sm font-semibold text-white">{ann.title}</span>
                           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
-                            {pub.enabled ? 'Вкл' : 'Пауза'}
+                            {ann.active ? 'Показ в Mini App' : 'Скрыто'}
+                          </span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400">
+                            {ann.tone === 'warning' ? 'Важно' : ann.tone === 'success' ? 'Новинка' : 'Инфо'}
                           </span>
                         </div>
-                        <div className="font-mono text-[11px] text-slate-400 mt-0.5 break-all">
-                          {pub.masked_url}
+                        {ann.body ? (
+                          <p className="text-xs text-slate-300 whitespace-pre-wrap break-words leading-relaxed">
+                            {ann.body}
+                          </p>
+                        ) : null}
+                        <div className="text-[11px] font-mono text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>Создано: {formatDateTimeRu(ann.created_at)}</span>
+                          {ann.last_sent_at ? (
+                            <span className="text-sky-300/90">
+                              Рассылка: {ann.last_sent_ok ?? 0} доставлено / {ann.last_sent_fail ?? 0} ошибок (
+                              {formatDateTimeRu(ann.last_sent_at)})
+                            </span>
+                          ) : null}
                         </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={pubProxyBusy}
-                          onClick={() => handleTestPublicProxy(pub)}
-                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
-                        >
-                          <Activity className="h-3 w-3 text-sky-400" />
-                          Тест
-                        </button>
-                        <button
-                          type="button"
-                          disabled={pubProxyBusy}
-                          onClick={() => handleTogglePublicProxy(pub)}
-                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
-                        >
-                          <Power className={`h-3 w-3 ${pub.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
-                          {pub.enabled ? 'Пауза' : 'Вкл.'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={pubProxyBusy}
-                          onClick={() => handleDeletePublicProxy(pub)}
-                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
                       </div>
                     </div>
 
-                    {pubProxyTest?.id === pub.id ? (
-                      <div
-                        className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono border ${
-                          pubProxyTest.ok
-                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                            : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-                        }`}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/[0.06]">
+                      <button
+                        type="button"
+                        disabled={annBusy}
+                        onClick={() => handleBroadcastAnnouncement(ann)}
+                        className="liquid-btn-primary rounded-lg px-3 py-1.5 text-[11px] inline-flex items-center gap-1.5 min-h-[34px]"
                       >
-                        {pubProxyTest.detail}
-                      </div>
-                    ) : null}
+                        <Send className="h-3 w-3" />
+                        Отправить всем в личку
+                      </button>
+                      <button
+                        type="button"
+                        disabled={annBusy}
+                        onClick={() => handleToggleAnnouncement(ann)}
+                        className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                      >
+                        {ann.active ? (
+                          <>
+                            <EyeOff className="h-3 w-3 text-amber-300" />
+                            Скрыть в Mini App
+                          </>
+                        ) : (
+                          <>
+                            <Eye className="h-3 w-3 text-emerald-400" />
+                            Показать в Mini App
+                          </>
+                        )}
+                      </button>
+
+                      {annConfirmDelId === ann.id ? (
+                        <div className="flex items-center gap-1 ml-auto">
+                          <button
+                            type="button"
+                            disabled={annBusy}
+                            onClick={() => handleDeleteAnnouncement(ann)}
+                            className="rounded-lg px-2.5 py-1.5 text-[11px] bg-rose-500/20 border border-rose-500/40 text-rose-200 min-h-[34px]"
+                          >
+                            Точно удалить
+                          </button>
+                          <button
+                            type="button"
+                            disabled={annBusy}
+                            onClick={() => setAnnConfirmDelId(null)}
+                            className="liquid-btn-ghost rounded-lg px-2 py-1.5 text-[11px] min-h-[34px]"
+                          >
+                            Отмена
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={annBusy}
+                          onClick={() => setAnnConfirmDelId(ann.id)}
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 ml-auto min-h-[34px]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -4000,6 +4588,12 @@ const DEFAULT_PROXY: ProxySummary = {
   scheme: null,
   host: null,
   port: null,
+  country_code: null,
+  country_name: null,
+  dial_code: null,
+  flag: null,
+  ip: null,
+  display_label: null,
   public_proxies: [],
 };
 
@@ -4025,11 +4619,27 @@ const DEFAULT_UI_SETTINGS: UiSettings = {
   updated_at: null,
 };
 
+const DISMISSED_ANNOUNCEMENTS_KEY = 'obsidian_dismissed_announcements_v1';
+
+function readDismissedAnnouncements(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_ANNOUNCEMENTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('studio');
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
+  const [dismissedAnnouncements, setDismissedAnnouncements] = useState<Record<string, number>>(() =>
+    readDismissedAnnouncements()
+  );
 
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -4098,6 +4708,23 @@ export function App() {
   const handleUiSettingsUpdate = useCallback((nextSettings: UiSettings) => {
     setBootstrap((prev) => (prev ? { ...prev, ui_settings: nextSettings } : prev));
   }, []);
+
+  const handleDismissAnnouncement = useCallback((ann: AnnouncementItem) => {
+    hapticImpact('light');
+    setDismissedAnnouncements((prev) => {
+      const next = { ...prev, [ann.id]: ann.updated_at };
+      try {
+        window.localStorage.setItem(DISMISSED_ANNOUNCEMENTS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const visibleAnnouncements = (bootstrap?.announcements ?? []).filter(
+    (ann) => ann.active && dismissedAnnouncements[ann.id] !== ann.updated_at
+  );
 
   const navItems: {
     id: TabId;
@@ -4253,6 +4880,53 @@ export function App() {
               </div>
             ) : null}
 
+            {visibleAnnouncements.length > 0 ? (
+              <div className="space-y-2.5">
+                {visibleAnnouncements.map((ann) => {
+                  const toneClasses =
+                    ann.tone === 'warning'
+                      ? 'bg-amber-500/12 border-amber-500/35 text-amber-50'
+                      : ann.tone === 'success'
+                        ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-50'
+                        : 'bg-sky-500/12 border-sky-500/35 text-sky-50';
+                  const iconColor =
+                    ann.tone === 'warning'
+                      ? 'text-amber-400'
+                      : ann.tone === 'success'
+                        ? 'text-emerald-400'
+                        : 'text-sky-400';
+
+                  return (
+                    <div
+                      key={ann.id}
+                      className={`rounded-2xl px-4 py-3 border backdrop-blur-xl flex items-start justify-between gap-3 ${toneClasses}`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <Megaphone className={`h-4 w-4 shrink-0 mt-0.5 ${iconColor}`} />
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs sm:text-sm font-semibold leading-snug">{ann.title}</div>
+                          {ann.body ? (
+                            <p className="text-xs opacity-90 whitespace-pre-wrap break-words leading-relaxed">
+                              {ann.body}
+                            </p>
+                          ) : null}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDismissAnnouncement(ann)}
+                        className="shrink-0 rounded-lg px-2 py-1 text-[11px] bg-white/[0.08] hover:bg-white/[0.14] text-white/80 hover:text-white inline-flex items-center gap-1 min-h-[28px]"
+                        aria-label="Скрыть объявление"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>Скрыть</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
             {errorMsg ? (
               <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-rose-500/12 border border-rose-500/35 text-rose-100 flex items-start justify-between gap-3">
                 <div className="flex items-start gap-2.5">
@@ -4367,6 +5041,7 @@ export function App() {
                   <AdminTab
                     uiSettings={uiSettings}
                     onUiSettingsUpdate={handleUiSettingsUpdate}
+                    onAnnouncementsRefresh={loadBootstrap}
                     onNotice={showNotice}
                     onError={showError}
                   />

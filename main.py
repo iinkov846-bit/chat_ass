@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import struct
 import sys
 import time
@@ -24,7 +25,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -95,6 +96,11 @@ TICKETS_FILE = os.path.join(DATA_DIR, "tickets.json")
 PROXIES_FILE = os.path.join(DATA_DIR, "proxies.json")
 PUBLIC_PROXIES_FILE = os.path.join(DATA_DIR, "public_proxies.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+ANNOUNCEMENTS_FILE = os.path.join(DATA_DIR, "announcements.json")
+KNOWN_USERS_FILE = os.path.join(DATA_DIR, "known_users.json")
+ADMIN_PUB_PROXIES_PER_PAGE = 10
+USER_PUB_PROXIES_PER_PAGE = 8
+ADMIN_ANNOUNCEMENTS_PER_PAGE = 6
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 WEBAPP_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
@@ -149,6 +155,8 @@ tickets_db: Dict[str, Any] = {"next_id": 1, "tickets": []}
 # Хранилище персональных прокси пользователей, публичных прокси и настроек интерфейса
 user_proxies_db: Dict[str, Dict[str, Any]] = {}
 public_proxies_db: List[Dict[str, Any]] = []
+announcements_db: List[Dict[str, Any]] = []
+known_users_db: Dict[str, Dict[str, Any]] = {}
 DEFAULT_UI_SETTINGS: Dict[str, Any] = {
     "clear_rgb": [56, 189, 248],
     "clear_rgb_mode": "custom",
@@ -207,6 +215,7 @@ class AdminStates(StatesGroup):
     waiting_lic_amount_duration = State()
     waiting_lic_del_target = State()
     waiting_for_public_proxy = State()
+    waiting_for_announcement = State()
 
 
 class SupportStates(StatesGroup):
@@ -359,6 +368,282 @@ def load_ui_settings_db() -> None:
     except Exception as e:
         logger.error(f"Ошибка загрузки {SETTINGS_FILE}: {e}")
         ui_settings_db = dict(DEFAULT_UI_SETTINGS)
+
+
+def clamp_telegram_html_lines(lines: List[str], max_len: int = 3800) -> str:
+    """Собирает HTML-строки так, чтобы итоговый текст гарантированно укладывался в лимит Telegram (4096)."""
+    out: List[str] = []
+    total = 0
+    for line in lines:
+        add_len = len(line) + (1 if out else 0)
+        if total + add_len > max_len:
+            out.append("<i>... список сокращён из-за ограничения длины сообщения</i>")
+            break
+        out.append(line)
+        total += add_len
+    return "\n".join(out)
+
+
+def save_known_users_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{KNOWN_USERS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(known_users_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, KNOWN_USERS_FILE)
+
+
+def load_known_users_db() -> None:
+    global known_users_db
+    if not os.path.exists(KNOWN_USERS_FILE):
+        known_users_db = {}
+        return
+    try:
+        with open(KNOWN_USERS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        cleaned: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if str(k).isdigit() and int(k) > 0 and isinstance(v, dict):
+                    cleaned[str(k)] = {
+                        "user_id": int(k),
+                        "username": str(v.get("username") or "").lstrip("@") or None,
+                        "full_name": str(v.get("full_name") or "").strip()[:80],
+                        "last_seen": float(v.get("last_seen") or time.time()),
+                    }
+        known_users_db = cleaned
+        logger.info(f"Загружено известных пользователей бота: {len(known_users_db)}")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {KNOWN_USERS_FILE}: {e}")
+        known_users_db = {}
+
+
+def track_known_user(
+    user_id: Optional[int],
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+) -> None:
+    if not user_id or int(user_id) <= 0:
+        return
+    key = str(int(user_id))
+    now = time.time()
+    clean_uname = str(username).strip().lstrip("@") if username else None
+    clean_name = str(full_name or "").strip()[:80]
+    prev = known_users_db.get(key)
+    changed = prev is None
+    if prev is not None:
+        if (clean_uname and prev.get("username") != clean_uname) or (
+            clean_name and prev.get("full_name") != clean_name
+        ):
+            changed = True
+        elif now - float(prev.get("last_seen") or 0.0) >= 3600:
+            changed = True
+    known_users_db[key] = {
+        "user_id": int(user_id),
+        "username": clean_uname or (prev.get("username") if prev else None),
+        "full_name": clean_name or (prev.get("full_name") if prev else ""),
+        "last_seen": now,
+    }
+    if changed:
+        try:
+            save_known_users_db()
+        except Exception as e:
+            logger.warning(f"Не удалось сохранить known_users_db: {e}")
+
+
+def get_broadcast_recipient_ids() -> List[int]:
+    """Собирает все уникальные числовые user_id из всех локальных баз для рассылки."""
+    ids: set[int] = set()
+    for k in known_users_db.keys():
+        if str(k).isdigit() and int(k) > 0:
+            ids.add(int(k))
+    for rec in licenses_db:
+        uid = rec.get("user_id")
+        if isinstance(uid, int) and uid > 0:
+            ids.add(uid)
+        elif isinstance(uid, str) and uid.isdigit() and int(uid) > 0:
+            ids.add(int(uid))
+    for t in tickets_db.get("tickets", []):
+        uid = t.get("user_id")
+        if isinstance(uid, int) and uid > 0:
+            ids.add(uid)
+    for k in user_proxies_db.keys():
+        if str(k).isdigit() and int(k) > 0:
+            ids.add(int(k))
+    if OWNER_ID > 0:
+        ids.add(OWNER_ID)
+    return sorted(ids)
+
+
+VALID_ANNOUNCEMENT_TONES = ("info", "warning", "success")
+
+
+def normalize_announcement_entry(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or "").strip()[:120]
+    body = str(raw.get("body") or "").strip()[:2000]
+    if not title and not body:
+        return None
+    if not title:
+        title = "Объявление"
+    tone = str(raw.get("tone") or "info").strip().lower()
+    if tone not in VALID_ANNOUNCEMENT_TONES:
+        tone = "info"
+    now = time.time()
+    try:
+        created_at = float(raw.get("created_at") or now)
+    except (TypeError, ValueError):
+        created_at = now
+    try:
+        updated_at = float(raw.get("updated_at") or created_at)
+    except (TypeError, ValueError):
+        updated_at = created_at
+    last_sent_raw = raw.get("last_sent_at")
+    try:
+        last_sent_at = float(last_sent_raw) if last_sent_raw is not None else None
+    except (TypeError, ValueError):
+        last_sent_at = None
+    return {
+        "id": str(raw.get("id") or secrets.token_hex(4)),
+        "title": title,
+        "body": body,
+        "tone": tone,
+        "active": bool(raw.get("active", True)),
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "last_sent_at": last_sent_at,
+        "last_sent_ok": int(raw.get("last_sent_ok") or 0),
+        "last_sent_fail": int(raw.get("last_sent_fail") or 0),
+    }
+
+
+def save_announcements_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{ANNOUNCEMENTS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(announcements_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, ANNOUNCEMENTS_FILE)
+
+
+def load_announcements_db() -> None:
+    global announcements_db
+    if not os.path.exists(ANNOUNCEMENTS_FILE):
+        announcements_db = []
+        return
+    try:
+        with open(ANNOUNCEMENTS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        cleaned: List[Dict[str, Any]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                norm = normalize_announcement_entry(item)
+                if norm:
+                    cleaned.append(norm)
+        announcements_db = cleaned
+        logger.info(f"Загружено объявлений: {len(announcements_db)}")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {ANNOUNCEMENTS_FILE}: {e}")
+        announcements_db = []
+
+
+def find_announcement(ann_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not ann_id:
+        return None
+    for item in announcements_db:
+        if str(item.get("id")) == str(ann_id):
+            return item
+    return None
+
+
+def create_announcement_record(
+    title: str,
+    body: str,
+    tone: str = "info",
+    active: bool = True,
+) -> Dict[str, Any]:
+    now = time.time()
+    clean_tone = (tone or "info").strip().lower()
+    if clean_tone not in VALID_ANNOUNCEMENT_TONES:
+        clean_tone = "info"
+    clean_title = (title or "").strip()[:120] or "Объявление"
+    clean_body = (body or "").strip()[:2000]
+    item = {
+        "id": secrets.token_hex(4),
+        "title": clean_title,
+        "body": clean_body,
+        "tone": clean_tone,
+        "active": bool(active),
+        "created_at": now,
+        "updated_at": now,
+        "last_sent_at": None,
+        "last_sent_ok": 0,
+        "last_sent_fail": 0,
+    }
+    announcements_db.insert(0, item)
+    save_announcements_db()
+    return item
+
+
+def serialize_active_announcements() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": a["id"],
+            "title": a["title"],
+            "body": a["body"],
+            "tone": a["tone"],
+            "active": True,
+            "created_at": a["created_at"],
+            "updated_at": a["updated_at"],
+        }
+        for a in announcements_db
+        if a.get("active", True)
+    ]
+
+
+def serialize_all_announcements() -> List[Dict[str, Any]]:
+    return [dict(a) for a in announcements_db]
+
+
+async def broadcast_announcement_to_users(bot: Bot, ann: Dict[str, Any]) -> Tuple[int, int, int]:
+    """Отправляет объявление в личные сообщения всем пользователям бота."""
+    recipients = get_broadcast_recipient_ids()
+    tone = str(ann.get("tone") or "info")
+    prefix = "⚠️" if tone == "warning" else ("✅" if tone == "success" else "📢")
+    title_html = html.escape(str(ann.get("title") or "Объявление"))
+    body_str = str(ann.get("body") or "").strip()
+    msg_text = f"{prefix} <b>{title_html}</b>"
+    if body_str:
+        msg_text += f"\n\n{html.escape(body_str)}"
+    if len(msg_text) > 3950:
+        msg_text = msg_text[:3940] + "..."
+
+    sent_ok = 0
+    sent_fail = 0
+    for uid in recipients:
+        for attempt in range(2):
+            try:
+                await bot.send_message(chat_id=uid, text=msg_text)
+                sent_ok += 1
+                break
+            except TelegramRetryAfter as ra:
+                if attempt == 0:
+                    await asyncio.sleep(min(float(ra.retry_after) + 0.3, 15.0))
+                    continue
+                sent_fail += 1
+                break
+            except (TelegramForbiddenError, TelegramBadRequest):
+                sent_fail += 1
+                break
+            except Exception:
+                sent_fail += 1
+                break
+        await asyncio.sleep(0.05)
+
+    ann["last_sent_at"] = time.time()
+    ann["last_sent_ok"] = sent_ok
+    ann["last_sent_fail"] = sent_fail
+    save_announcements_db()
+    return len(recipients), sent_ok, sent_fail
 
 
 def serialize_ui_settings() -> Dict[str, Any]:
@@ -652,6 +937,7 @@ def get_user_access_status(
     user_id: int, username: Optional[str]
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     """Проверяет статус доступа пользователя."""
+    track_known_user(user_id, username)
     if user_id == OWNER_ID:
         return "owner", None
 
@@ -898,6 +1184,10 @@ def create_database_zip() -> Tuple[str, int, int, int]:
             zf.writestr("proxies.json", json.dumps(user_proxies_db, ensure_ascii=False, indent=2))
         if public_proxies_db:
             zf.writestr("public_proxies.json", json.dumps(public_proxies_db, ensure_ascii=False, indent=2))
+        if announcements_db:
+            zf.writestr("announcements.json", json.dumps(announcements_db, ensure_ascii=False, indent=2))
+        if known_users_db:
+            zf.writestr("known_users.json", json.dumps(known_users_db, ensure_ascii=False, indent=2))
         zf.writestr("settings.json", json.dumps(ui_settings_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
@@ -905,16 +1195,19 @@ def create_database_zip() -> Tuple[str, int, int, int]:
 
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
-    Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json, settings.json) из загруженного .zip архива
+    Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json,
+    announcements.json, known_users.json, settings.json) из загруженного .zip архива
     и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
         tickets_member: Optional[str] = None
         proxies_member: Optional[str] = None
         public_proxies_member: Optional[str] = None
+        announcements_member: Optional[str] = None
+        known_users_member: Optional[str] = None
         settings_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
@@ -931,6 +1224,10 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 proxies_member = info.filename
             elif base_name == "public_proxies.json" and public_proxies_member is None:
                 public_proxies_member = info.filename
+            elif base_name == "announcements.json" and announcements_member is None:
+                announcements_member = info.filename
+            elif base_name == "known_users.json" and known_users_member is None:
+                known_users_member = info.filename
             elif base_name == "settings.json" and settings_member is None:
                 settings_member = info.filename
 
@@ -950,6 +1247,12 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         public_proxies_raw: Optional[bytes] = None
         if public_proxies_member and zf.getinfo(public_proxies_member).file_size <= 10 * 1024 * 1024:
             public_proxies_raw = zf.read(public_proxies_member)
+        announcements_raw: Optional[bytes] = None
+        if announcements_member and zf.getinfo(announcements_member).file_size <= 10 * 1024 * 1024:
+            announcements_raw = zf.read(announcements_member)
+        known_users_raw: Optional[bytes] = None
+        if known_users_member and zf.getinfo(known_users_member).file_size <= 10 * 1024 * 1024:
+            known_users_raw = zf.read(known_users_member)
         settings_raw: Optional[bytes] = None
         if settings_member and zf.getinfo(settings_member).file_size <= 1 * 1024 * 1024:
             settings_raw = zf.read(settings_member)
@@ -988,6 +1291,10 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                             entry["url"] = v["url"]
                         if isinstance(v.get("public_id"), str):
                             entry["public_id"] = v["public_id"]
+                        if isinstance(v.get("country_code"), str) and len(v["country_code"].strip()) == 2:
+                            entry["country_code"] = v["country_code"].strip().upper()
+                        if isinstance(v.get("external_ip"), str) and v["external_ip"].strip():
+                            entry["external_ip"] = v["external_ip"].strip()
                         if entry.get("url") or entry.get("public_id"):
                             cleaned_proxies[str(k)] = entry
                 user_proxies_db = cleaned_proxies
@@ -1002,19 +1309,54 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 cleaned_pub: List[Dict[str, Any]] = []
                 for item in parsed_pub:
                     if isinstance(item, dict) and isinstance(item.get("url"), str):
-                        cleaned_pub.append(
-                            {
-                                "id": str(item.get("id") or secrets.token_hex(4)),
-                                "label": str(item.get("label") or "Публичный прокси")[:40],
-                                "url": item["url"],
-                                "enabled": bool(item.get("enabled", True)),
-                                "created_at": float(item.get("created_at") or time.time()),
-                            }
-                        )
+                        pub_entry: Dict[str, Any] = {
+                            "id": str(item.get("id") or secrets.token_hex(4)),
+                            "label": str(item.get("label") or "Публичный прокси")[:40],
+                            "url": item["url"],
+                            "enabled": bool(item.get("enabled", True)),
+                            "created_at": float(item.get("created_at") or time.time()),
+                        }
+                        if isinstance(item.get("country_code"), str) and len(item["country_code"].strip()) == 2:
+                            pub_entry["country_code"] = item["country_code"].strip().upper()
+                        if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
+                            pub_entry["external_ip"] = item["external_ip"].strip()
+                        cleaned_pub.append(pub_entry)
                 public_proxies_db = cleaned_pub
                 save_public_proxies_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить public_proxies.json из архива: {e}")
+
+    if announcements_raw is not None:
+        try:
+            parsed_ann = json.loads(announcements_raw.decode("utf-8"))
+            if isinstance(parsed_ann, list):
+                cleaned_ann: List[Dict[str, Any]] = []
+                for item in parsed_ann:
+                    norm = normalize_announcement_entry(item)
+                    if norm:
+                        cleaned_ann.append(norm)
+                announcements_db = cleaned_ann
+                save_announcements_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить announcements.json из архива: {e}")
+
+    if known_users_raw is not None:
+        try:
+            parsed_ku = json.loads(known_users_raw.decode("utf-8"))
+            if isinstance(parsed_ku, dict):
+                cleaned_ku: Dict[str, Dict[str, Any]] = {}
+                for k, v in parsed_ku.items():
+                    if str(k).isdigit() and int(k) > 0 and isinstance(v, dict):
+                        cleaned_ku[str(k)] = {
+                            "user_id": int(k),
+                            "username": str(v.get("username") or "").lstrip("@") or None,
+                            "full_name": str(v.get("full_name") or "").strip()[:80],
+                            "last_seen": float(v.get("last_seen") or time.time()),
+                        }
+                known_users_db = cleaned_ku
+                save_known_users_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить known_users.json из архива: {e}")
 
     if settings_raw is not None:
         try:
@@ -1231,6 +1573,7 @@ def get_proxy_keyboard(
     is_public: bool = False,
     public_proxies: Optional[List[Dict[str, Any]]] = None,
     active_public_id: Optional[str] = None,
+    page: int = 0,
 ) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = [
         [
@@ -1256,19 +1599,38 @@ def get_proxy_keyboard(
                 )
             ]
         )
-    for pub in (public_proxies or [])[:8]:
+    all_pubs = public_proxies or []
+    total_pages = max(1, (len(all_pubs) + USER_PUB_PROXIES_PER_PAGE - 1) // USER_PUB_PROXIES_PER_PAGE)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * USER_PUB_PROXIES_PER_PAGE
+    for pub in all_pubs[start : start + USER_PUB_PROXIES_PER_PAGE]:
         pub_id = str(pub.get("id") or "")
-        pub_label = str(pub.get("label") or "Публичный прокси")
+        geo = format_proxy_geo_display(str(pub.get("url") or ""), pub)
+        short_disp = geo["display_label"]
         is_selected = is_public and enabled and active_public_id == pub_id
-        btn_text = f"✅ {pub_label}" if is_selected else f"🌐 Выбрать: {pub_label}"
+        btn_text = f"✅ {short_disp}" if is_selected else short_disp
         rows.append(
             [
                 InlineKeyboardButton(
                     text=btn_text[:60],
-                    callback_data=f"proxy_use_public:{pub_id}",
+                    callback_data=f"proxy_use_public:{pub_id}:{safe_page}",
                 )
             ]
         )
+    if total_pages > 1:
+        nav_row: List[InlineKeyboardButton] = []
+        if safe_page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"proxy_pub_page:{safe_page - 1}"))
+        else:
+            nav_row.append(InlineKeyboardButton(text="·", callback_data="admin_noop"))
+        nav_row.append(
+            InlineKeyboardButton(text=f"Стр. {safe_page + 1}/{total_pages}", callback_data="admin_noop")
+        )
+        if safe_page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"proxy_pub_page:{safe_page + 1}"))
+        else:
+            nav_row.append(InlineKeyboardButton(text="·", callback_data="admin_noop"))
+        rows.append(nav_row)
     rows.append(
         [
             InlineKeyboardButton(text="⬅️ Назад", callback_data="open_settings_hub"),
@@ -1281,6 +1643,7 @@ def get_proxy_keyboard(
 def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
     open_cnt = sum(1 for t in tickets_db.get("tickets", []) if t.get("status") == "open")
     pub_cnt = len(public_proxies_db)
+    ann_cnt = sum(1 for a in announcements_db if a.get("active", True))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -1291,7 +1654,10 @@ def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text=f"🌐 Публичные прокси ({pub_cnt})", callback_data="admin_public_proxies"
-                )
+                ),
+                InlineKeyboardButton(
+                    text=f"📢 Объявления ({ann_cnt})", callback_data="admin_announcements"
+                ),
             ],
             [
                 InlineKeyboardButton(
@@ -1685,6 +2051,10 @@ def load_proxies_db() -> None:
                         entry["url"] = v["url"]
                     if isinstance(v.get("public_id"), str):
                         entry["public_id"] = v["public_id"]
+                    if isinstance(v.get("country_code"), str) and len(v["country_code"].strip()) == 2:
+                        entry["country_code"] = v["country_code"].strip().upper()
+                    if isinstance(v.get("external_ip"), str) and v["external_ip"].strip():
+                        entry["external_ip"] = v["external_ip"].strip()
                     if entry.get("url") or entry.get("public_id"):
                         cleaned[str(k)] = entry
             user_proxies_db = cleaned
@@ -1717,15 +2087,18 @@ def load_public_proxies_db() -> None:
             cleaned: List[Dict[str, Any]] = []
             for item in data:
                 if isinstance(item, dict) and isinstance(item.get("url"), str):
-                    cleaned.append(
-                        {
-                            "id": str(item.get("id") or secrets.token_hex(4)),
-                            "label": str(item.get("label") or "Публичный прокси")[:40],
-                            "url": item["url"],
-                            "enabled": bool(item.get("enabled", True)),
-                            "created_at": float(item.get("created_at") or time.time()),
-                        }
-                    )
+                    pub_entry: Dict[str, Any] = {
+                        "id": str(item.get("id") or secrets.token_hex(4)),
+                        "label": str(item.get("label") or "Публичный прокси")[:40],
+                        "url": item["url"],
+                        "enabled": bool(item.get("enabled", True)),
+                        "created_at": float(item.get("created_at") or time.time()),
+                    }
+                    if isinstance(item.get("country_code"), str) and len(item["country_code"].strip()) == 2:
+                        pub_entry["country_code"] = item["country_code"].strip().upper()
+                    if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
+                        pub_entry["external_ip"] = item["external_ip"].strip()
+                    cleaned.append(pub_entry)
             public_proxies_db = cleaned
         else:
             public_proxies_db = []
@@ -1826,6 +2199,32 @@ def add_public_proxies_from_text(
     if added:
         save_public_proxies_db()
     return added, errors
+
+
+def delete_all_public_proxies() -> int:
+    """Удаляет все публичные прокси и очищает ссылки на них у пользователей."""
+    count = len(public_proxies_db)
+    if count == 0:
+        return 0
+    public_proxies_db.clear()
+    save_public_proxies_db()
+    proxies_changed = False
+    for uid_key in list(user_proxies_db.keys()):
+        rec = user_proxies_db.get(uid_key)
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("mode") == "public" or rec.get("public_id"):
+            if isinstance(rec.get("url"), str) and rec.get("url"):
+                rec["mode"] = "personal"
+                rec.pop("public_id", None)
+                rec["enabled"] = False
+                rec["updated_at"] = time.time()
+            else:
+                user_proxies_db.pop(uid_key, None)
+            proxies_changed = True
+    if proxies_changed:
+        save_proxies_db()
+    return count
 
 
 def parse_proxy_string(raw: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
@@ -2105,6 +2504,13 @@ async def test_proxy_connection(
                 pass
 
 
+def extract_tested_ip_from_detail(detail: Optional[str]) -> Optional[str]:
+    if not detail:
+        return None
+    m = re.search(r"Внешний IP:\s*(?:<code>)?([0-9a-fA-F:.]{3,45})", str(detail))
+    return m.group(1).strip() if m else None
+
+
 CANADA_NANP_AREA_CODES = (
     "204", "226", "236", "249", "250", "263", "289", "306", "343", "354",
     "365", "367", "368", "382", "403", "416", "418", "428", "431", "437",
@@ -2363,7 +2769,54 @@ COUNTRY_RULES: List[Dict[str, Any]] = [
 COUNTRY_RULES_SORTED: List[Dict[str, Any]] = sorted(
     COUNTRY_RULES, key=lambda r: len(r["prefix"]), reverse=True
 )
+COUNTRY_DISPLAY_OVERRIDES: Dict[str, Tuple[str, str]] = {
+    "US": ("USA", "+1"),
+    "CA": ("Канада", "+1"),
+    "KZ": ("Казахстан", "+7"),
+    "RU": ("Россия", "+7"),
+    "PR": ("Пуэрто-Рико", "+1"),
+    "DO": ("Доминикана", "+1"),
+    "JM": ("Ямайка", "+1"),
+    "BS": ("Багамы", "+1"),
+    "BB": ("Барбадос", "+1"),
+    "TT": ("Тринидад и Тобаго", "+1"),
+    "KY": ("Каймановы о-ва", "+1"),
+    "BM": ("Бермуды", "+1"),
+    "AG": ("Антигуа и Барбуда", "+1"),
+    "GD": ("Гренада", "+1"),
+    "LC": ("Сент-Люсия", "+1"),
+    "VC": ("Сент-Винсент", "+1"),
+    "DM": ("Доминика", "+1"),
+    "KN": ("Сент-Китс и Невис", "+1"),
+    "TC": ("Тёркс и Кайкос", "+1"),
+    "AI": ("Ангилья", "+1"),
+    "VG": ("Британские Виргинские о-ва", "+1"),
+    "VI": ("Американские Виргинские о-ва", "+1"),
+    "MS": ("Монтсеррат", "+1"),
+    "MP": ("Северные Марианские о-ва", "+1"),
+    "GU": ("Гуам", "+1"),
+    "AS": ("Американское Самоа", "+1"),
+    "SX": ("Синт-Мартен", "+1"),
+}
+COUNTRY_META_BY_CODE: Dict[str, Dict[str, str]] = {}
+for _cr in COUNTRY_RULES:
+    _cc = str(_cr["code"]).upper()
+    if _cc in COUNTRY_DISPLAY_OVERRIDES:
+        _nm, _pf = COUNTRY_DISPLAY_OVERRIDES[_cc]
+        COUNTRY_META_BY_CODE[_cc] = {"name": _nm, "dial_code": _pf}
+    elif _cc not in COUNTRY_META_BY_CODE:
+        COUNTRY_META_BY_CODE[_cc] = {"name": str(_cr["name"]), "dial_code": str(_cr["prefix"])}
+
 ip_country_cache: Dict[str, str] = {}
+ip_country_name_cache: Dict[str, str] = {}
+country_name_fallback_cache: Dict[str, str] = {}
+
+
+def country_code_to_flag(code: Optional[str]) -> str:
+    cc = (code or "").strip().upper()
+    if len(cc) != 2 or not cc.isascii() or not cc.isalpha():
+        return ""
+    return chr(0x1F1E6 + ord(cc[0]) - ord("A")) + chr(0x1F1E6 + ord(cc[1]) - ord("A"))
 
 
 def detect_phone_country(phone: str) -> Optional[Dict[str, Any]]:
@@ -2389,9 +2842,33 @@ def proxy_label_matches_country(label: str, country: Dict[str, Any]) -> bool:
     return False
 
 
+def infer_country_code_from_label(label: Optional[str]) -> Optional[str]:
+    if not label:
+        return None
+    cleaned = re.sub(
+        r"\b(?:socks[45]|http|https)\b|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b",
+        " ",
+        str(label),
+        flags=re.IGNORECASE,
+    ).strip()
+    if not cleaned:
+        return None
+    for rule in COUNTRY_RULES:
+        if proxy_label_matches_country(cleaned, rule):
+            return str(rule["code"]).upper()
+    return None
+
+
+def _is_ipv4_literal(val: Optional[str]) -> bool:
+    s = (val or "").strip()
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", s):
+        return False
+    return all(0 <= int(part) <= 255 for part in s.split("."))
+
+
 async def lookup_ip_country_code(ip_addr: str) -> Optional[str]:
     ip_clean = (ip_addr or "").strip()
-    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip_clean):
+    if not _is_ipv4_literal(ip_clean):
         return None
     cached = ip_country_cache.get(ip_clean)
     if cached:
@@ -2399,16 +2876,219 @@ async def lookup_ip_country_code(ip_addr: str) -> Optional[str]:
     try:
         timeout = aiohttp.ClientTimeout(total=2.5)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(f"http://ip-api.com/json/{ip_clean}?fields=status,countryCode") as resp:
+            async with session.get(f"http://ip-api.com/json/{ip_clean}?fields=status,countryCode,country") as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     if data.get("status") == "success" and data.get("countryCode"):
                         cc = str(data["countryCode"]).upper()
                         ip_country_cache[ip_clean] = cc
+                        if data.get("country"):
+                            cname = str(data["country"]).strip()
+                            ip_country_name_cache[ip_clean] = cname
+                            country_name_fallback_cache.setdefault(cc, cname)
                         return cc
     except Exception:
         pass
     return None
+
+
+async def batch_lookup_ips_geo(ips: List[str], timeout_sec: float = 2.5) -> Dict[str, str]:
+    pending: List[str] = []
+    seen = set()
+    for raw_ip in ips:
+        ip_clean = (raw_ip or "").strip()
+        if _is_ipv4_literal(ip_clean) and ip_clean not in ip_country_cache and ip_clean not in seen:
+            seen.add(ip_clean)
+            pending.append(ip_clean)
+    if not pending:
+        return {}
+
+    resolved: Dict[str, str] = {}
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_sec)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for idx in range(0, len(pending), 100):
+                chunk = pending[idx : idx + 100]
+                payload = [{"query": ip} for ip in chunk]
+                async with session.post(
+                    "http://ip-api.com/batch?fields=status,query,countryCode,country",
+                    json=payload,
+                ) as resp:
+                    if resp.status == 200:
+                        rows = await resp.json()
+                        if isinstance(rows, list):
+                            for row in rows:
+                                if not isinstance(row, dict):
+                                    continue
+                                if row.get("status") == "success" and row.get("query") and row.get("countryCode"):
+                                    ip_q = str(row["query"]).strip()
+                                    cc = str(row["countryCode"]).upper()
+                                    ip_country_cache[ip_q] = cc
+                                    resolved[ip_q] = cc
+                                    if row.get("country"):
+                                        cname = str(row["country"]).strip()
+                                        ip_country_name_cache[ip_q] = cname
+                                        country_name_fallback_cache.setdefault(cc, cname)
+    except Exception:
+        pass
+    return resolved
+
+
+async def _resolve_host_ipv4(host: str) -> Optional[str]:
+    clean = (host or "").strip()
+    if not clean:
+        return None
+    if _is_ipv4_literal(clean):
+        return clean
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(clean, None, family=socket.AF_INET),
+            timeout=1.5,
+        )
+        if infos:
+            ip_val = str(infos[0][4][0]).strip()
+            if _is_ipv4_literal(ip_val):
+                return ip_val
+    except Exception:
+        pass
+    return None
+
+
+async def enrich_proxies_country_metadata(
+    user_id: Optional[int] = None,
+    timeout_sec: float = 2.5,
+) -> None:
+    """Массово определяет страну прокси по IP/GeoIP и сохраняет country_code для быстрого отображения."""
+    targets: List[Tuple[Dict[str, Any], str, bool]] = []
+    for pub in public_proxies_db:
+        if not pub.get("url") or pub.get("country_code"):
+            continue
+        targets.append((pub, str(pub["url"]), True))
+
+    if user_id is not None:
+        rec = get_user_proxy_record(user_id)
+        if rec and rec.get("url") and not rec.get("country_code"):
+            targets.append((rec, str(rec["url"]), False))
+
+    if not targets:
+        return
+
+    entry_ips: List[Tuple[Dict[str, Any], Optional[str], bool]] = []
+    ips_to_lookup: List[str] = []
+    dns_candidates: List[Tuple[int, str]] = []
+
+    for idx, (entry, url, is_pub) in enumerate(targets):
+        ext_ip = str(entry.get("external_ip") or "").strip()
+        _, pdict = parse_proxy_string(url)
+        host = str(pdict.get("addr") or "").strip() if pdict else ""
+        candidate_ip = ext_ip if _is_ipv4_literal(ext_ip) else (host if _is_ipv4_literal(host) else None)
+        entry_ips.append((entry, candidate_ip, is_pub))
+        if candidate_ip:
+            if candidate_ip not in ip_country_cache:
+                ips_to_lookup.append(candidate_ip)
+        elif host:
+            dns_candidates.append((idx, host))
+
+    if dns_candidates:
+        dns_results = await asyncio.gather(
+            *(_resolve_host_ipv4(h) for _, h in dns_candidates[:20]),
+            return_exceptions=True,
+        )
+        for (target_idx, _host), res in zip(dns_candidates[:20], dns_results):
+            if isinstance(res, str) and _is_ipv4_literal(res):
+                entry, _old_ip, is_pub = entry_ips[target_idx]
+                entry_ips[target_idx] = (entry, res, is_pub)
+                if res not in ip_country_cache:
+                    ips_to_lookup.append(res)
+
+    if ips_to_lookup:
+        await batch_lookup_ips_geo(ips_to_lookup, timeout_sec=timeout_sec)
+
+    pub_changed = False
+    user_changed = False
+    for entry, ip_val, is_pub in entry_ips:
+        cc: Optional[str] = None
+        if ip_val and ip_val in ip_country_cache:
+            cc = ip_country_cache[ip_val]
+        elif is_pub:
+            cc = infer_country_code_from_label(str(entry.get("label") or ""))
+        if cc:
+            entry["country_code"] = cc
+            if is_pub:
+                pub_changed = True
+            else:
+                user_changed = True
+
+    if pub_changed:
+        save_public_proxies_db()
+    if user_changed:
+        save_proxies_db()
+
+
+def format_proxy_geo_display(
+    url: Optional[str],
+    entry: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Optional[str]]:
+    """
+    Формирует краткое представление прокси:
+    '{Country} {Flag} {DialCode}  ▪  iP: {IP}' (пример: 'USA 🇺🇸 +1  ▪  iP: 208.70.8.182').
+    """
+    ext_ip = str(entry.get("external_ip") or "").strip() if isinstance(entry, dict) else ""
+    host: Optional[str] = None
+    if url:
+        _, pdict = parse_proxy_string(url)
+        if pdict and pdict.get("addr"):
+            host = str(pdict["addr"]).strip()
+
+    ip_disp = ext_ip or host or None
+    cc: Optional[str] = None
+    if isinstance(entry, dict) and entry.get("country_code"):
+        raw_cc = str(entry["country_code"]).strip().upper()
+        if len(raw_cc) == 2 and raw_cc.isascii() and raw_cc.isalpha():
+            cc = raw_cc
+    if not cc and ip_disp and ip_disp in ip_country_cache:
+        cc = ip_country_cache[ip_disp]
+    if not cc and host and host in ip_country_cache:
+        cc = ip_country_cache[host]
+    if not cc and isinstance(entry, dict) and entry.get("label"):
+        cc = infer_country_code_from_label(str(entry.get("label") or ""))
+
+    country_name: Optional[str] = None
+    dial_code: Optional[str] = None
+    flag = country_code_to_flag(cc) if cc else ""
+
+    if cc:
+        meta = COUNTRY_META_BY_CODE.get(cc)
+        if meta:
+            country_name = meta["name"]
+            dial_code = meta["dial_code"]
+        else:
+            country_name = (
+                (ip_country_name_cache.get(ip_disp) if ip_disp else None)
+                or (ip_country_name_cache.get(host) if host else None)
+                or country_name_fallback_cache.get(cc)
+                or cc
+            )
+
+    parts = [p for p in (country_name, flag, dial_code) if p]
+    if parts and ip_disp:
+        display_label = f"{' '.join(parts)}  ▪  iP: {ip_disp}"
+    elif parts:
+        display_label = " ".join(parts)
+    elif ip_disp:
+        display_label = f"🌐 iP: {ip_disp}"
+    else:
+        display_label = "🌐 Прокси"
+
+    return {
+        "country_code": cc,
+        "country_name": country_name,
+        "dial_code": dial_code,
+        "flag": flag or None,
+        "ip": ip_disp,
+        "display_label": display_label,
+    }
 
 
 async def resolve_proxy_country_code(proxy_url: str, cached_entry: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -2420,10 +3100,12 @@ async def resolve_proxy_country_code(proxy_url: str, cached_entry: Optional[Dict
     ok, detail = await test_proxy_connection(pdict, timeout=4.0)
     cc: Optional[str] = None
     if ok:
-        m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", detail or "")
-        if m:
-            cc = await lookup_ip_country_code(m.group(1))
-    if cc is None and re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", str(pdict.get("addr") or "")):
+        ext_ip = extract_tested_ip_from_detail(detail)
+        if ext_ip:
+            if cached_entry is not None:
+                cached_entry["external_ip"] = ext_ip
+            cc = await lookup_ip_country_code(ext_ip)
+    if cc is None and _is_ipv4_literal(str(pdict.get("addr") or "")):
         cc = await lookup_ip_country_code(str(pdict["addr"]))
     if cc and cached_entry is not None:
         cached_entry["country_code"] = cc
@@ -3109,49 +3791,185 @@ def build_admin_panel_text() -> str:
     closed_t = len(all_tickets) - open_t
     active_pub = len(get_active_public_proxies())
     total_pub = len(public_proxies_db)
+    active_ann = sum(1 for a in announcements_db if a.get("active", True))
+    total_ann = len(announcements_db)
+    recipients_cnt = len(get_broadcast_recipient_ids())
     return (
         "🛠 <b>Панель администратора</b>\n\n"
-        f"👥 Лицензий: <b>{total_lic}</b> (активных: <b>{active_lic}</b>)\n"
+        f"👥 Лицензий: <b>{total_lic}</b> (активных: <b>{active_lic}</b>) · В базе бота: <b>{recipients_cnt}</b>\n"
         f"📊 Всего конвертаций: <b>{total_conv}</b>\n"
         f"🌐 Публичные прокси: <b>{active_pub}</b>/{total_pub} активных\n"
+        f"📢 Объявления: <b>{active_ann}</b>/{total_ann} активных\n"
         f"🎫 Тикеты: <b>{open_t}</b> открытых / <b>{closed_t}</b> закрытых\n\n"
         "Выберите раздел или действие:"
     )
 
 
-def build_admin_public_proxies_text() -> str:
+def get_admin_pub_proxies_total_pages() -> int:
+    return max(1, (len(public_proxies_db) + ADMIN_PUB_PROXIES_PER_PAGE - 1) // ADMIN_PUB_PROXIES_PER_PAGE)
+
+
+def clamp_admin_pub_proxy_page(page: int) -> int:
+    return max(0, min(int(page), get_admin_pub_proxies_total_pages() - 1))
+
+
+def build_admin_public_proxies_text(page: int = 0) -> str:
     if not public_proxies_db:
         return (
             "🌐 <b>Публичные прокси для пользователей</b>\n\n"
             "Список пуст. Вы можете добавить один или несколько SOCKS5/HTTP прокси — "
             "все лицензионные пользователи смогут выбрать их в настройках прокси в 1 клик."
         )
-    lines = ["🌐 <b>Публичные прокси для пользователей</b>\n"]
-    for idx, pub in enumerate(public_proxies_db, start=1):
+    total = len(public_proxies_db)
+    active_cnt = len(get_active_public_proxies())
+    total_pages = get_admin_pub_proxies_total_pages()
+    safe_page = clamp_admin_pub_proxy_page(page)
+    start = safe_page * ADMIN_PUB_PROXIES_PER_PAGE
+    chunk = public_proxies_db[start : start + ADMIN_PUB_PROXIES_PER_PAGE]
+
+    lines = [
+        "🌐 <b>Публичные прокси для пользователей</b>",
+        f"Всего: <b>{total}</b> (активных: <b>{active_cnt}</b>) · Стр. <b>{safe_page + 1}/{total_pages}</b>\n",
+    ]
+    for offset, pub in enumerate(chunk, start=1):
+        idx = start + offset
         icon = "🟢" if pub.get("enabled", True) else "⏸"
         masked = mask_proxy_url(pub["url"])
-        lines.append(f"{idx}. {icon} <b>{html.escape(pub['label'])}</b> — <code>{html.escape(masked)}</code>")
+        lines.append(
+            f"{idx}. {icon} <b>{html.escape(str(pub.get('label') or 'Прокси')[:40])}</b> — <code>{html.escape(masked)}</code>"
+        )
     lines.append("\nНажмите на прокси ниже для проверки, включения/паузы или удаления:")
-    return "\n".join(lines)
+    return clamp_telegram_html_lines(lines, max_len=3500)
 
 
-def get_admin_public_proxies_keyboard() -> InlineKeyboardMarkup:
+def get_admin_public_proxies_keyboard(page: int = 0) -> InlineKeyboardMarkup:
+    total_pages = get_admin_pub_proxies_total_pages()
+    safe_page = clamp_admin_pub_proxy_page(page)
+    start = safe_page * ADMIN_PUB_PROXIES_PER_PAGE
+    chunk = public_proxies_db[start : start + ADMIN_PUB_PROXIES_PER_PAGE]
+
     rows: List[List[InlineKeyboardButton]] = [
         [InlineKeyboardButton(text="➕ Добавить публичный прокси", callback_data="admin_pub_proxy_add")]
     ]
-    for pub in public_proxies_db[:12]:
+    for pub in chunk:
         pid = pub["id"]
         status_icon = "🟢" if pub.get("enabled", True) else "⏸"
         rows.append(
             [
                 InlineKeyboardButton(
                     text=f"{status_icon} {pub['label']}"[:28],
-                    callback_data=f"admin_pub_proxy_toggle:{pid}",
+                    callback_data=f"admin_pub_proxy_toggle:{pid}:{safe_page}",
                 ),
-                InlineKeyboardButton(text="🧪 Тест", callback_data=f"admin_pub_proxy_test:{pid}"),
-                InlineKeyboardButton(text="🗑", callback_data=f"admin_pub_proxy_del:{pid}"),
+                InlineKeyboardButton(text="🧪 Тест", callback_data=f"admin_pub_proxy_test:{pid}:{safe_page}"),
+                InlineKeyboardButton(text="🗑", callback_data=f"admin_pub_proxy_del:{pid}:{safe_page}"),
             ]
         )
+    if total_pages > 1:
+        nav_row: List[InlineKeyboardButton] = []
+        if safe_page > 0:
+            nav_row.append(
+                InlineKeyboardButton(text="◀️ Пред.", callback_data=f"admin_pub_proxies_page:{safe_page - 1}")
+            )
+        else:
+            nav_row.append(InlineKeyboardButton(text="·", callback_data="admin_noop"))
+        nav_row.append(
+            InlineKeyboardButton(text=f"Стр. {safe_page + 1}/{total_pages}", callback_data="admin_noop")
+        )
+        if safe_page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(text="След. ▶️", callback_data=f"admin_pub_proxies_page:{safe_page + 1}")
+            )
+        else:
+            nav_row.append(InlineKeyboardButton(text="·", callback_data="admin_noop"))
+        rows.append(nav_row)
+    if public_proxies_db:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 Удалить все прокси ({len(public_proxies_db)})",
+                    callback_data="admin_pub_proxy_clear_all",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🛠 В админ-панель", callback_data="admin_panel"),
+            InlineKeyboardButton(text="⬅️ В меню", callback_data="cancel_action"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_announcements_text(page: int = 0) -> str:
+    recipients_cnt = len(get_broadcast_recipient_ids())
+    if not announcements_db:
+        return (
+            "📢 <b>Объявления и рассылка пользователям</b>\n\n"
+            f"👥 Получателей в базе: <b>{recipients_cnt}</b>\n\n"
+            "Объявлений пока нет. Вы можете создать объявление — оно сразу появится в Mini App "
+            "с возможностью скрыть у пользователя, а также отправить его всем в личные сообщения."
+        )
+    total = len(announcements_db)
+    total_pages = max(1, (total + ADMIN_ANNOUNCEMENTS_PER_PAGE - 1) // ADMIN_ANNOUNCEMENTS_PER_PAGE)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * ADMIN_ANNOUNCEMENTS_PER_PAGE
+    chunk = announcements_db[start : start + ADMIN_ANNOUNCEMENTS_PER_PAGE]
+    lines = [
+        "📢 <b>Объявления и рассылка пользователям</b>",
+        f"Всего: <b>{total}</b> · Получателей в ЛС: <b>{recipients_cnt}</b> · Стр. <b>{safe_page + 1}/{total_pages}</b>\n",
+    ]
+    for offset, ann in enumerate(chunk, start=1):
+        idx = start + offset
+        icon = "🟢" if ann.get("active", True) else "⏸"
+        title_esc = html.escape(str(ann.get("title") or "Объявление")[:80])
+        body_raw = str(ann.get("body") or "").strip().replace("\n", " ")
+        preview = html.escape((body_raw[:90] + "...") if len(body_raw) > 90 else body_raw)
+        sent_note = ""
+        if ann.get("last_sent_at"):
+            sent_note = f" <i>(ЛС: ✅ {ann.get('last_sent_ok', 0)} / ❌ {ann.get('last_sent_fail', 0)})</i>"
+        line = f"{idx}. {icon} <b>{title_esc}</b>{sent_note}"
+        if preview:
+            line += f"\n   {preview}"
+        lines.append(line)
+    return clamp_telegram_html_lines(lines, max_len=3600)
+
+
+def get_admin_announcements_keyboard(page: int = 0) -> InlineKeyboardMarkup:
+    total = len(announcements_db)
+    total_pages = max(1, (total + ADMIN_ANNOUNCEMENTS_PER_PAGE - 1) // ADMIN_ANNOUNCEMENTS_PER_PAGE)
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * ADMIN_ANNOUNCEMENTS_PER_PAGE
+    chunk = announcements_db[start : start + ADMIN_ANNOUNCEMENTS_PER_PAGE]
+
+    rows: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="➕ Создать объявление", callback_data="admin_ann_add")]
+    ]
+    for ann in chunk:
+        aid = ann["id"]
+        active = bool(ann.get("active", True))
+        status_icon = "🟢" if active else "⏸"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{status_icon} {ann['title']}"[:26],
+                    callback_data=f"admin_ann_toggle:{aid}:{safe_page}",
+                ),
+                InlineKeyboardButton(text="📨 В ЛС", callback_data=f"admin_ann_send:{aid}:{safe_page}"),
+                InlineKeyboardButton(text="🗑", callback_data=f"admin_ann_del:{aid}:{safe_page}"),
+            ]
+        )
+    if total_pages > 1:
+        nav_row: List[InlineKeyboardButton] = []
+        if safe_page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"admin_ann_page:{safe_page - 1}"))
+        else:
+            nav_row.append(InlineKeyboardButton(text="·", callback_data="admin_noop"))
+        nav_row.append(InlineKeyboardButton(text=f"{safe_page + 1}/{total_pages}", callback_data="admin_noop"))
+        if safe_page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"admin_ann_page:{safe_page + 1}"))
+        else:
+            nav_row.append(InlineKeyboardButton(text="·", callback_data="admin_noop"))
+        rows.append(nav_row)
     rows.append(
         [
             InlineKeyboardButton(text="🛠 В админ-панель", callback_data="admin_panel"),
@@ -3961,19 +4779,79 @@ async def process_admin_lic_del_text(message: Message, state: FSMContext):
         )
 
 
+@router.callback_query(F.data == "admin_noop", StateFilter("*"))
+async def process_admin_noop(callback: CallbackQuery):
+    await callback.answer()
+
+
 @router.callback_query(F.data == "admin_public_proxies", StateFilter("*"))
 async def process_admin_public_proxies(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
         return
     await state.clear()
     await enter_menu_mode(state)
-    text = build_admin_public_proxies_text()
-    kb = get_admin_public_proxies_keyboard()
+    text = build_admin_public_proxies_text(page=0)
+    kb = get_admin_public_proxies_keyboard(page=0)
     try:
         await callback.message.edit_text(text, reply_markup=kb)
     except Exception:
         await callback.message.answer(text, reply_markup=kb)
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_pub_proxies_page:"), StateFilter("*"))
+async def process_admin_pub_proxies_page(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    raw_page = callback.data.split(":", 1)[1]
+    page = int(raw_page) if raw_page.isdigit() else 0
+    text = build_admin_public_proxies_text(page=page)
+    kb = get_admin_public_proxies_keyboard(page=page)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_pub_proxy_clear_all", StateFilter("*"))
+async def process_admin_pub_proxy_clear_all(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    total = len(public_proxies_db)
+    if total == 0:
+        await callback.answer("Список публичных прокси уже пуст.", show_alert=True)
+        return
+    text = (
+        "⚠️ <b>Удаление всех публичных прокси</b>\n\n"
+        f"Вы уверены, что хотите безвозвратно удалить все публичные прокси (<b>{total}</b> шт.)?\n"
+        "Пользователи, выбравшие публичный прокси, будут отключены от него."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"✅ Да, удалить все ({total})", callback_data="admin_pub_proxy_clear_confirm")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="admin_public_proxies")],
+        ]
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_pub_proxy_clear_confirm", StateFilter("*"))
+async def process_admin_pub_proxy_clear_confirm(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    removed = delete_all_public_proxies()
+    text = f"🗑 Удалено публичных прокси: <b>{removed}</b>.\n\n{build_admin_public_proxies_text(page=0)}"
+    kb = get_admin_public_proxies_keyboard(page=0)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer(f"Удалено прокси: {removed}")
 
 
 @router.callback_query(F.data == "admin_pub_proxy_add", StateFilter("*"))
@@ -4015,14 +4893,15 @@ async def process_admin_pub_proxy_input(message: Message, state: FSMContext):
     except Exception:
         pass
 
+    await enrich_proxies_country_metadata(timeout_sec=2.5)
     await state.clear()
     await enter_menu_mode(state)
     summary = f"✅ Добавлено публичных прокси: <b>{len(added)}</b>."
     if errors:
         summary += f"\n⚠️ Пропущено некорректных строк: <b>{len(errors)}</b>."
     await message.answer(
-        f"{summary}\n\n{build_admin_public_proxies_text()}",
-        reply_markup=get_admin_public_proxies_keyboard(),
+        f"{summary}\n\n{build_admin_public_proxies_text(page=0)}",
+        reply_markup=get_admin_public_proxies_keyboard(page=0),
     )
 
 
@@ -4030,7 +4909,9 @@ async def process_admin_pub_proxy_input(message: Message, state: FSMContext):
 async def process_admin_pub_proxy_toggle(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
         return
-    pid = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    pid = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     pub = find_public_proxy(pid)
     if not pub:
         await callback.answer("⚠️ Прокси не найден.", show_alert=True)
@@ -4039,7 +4920,8 @@ async def process_admin_pub_proxy_toggle(callback: CallbackQuery, state: FSMCont
     save_public_proxies_db()
     try:
         await callback.message.edit_text(
-            build_admin_public_proxies_text(), reply_markup=get_admin_public_proxies_keyboard()
+            build_admin_public_proxies_text(page=page),
+            reply_markup=get_admin_public_proxies_keyboard(page=page),
         )
     except Exception:
         pass
@@ -4050,7 +4932,9 @@ async def process_admin_pub_proxy_toggle(callback: CallbackQuery, state: FSMCont
 async def process_admin_pub_proxy_del(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
         return
-    pid = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    pid = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     pub = find_public_proxy(pid)
     if not pub:
         await callback.answer("⚠️ Прокси не найден.", show_alert=True)
@@ -4059,7 +4943,8 @@ async def process_admin_pub_proxy_del(callback: CallbackQuery, state: FSMContext
     save_public_proxies_db()
     try:
         await callback.message.edit_text(
-            build_admin_public_proxies_text(), reply_markup=get_admin_public_proxies_keyboard()
+            build_admin_public_proxies_text(page=page),
+            reply_markup=get_admin_public_proxies_keyboard(page=page),
         )
     except Exception:
         pass
@@ -4070,7 +4955,9 @@ async def process_admin_pub_proxy_del(callback: CallbackQuery, state: FSMContext
 async def process_admin_pub_proxy_test(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
         return
-    pid = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    pid = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     pub = find_public_proxy(pid)
     if not pub or not pub.get("url"):
         await callback.answer("⚠️ Прокси не найден.", show_alert=True)
@@ -4081,11 +4968,177 @@ async def process_admin_pub_proxy_test(callback: CallbackQuery, state: FSMContex
         return
     await callback.answer("🧪 Проверяю соединение...")
     ok, result_text = await test_proxy_connection(pdict, timeout=8.0)
-    full_text = f"<b>{html.escape(pub['label'])}</b>: {result_text}\n\n{build_admin_public_proxies_text()}"
+    full_text = f"<b>{html.escape(pub['label'])}</b>: {result_text}\n\n{build_admin_public_proxies_text(page=page)}"
+    kb = get_admin_public_proxies_keyboard(page=page)
     try:
-        await callback.message.edit_text(full_text, reply_markup=get_admin_public_proxies_keyboard())
+        await callback.message.edit_text(full_text, reply_markup=kb)
     except Exception:
-        await callback.message.answer(full_text, reply_markup=get_admin_public_proxies_keyboard())
+        await callback.message.answer(full_text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "admin_announcements", StateFilter("*"))
+async def process_admin_announcements(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    text = build_admin_announcements_text(page=0)
+    kb = get_admin_announcements_keyboard(page=0)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_ann_page:"), StateFilter("*"))
+async def process_admin_ann_page(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    raw_page = callback.data.split(":", 1)[1]
+    page = int(raw_page) if raw_page.isdigit() else 0
+    try:
+        await callback.message.edit_text(
+            build_admin_announcements_text(page=page),
+            reply_markup=get_admin_announcements_keyboard(page=page),
+        )
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_ann_add", StateFilter("*"))
+async def process_admin_ann_add_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_for_announcement)
+    text = (
+        "📢 <b>Новое объявление</b>\n\n"
+        "Отправьте текст объявления в формате:\n"
+        "• <code>Заголовок | Текст объявления</code>\n"
+        "• или просто текст (заголовок станет «Объявление»)\n\n"
+        "Объявление сразу появится в Mini App (пользователи смогут его скрыть), "
+        "и вы сможете отправить его всем пользователям в личные сообщения."
+    )
+    kb = get_admin_back_keyboard("admin_announcements", "⬅️ К объявлениям")
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_for_announcement)
+async def process_admin_ann_input(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer(
+            "⚠️ Отправьте текстовое объявление.",
+            reply_markup=get_admin_back_keyboard("admin_announcements", "⬅️ К объявлениям"),
+        )
+        return
+    if "|" in raw:
+        left, right = raw.split("|", 1)
+        title = left.strip() or "Объявление"
+        body = right.strip()
+    elif "\n" in raw:
+        first_line, rest = raw.split("\n", 1)
+        if len(first_line.strip()) <= 80 and rest.strip():
+            title = first_line.strip()
+            body = rest.strip()
+        else:
+            title = "Объявление"
+            body = raw
+    else:
+        title = "Объявление"
+        body = raw
+
+    ann = create_announcement_record(title=title, body=body, tone="info", active=True)
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(
+        f"✅ Объявление «<b>{html.escape(ann['title'])}</b>» создано и включено в Mini App.\n\n"
+        f"{build_admin_announcements_text(page=0)}",
+        reply_markup=get_admin_announcements_keyboard(page=0),
+    )
+
+
+@router.callback_query(F.data.startswith("admin_ann_toggle:"), StateFilter("*"))
+async def process_admin_ann_toggle(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    parts = callback.data.split(":")
+    aid = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    ann = find_announcement(aid)
+    if not ann:
+        await callback.answer("⚠️ Объявление не найдено.", show_alert=True)
+        return
+    ann["active"] = not bool(ann.get("active", True))
+    ann["updated_at"] = time.time()
+    save_announcements_db()
+    try:
+        await callback.message.edit_text(
+            build_admin_announcements_text(page=page),
+            reply_markup=get_admin_announcements_keyboard(page=page),
+        )
+    except Exception:
+        pass
+    await callback.answer("Показано в Mini App" if ann["active"] else "Скрыто из Mini App")
+
+
+@router.callback_query(F.data.startswith("admin_ann_del:"), StateFilter("*"))
+async def process_admin_ann_del(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    parts = callback.data.split(":")
+    aid = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    ann = find_announcement(aid)
+    if not ann:
+        await callback.answer("⚠️ Объявление не найдено.", show_alert=True)
+        return
+    announcements_db[:] = [a for a in announcements_db if str(a.get("id")) != aid]
+    save_announcements_db()
+    try:
+        await callback.message.edit_text(
+            build_admin_announcements_text(page=page),
+            reply_markup=get_admin_announcements_keyboard(page=page),
+        )
+    except Exception:
+        pass
+    await callback.answer("🗑 Объявление удалено")
+
+
+@router.callback_query(F.data.startswith("admin_ann_send:"), StateFilter("*"))
+async def process_admin_ann_send(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    parts = callback.data.split(":")
+    aid = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    ann = find_announcement(aid)
+    if not ann:
+        await callback.answer("⚠️ Объявление не найдено.", show_alert=True)
+        return
+    await callback.answer("📨 Запускаю рассылку пользователям...")
+    total, sent_ok, sent_fail = await broadcast_announcement_to_users(callback.bot, ann)
+    summary = (
+        f"📨 <b>Рассылка завершена</b> («{html.escape(ann['title'])}»):\n"
+        f"• Доставлено: <b>{sent_ok}</b> из <b>{total}</b> (ошибок/блок: <b>{sent_fail}</b>)\n\n"
+    )
+    try:
+        await callback.message.edit_text(
+            summary + build_admin_announcements_text(page=page),
+            reply_markup=get_admin_announcements_keyboard(page=page),
+        )
+    except Exception:
+        await callback.message.answer(
+            summary + build_admin_announcements_text(page=page),
+            reply_markup=get_admin_announcements_keyboard(page=page),
+        )
 
 
 # --- ВСПОМОГАТЕЛЬНАЯ ЛОГИКА СЕССИЙ И ОЧИСТКИ ---
@@ -4264,6 +5317,7 @@ async def cmd_cancel(message: Message, state: FSMContext):
 async def cmd_app(message: Message, state: FSMContext):
     if not message.from_user:
         return
+    track_known_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
     webapp_url = get_webapp_url()
     if not webapp_url:
         await message.answer(
@@ -4292,6 +5346,7 @@ async def cmd_start(message: Message, state: FSMContext):
     if not message.from_user:
         return
     user_id = message.from_user.id
+    track_known_user(user_id, message.from_user.username, message.from_user.full_name)
     await cleanup_session(user_id)
     await state.clear()
 
@@ -4397,26 +5452,27 @@ def build_proxy_menu_text(user_id: int) -> str:
     url, _pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
     active_pub_list = get_active_public_proxies()
     if mode == "public" and pub:
-        pub_label = html.escape(str(pub.get("label") or "Публичный прокси"))
-        pub_masked = html.escape(mask_public_proxy_for_user(pub["url"]))
+        geo = format_proxy_geo_display(pub.get("url"), pub)
+        pub_disp = html.escape(geo["display_label"] or "Публичный прокси")
         status_line = (
             "🟢 Включён (используется для входов и проверок)"
             if enabled
             else "⏸ Отключён или снят админом (используется режим сервера)"
         )
         personal_block = (
-            f"📌 <b>Текущий прокси:</b> 🌐 Публичный «{pub_label}» (<code>{pub_masked}</code>)\n"
+            f"📌 <b>Текущий прокси:</b> {pub_disp}\n"
             f"⚙️ <b>Статус:</b> {status_line}\n"
         )
     elif mode == "personal" and url:
-        masked = mask_proxy_url(url)
+        geo = format_proxy_geo_display(url, get_user_proxy_record(user_id))
+        pers_disp = html.escape(geo["display_label"] or mask_proxy_url(url))
         status_line = (
             "🟢 Включён (используется для входов и проверок)"
             if enabled
             else "⏸ Отключён (используется режим сервера)"
         )
         personal_block = (
-            f"📌 <b>Текущий прокси:</b> <code>{html.escape(masked)}</code>\n"
+            f"📌 <b>Текущий прокси:</b> {pers_disp}\n"
             f"⚙️ <b>Статус:</b> {status_line}\n"
         )
     else:
@@ -4441,7 +5497,7 @@ def build_proxy_menu_text(user_id: int) -> str:
     )
 
 
-def _get_proxy_kb_for_user(user_id: int) -> InlineKeyboardMarkup:
+def _get_proxy_kb_for_user(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
     url, _pdict, mode, pub, enabled = resolve_user_proxy_config(user_id)
     has_proxy = mode in ("personal", "public") and bool(url)
     is_public = mode == "public"
@@ -4452,15 +5508,17 @@ def _get_proxy_kb_for_user(user_id: int) -> InlineKeyboardMarkup:
         is_public=is_public,
         public_proxies=get_active_public_proxies(),
         active_public_id=active_pub_id,
+        page=page,
     )
 
 
 async def show_proxy_settings(
-    target_message: Message, state: FSMContext, user_id: int, edit: bool = False
+    target_message: Message, state: FSMContext, user_id: int, edit: bool = False, page: int = 0
 ) -> None:
     await enter_menu_mode(state)
+    await enrich_proxies_country_metadata(user_id=user_id, timeout_sec=2.5)
     text = build_proxy_menu_text(user_id)
-    kb = _get_proxy_kb_for_user(user_id)
+    kb = _get_proxy_kb_for_user(user_id, page=page)
     if edit:
         try:
             await target_message.edit_text(text, reply_markup=kb)
@@ -4581,12 +5639,30 @@ async def process_proxy_input(message: Message, state: FSMContext):
     except Exception:
         pass
 
+    await enrich_proxies_country_metadata(user_id=user_id, timeout_sec=2.5)
     await enter_menu_mode(state)
+    pers_geo = format_proxy_geo_display(norm_url, user_proxies_db.get(str(user_id)))
     await message.answer(
-        f"✅ Персональный прокси сохранён и включён:\n<code>{html.escape(mask_proxy_url(norm_url))}</code>\n\n"
+        f"✅ Персональный прокси сохранён и включён:\n<b>{html.escape(pers_geo['display_label'] or '')}</b>\n\n"
         + build_proxy_menu_text(user_id),
         reply_markup=_get_proxy_kb_for_user(user_id),
     )
+
+
+@router.callback_query(F.data.startswith("proxy_pub_page:"), StateFilter("*"))
+async def process_proxy_pub_page(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    status, record = get_user_access_status(user_id, callback.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+    raw_page = callback.data.split(":", 1)[1]
+    page = int(raw_page) if raw_page.isdigit() else 0
+    await show_proxy_settings(callback.message, state, user_id, edit=True, page=page)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("proxy_use_public:"), StateFilter("*"))
@@ -4600,11 +5676,13 @@ async def process_proxy_use_public(callback: CallbackQuery, state: FSMContext):
         await deny_access_callback(callback, status, record)
         return
 
-    pub_id = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    pub_id = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     pub = find_public_proxy(pub_id)
     if not pub or not pub.get("enabled", True):
         await callback.answer("⚠️ Этот публичный прокси недоступен.", show_alert=True)
-        await show_proxy_settings(callback.message, state, user_id, edit=True)
+        await show_proxy_settings(callback.message, state, user_id, edit=True, page=page)
         return
 
     prev = user_proxies_db.get(str(user_id)) or {}
@@ -4616,11 +5694,16 @@ async def process_proxy_use_public(callback: CallbackQuery, state: FSMContext):
     }
     if isinstance(prev.get("url"), str):
         entry["url"] = prev["url"]
+    if prev.get("country_code"):
+        entry["country_code"] = prev["country_code"]
+    if prev.get("external_ip"):
+        entry["external_ip"] = prev["external_ip"]
     user_proxies_db[str(user_id)] = entry
     save_proxies_db()
 
-    await show_proxy_settings(callback.message, state, user_id, edit=True)
-    await callback.answer(f"🌐 Выбран: {pub['label']}")
+    await show_proxy_settings(callback.message, state, user_id, edit=True, page=page)
+    geo = format_proxy_geo_display(pub.get("url"), pub)
+    await callback.answer(f"🌐 Выбран: {geo['display_label']}")
 
 
 @router.callback_query(F.data == "proxy_toggle", StateFilter("*"))
@@ -4708,6 +5791,23 @@ async def process_proxy_test(callback: CallbackQuery, state: FSMContext):
 
     await callback.answer("🧪 Проверяю соединение...")
     ok, result_text = await test_proxy_connection(proxy_dict, timeout=8.0)
+    if ok:
+        ext_ip = extract_tested_ip_from_detail(result_text)
+        if ext_ip:
+            cc = await lookup_ip_country_code(ext_ip)
+            if mode == "public" and pub:
+                pub["external_ip"] = ext_ip
+                if cc:
+                    pub["country_code"] = cc
+                save_public_proxies_db()
+            elif mode == "personal":
+                rec = get_user_proxy_record(user_id)
+                if rec is not None:
+                    rec["external_ip"] = ext_ip
+                    if cc:
+                        rec["country_code"] = cc
+                    save_proxies_db()
+    await enrich_proxies_country_metadata(user_id=user_id, timeout_sec=2.0)
     await enter_menu_mode(state)
     kb = _get_proxy_kb_for_user(user_id)
     full_text = f"{result_text}\n\n{build_proxy_menu_text(user_id)}"
@@ -7835,6 +8935,7 @@ def serialize_public_proxies_for_user(user_id: int) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for pub in get_active_public_proxies():
         _, pdict = parse_proxy_string(pub["url"])
+        geo = format_proxy_geo_display(pub["url"], pub)
         out.append(
             {
                 "id": pub["id"],
@@ -7843,6 +8944,12 @@ def serialize_public_proxies_for_user(user_id: int) -> List[Dict[str, Any]]:
                 "scheme": pdict.get("proxy_type") if pdict else None,
                 "host": pdict.get("addr") if pdict else None,
                 "port": pdict.get("port") if pdict else None,
+                "country_code": geo["country_code"],
+                "country_name": geo["country_name"],
+                "dial_code": geo["dial_code"],
+                "flag": geo["flag"],
+                "ip": geo["ip"],
+                "display_label": geo["display_label"],
                 "selected": rec_mode == "public" and rec_enabled and rec_pub_id == str(pub["id"]),
             }
         )
@@ -7882,9 +8989,17 @@ def serialize_proxy_summary(user_id: int) -> Dict[str, Any]:
             "scheme": None,
             "host": None,
             "port": None,
+            "country_code": None,
+            "country_name": None,
+            "dial_code": None,
+            "flag": None,
+            "ip": None,
+            "display_label": None,
             "public_proxies": public_list,
         }
     _, parsed_dict = parse_proxy_string(url)
+    target_entry = pub if mode == "public" else get_user_proxy_record(user_id)
+    geo = format_proxy_geo_display(url, target_entry)
     return {
         "configured": True,
         "enabled": enabled,
@@ -7895,6 +9010,12 @@ def serialize_proxy_summary(user_id: int) -> Dict[str, Any]:
         "scheme": parsed_dict.get("proxy_type") if parsed_dict else None,
         "host": parsed_dict.get("addr") if parsed_dict else None,
         "port": parsed_dict.get("port") if parsed_dict else None,
+        "country_code": geo["country_code"],
+        "country_name": geo["country_name"],
+        "dial_code": geo["dial_code"],
+        "flag": geo["flag"],
+        "ip": geo["ip"],
+        "display_label": geo["display_label"],
         "public_proxies": public_list,
     }
 
@@ -7984,6 +9105,7 @@ async def require_webapp_user(
 
     uid = int(user["id"])
     uname = user.get("username")
+    track_known_user(uid, uname, user.get("full_name"))
 
     if require_owner and uid != OWNER_ID:
         raise web.HTTPForbidden(
@@ -8517,6 +9639,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         uname = user.get("username")
+        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.5)
         open_t = find_open_ticket_by_user(uid)
         return web.json_response(
             {
@@ -8524,6 +9647,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "access": serialize_access_summary(uid, uname),
                 "proxy": serialize_proxy_summary(uid),
                 "ui_settings": serialize_ui_settings(),
+                "announcements": serialize_active_announcements(),
                 "admin_contact": ADMIN_CONTACT,
                 "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
             }
@@ -9282,6 +10406,15 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         }
         save_proxies_db()
         ok, detail = await test_proxy_connection(proxy_dict)
+        if ok:
+            ext_ip = extract_tested_ip_from_detail(detail)
+            if ext_ip:
+                user_proxies_db[str(uid)]["external_ip"] = ext_ip
+                cc = await lookup_ip_country_code(ext_ip)
+                if cc:
+                    user_proxies_db[str(uid)]["country_code"] = cc
+                save_proxies_db()
+        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.0)
         return web.json_response(
             {
                 "proxy": serialize_proxy_summary(uid),
@@ -9307,13 +10440,26 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         }
         if isinstance(prev.get("url"), str):
             entry["url"] = prev["url"]
+        if prev.get("country_code"):
+            entry["country_code"] = prev["country_code"]
+        if prev.get("external_ip"):
+            entry["external_ip"] = prev["external_ip"]
         user_proxies_db[str(uid)] = entry
         save_proxies_db()
         _, p_dict = parse_proxy_string(pub["url"])
         test_res = {"ok": True, "detail": "Активирован"}
         if p_dict:
             ok, detail = await test_proxy_connection(p_dict)
+            if ok:
+                ext_ip = extract_tested_ip_from_detail(detail)
+                if ext_ip:
+                    pub["external_ip"] = ext_ip
+                    cc = await lookup_ip_country_code(ext_ip)
+                    if cc:
+                        pub["country_code"] = cc
+                    save_public_proxies_db()
             test_res = {"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)}
+        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.0)
         return web.json_response({"proxy": serialize_proxy_summary(uid), "test": test_res})
 
     async def handle_proxy_toggle(request: web.Request) -> web.Response:
@@ -9346,7 +10492,30 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if not p_dict:
             return web.json_response({"error": "Ошибка параметров прокси."}, status=400)
         ok, detail = await test_proxy_connection(p_dict)
-        return web.json_response({"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)})
+        if ok:
+            ext_ip = extract_tested_ip_from_detail(detail)
+            if ext_ip:
+                cc = await lookup_ip_country_code(ext_ip)
+                if mode == "public" and pub:
+                    pub["external_ip"] = ext_ip
+                    if cc:
+                        pub["country_code"] = cc
+                    save_public_proxies_db()
+                elif mode == "personal":
+                    rec = get_user_proxy_record(uid)
+                    if rec is not None:
+                        rec["external_ip"] = ext_ip
+                        if cc:
+                            rec["country_code"] = cc
+                        save_proxies_db()
+        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.0)
+        return web.json_response(
+            {
+                "ok": ok,
+                "detail": re.sub(r"<[^>]+>", "", detail),
+                "proxy": serialize_proxy_summary(uid),
+            }
+        )
 
     async def handle_proxy_delete(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
@@ -9513,6 +10682,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "licenses": licenses_out,
                 "tickets": all_tickets,
                 "public_proxies": serialize_public_proxies_for_admin(),
+                "announcements": serialize_all_announcements(),
+                "recipients_count": len(get_broadcast_recipient_ids()),
                 "ui_settings": serialize_ui_settings(),
             }
         )
@@ -9782,6 +10953,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 {"error": "Неверный формат прокси. Используйте socks5://user:pass@ip:port или ip:port:user:pass."},
                 status=400,
             )
+        await enrich_proxies_country_metadata(timeout_sec=2.5)
         return web.json_response(
             {
                 "ok": True,
@@ -9813,6 +10985,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if not p_dict:
             return web.json_response({"error": "Некорректная конфигурация прокси."}, status=400)
         ok, detail = await test_proxy_connection(p_dict)
+        if ok:
+            ext_ip = extract_tested_ip_from_detail(detail)
+            if ext_ip:
+                pub["external_ip"] = ext_ip
+                cc = await lookup_ip_country_code(ext_ip)
+                if cc:
+                    pub["country_code"] = cc
+                save_public_proxies_db()
         return web.json_response({"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)})
 
     async def handle_admin_public_proxy_delete(request: web.Request) -> web.Response:
@@ -9825,6 +11005,90 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         public_proxies_db[:] = [p for p in public_proxies_db if str(p.get("id")) != pid]
         save_public_proxies_db()
         return web.json_response({"ok": True, "public_proxies": serialize_public_proxies_for_admin()})
+
+    async def handle_admin_public_proxies_delete_all(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        deleted = delete_all_public_proxies()
+        return web.json_response(
+            {
+                "ok": True,
+                "deleted_count": deleted,
+                "public_proxies": serialize_public_proxies_for_admin(),
+            }
+        )
+
+    async def handle_admin_announcement_create(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        title = str(body.get("title") or "").strip()
+        ann_body = str(body.get("body") or "").strip()
+        if not title and not ann_body:
+            return web.json_response({"error": "Укажите заголовок или текст объявления."}, status=400)
+        tone = str(body.get("tone") or "info").strip().lower()
+        active = bool(body.get("active", True))
+        should_broadcast = bool(body.get("broadcast", False))
+
+        ann = create_announcement_record(
+            title=title or "Объявление",
+            body=ann_body,
+            tone=tone,
+            active=active,
+        )
+        broadcast_res: Optional[Dict[str, int]] = None
+        if should_broadcast:
+            total, sent_ok, sent_fail = await broadcast_announcement_to_users(bot, ann)
+            broadcast_res = {"total": total, "sent_ok": sent_ok, "sent_fail": sent_fail}
+        return web.json_response(
+            {
+                "ok": True,
+                "announcement": ann,
+                "announcements": serialize_all_announcements(),
+                "broadcast": broadcast_res,
+                "recipients_count": len(get_broadcast_recipient_ids()),
+            }
+        )
+
+    async def handle_admin_announcement_toggle(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        aid = str(body.get("id") or "").strip()
+        ann = find_announcement(aid)
+        if not ann:
+            return web.json_response({"error": "Объявление не найдено."}, status=404)
+        ann["active"] = not bool(ann.get("active", True))
+        ann["updated_at"] = time.time()
+        save_announcements_db()
+        return web.json_response({"ok": True, "announcements": serialize_all_announcements()})
+
+    async def handle_admin_announcement_delete(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        aid = str(body.get("id") or "").strip()
+        ann = find_announcement(aid)
+        if not ann:
+            return web.json_response({"error": "Объявление не найдено."}, status=404)
+        announcements_db[:] = [a for a in announcements_db if str(a.get("id")) != aid]
+        save_announcements_db()
+        return web.json_response({"ok": True, "announcements": serialize_all_announcements()})
+
+    async def handle_admin_announcement_broadcast(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        aid = str(body.get("id") or "").strip()
+        ann = find_announcement(aid)
+        if not ann:
+            return web.json_response({"error": "Объявление не найдено."}, status=404)
+        total, sent_ok, sent_fail = await broadcast_announcement_to_users(bot, ann)
+        return web.json_response(
+            {
+                "ok": True,
+                "total": total,
+                "sent_ok": sent_ok,
+                "sent_fail": sent_fail,
+                "announcements": serialize_all_announcements(),
+                "recipients_count": len(get_broadcast_recipient_ids()),
+            }
+        )
 
     app.router.add_get("/api/webapp/health", handle_health)
     app.router.add_get("/api/webapp/bootstrap", handle_bootstrap)
@@ -9865,6 +11129,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/public-proxies/toggle", handle_admin_public_proxy_toggle)
     app.router.add_post("/api/webapp/admin/public-proxies/test", handle_admin_public_proxy_test)
     app.router.add_post("/api/webapp/admin/public-proxies/delete", handle_admin_public_proxy_delete)
+    app.router.add_post("/api/webapp/admin/public-proxies/delete-all", handle_admin_public_proxies_delete_all)
+    app.router.add_post("/api/webapp/admin/announcements/create", handle_admin_announcement_create)
+    app.router.add_post("/api/webapp/admin/announcements/toggle", handle_admin_announcement_toggle)
+    app.router.add_post("/api/webapp/admin/announcements/delete", handle_admin_announcement_delete)
+    app.router.add_post("/api/webapp/admin/announcements/broadcast", handle_admin_announcement_broadcast)
 
     assets_dir = os.path.join(WEBAPP_DIST_DIR, "assets")
     if os.path.isdir(assets_dir):
@@ -9947,7 +11216,11 @@ async def main():
     load_tickets_db()
     load_proxies_db()
     load_public_proxies_db()
+    load_announcements_db()
+    load_known_users_db()
     load_ui_settings_db()
+
+    asyncio.create_task(enrich_proxies_country_metadata(timeout_sec=4.0))
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
