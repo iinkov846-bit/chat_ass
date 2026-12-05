@@ -26,6 +26,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+RUN rm -rf ./dist
 COPY --from=frontend /app/dist ./dist
 
 ENV PYTHONUNBUFFERED=1
