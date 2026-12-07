@@ -135,10 +135,20 @@ _WEBAPP_BOOT_TS = str(int(time.time()))
 
 def get_webapp_build_version() -> str:
     index_path = os.path.join(WEBAPP_DIST_DIR, "index.html")
+    assets_dir = os.path.join(WEBAPP_DIST_DIR, "assets")
     try:
         if os.path.exists(index_path):
+            digest = hashlib.sha1()
+            digest.update(b"theme:blood-crimson\n")
             with open(index_path, "rb") as f:
-                return hashlib.sha1(f.read()).hexdigest()[:8]
+                digest.update(f.read())
+            if os.path.isdir(assets_dir):
+                for fname in sorted(os.listdir(assets_dir)):
+                    fpath = os.path.join(assets_dir, fname)
+                    if os.path.isfile(fpath):
+                        st = os.stat(fpath)
+                        digest.update(f"|{fname}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+            return digest.hexdigest()[:10]
     except Exception:
         pass
     return _WEBAPP_BOOT_TS
@@ -178,13 +188,28 @@ announcements_db: List[Dict[str, Any]] = []
 known_users_db: Dict[str, Dict[str, Any]] = {}
 error_reports_db: Dict[str, Any] = {"next_id": 1, "reports": []}
 user_autosettings_db: Dict[str, Dict[str, Any]] = {}
+CRIMSON_THEME_ID = "blood-crimson"
+DEFAULT_CLEAR_RGB: List[int] = [239, 35, 60]
+DEFAULT_CLEAR_RGB_SECONDARY: List[int] = [153, 27, 27]
+LEGACY_DEFAULT_RGB_PAIRS = (
+    ([56, 189, 248], [168, 85, 247]),
+    ([56, 189, 248], [56, 189, 248]),
+    ([14, 165, 233], [168, 85, 247]),
+)
 DEFAULT_UI_SETTINGS: Dict[str, Any] = {
-    "clear_rgb": [239, 35, 60],
-    "clear_rgb_secondary": [153, 27, 27],
+    "theme": CRIMSON_THEME_ID,
+    "clear_rgb": list(DEFAULT_CLEAR_RGB),
+    "clear_rgb_secondary": list(DEFAULT_CLEAR_RGB_SECONDARY),
     "clear_rgb_mode": "gradient",
     "updated_at": 0.0,
 }
-ui_settings_db: Dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
+ui_settings_db: Dict[str, Any] = {
+    "theme": CRIMSON_THEME_ID,
+    "clear_rgb": list(DEFAULT_CLEAR_RGB),
+    "clear_rgb_secondary": list(DEFAULT_CLEAR_RGB_SECONDARY),
+    "clear_rgb_mode": "gradient",
+    "updated_at": 0.0,
+}
 
 # Временное хранилище активных клиентов Telethon:
 active_sessions: Dict[int, Dict[str, Any]] = {}
@@ -194,6 +219,8 @@ convert_sessions: Dict[int, Dict[str, Any]] = {}
 
 # Хранилища Mini App:
 webapp_auth_sessions: Dict[int, Dict[str, Any]] = {}
+webapp_qr_results: Dict[int, Dict[str, Any]] = {}
+WEBAPP_QR_RESULT_TTL_SEC = 900
 webapp_auth_locks: Dict[int, asyncio.Lock] = {}
 webapp_convert_jobs: Dict[str, Dict[str, Any]] = {}
 webapp_clear_jobs: Dict[int, Dict[str, Any]] = {}
@@ -413,10 +440,23 @@ def _parse_rgb_triplet(raw_val: Any, fallback: List[int]) -> List[int]:
     return list(fallback)
 
 
-def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
+def _should_migrate_legacy_ui_settings(raw: Any, norm: Dict[str, Any]) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    if str(raw.get("theme") or "").strip().lower() == CRIMSON_THEME_ID:
+        return False
+    pair = (norm["clear_rgb"], norm["clear_rgb_secondary"])
+    if pair in LEGACY_DEFAULT_RGB_PAIRS:
+        return True
+    if float(norm.get("updated_at") or 0.0) <= 0.0:
+        return True
+    return False
+
+
+def normalize_ui_settings(raw: Any, *, migrate_legacy: bool = False) -> Dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
-    rgb = _parse_rgb_triplet(data.get("clear_rgb"), [239, 35, 60])
-    rgb_secondary = _parse_rgb_triplet(data.get("clear_rgb_secondary"), [153, 27, 27])
+    rgb = _parse_rgb_triplet(data.get("clear_rgb"), DEFAULT_CLEAR_RGB)
+    rgb_secondary = _parse_rgb_triplet(data.get("clear_rgb_secondary"), DEFAULT_CLEAR_RGB_SECONDARY)
     mode = str(data.get("clear_rgb_mode") or "gradient").strip().lower()
     if mode not in ("custom", "gradient", "rainbow"):
         mode = "gradient"
@@ -424,12 +464,22 @@ def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
         updated_at = float(data.get("updated_at") or 0.0)
     except (TypeError, ValueError):
         updated_at = 0.0
-    return {
+    norm = {
+        "theme": CRIMSON_THEME_ID,
         "clear_rgb": rgb,
         "clear_rgb_secondary": rgb_secondary,
         "clear_rgb_mode": mode,
         "updated_at": updated_at,
     }
+    if migrate_legacy and _should_migrate_legacy_ui_settings(data, norm):
+        return {
+            "theme": CRIMSON_THEME_ID,
+            "clear_rgb": list(DEFAULT_CLEAR_RGB),
+            "clear_rgb_secondary": list(DEFAULT_CLEAR_RGB_SECONDARY),
+            "clear_rgb_mode": "gradient",
+            "updated_at": 0.0,
+        }
+    return norm
 
 
 def save_ui_settings_db() -> None:
@@ -443,16 +493,28 @@ def save_ui_settings_db() -> None:
 def load_ui_settings_db() -> None:
     global ui_settings_db
     if not os.path.exists(SETTINGS_FILE):
-        ui_settings_db = dict(DEFAULT_UI_SETTINGS)
+        ui_settings_db = normalize_ui_settings(DEFAULT_UI_SETTINGS)
         return
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        ui_settings_db = normalize_ui_settings(raw)
-        logger.info(f"Загружены настройки интерфейса: RGB={ui_settings_db['clear_rgb']}")
+        base_norm = normalize_ui_settings(raw, migrate_legacy=False)
+        migrated = _should_migrate_legacy_ui_settings(raw, base_norm)
+        ui_settings_db = normalize_ui_settings(raw, migrate_legacy=True)
+        if migrated or not isinstance(raw, dict) or raw.get("theme") != CRIMSON_THEME_ID:
+            save_ui_settings_db()
+            if migrated:
+                logger.info(
+                    "Настройки интерфейса мигрированы на тему blood-crimson: "
+                    f"RGB={ui_settings_db['clear_rgb']} -> {ui_settings_db['clear_rgb_secondary']}"
+                )
+        logger.info(
+            f"Загружены настройки интерфейса (theme={ui_settings_db['theme']}, "
+            f"mode={ui_settings_db['clear_rgb_mode']}, RGB={ui_settings_db['clear_rgb']})"
+        )
     except Exception as e:
         logger.error(f"Ошибка загрузки {SETTINGS_FILE}: {e}")
-        ui_settings_db = dict(DEFAULT_UI_SETTINGS)
+        ui_settings_db = normalize_ui_settings(DEFAULT_UI_SETTINGS)
 
 
 def clamp_telegram_html_lines(lines: List[str], max_len: int = 3800) -> str:
@@ -736,6 +798,7 @@ def serialize_ui_settings() -> Dict[str, Any]:
     r, g, b = norm["clear_rgb"]
     r2, g2, b2 = norm["clear_rgb_secondary"]
     return {
+        "theme": CRIMSON_THEME_ID,
         "clear_rgb": [r, g, b],
         "clear_hex": f"#{r:02x}{g:02x}{b:02x}",
         "clear_rgb_secondary": [r2, g2, b2],
@@ -1687,7 +1750,7 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     if settings_raw is not None:
         try:
             parsed_settings = json.loads(settings_raw.decode("utf-8"))
-            ui_settings_db = normalize_ui_settings(parsed_settings)
+            ui_settings_db = normalize_ui_settings(parsed_settings, migrate_legacy=True)
             save_ui_settings_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить settings.json из архива: {e}")
@@ -1765,7 +1828,7 @@ def create_error_report(
         "phone": (phone or "").strip()[:32] or "Не указан",
         "issue_type": (issue_type or "code_not_received").strip()[:40],
         "code_type": (code_type or "").strip()[:80] or None,
-        "proxy_summary": (proxy_summary or "").strip()[:160] or None,
+        "proxy_summary": (proxy_summary or "").strip()[:160] or "Прямое подключение",
         "device_info": (device_info or "").strip()[:160] or None,
         "user_comment": (user_comment or "").strip()[:1500],
         "console_logs": cleaned_logs,
@@ -1886,7 +1949,7 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="✨ Открыть Mini App",
+                    text="🩸 Открыть Crimson Studio",
                     web_app=WebAppInfo(url=webapp_url),
                 )
             ]
@@ -2623,6 +2686,35 @@ def add_public_proxies_from_text(
     if added:
         save_public_proxies_db()
     return added, errors
+
+
+def delete_public_proxy_by_id(pid: str) -> bool:
+    """Удаляет один публичный прокси и очищает ссылки на него у пользователей."""
+    pid_str = str(pid or "").strip()
+    if not pid_str:
+        return False
+    before = len(public_proxies_db)
+    public_proxies_db[:] = [p for p in public_proxies_db if str(p.get("id")) != pid_str]
+    if len(public_proxies_db) == before:
+        return False
+    save_public_proxies_db()
+    proxies_changed = False
+    for uid_key in list(user_proxies_db.keys()):
+        rec = user_proxies_db.get(uid_key)
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("public_id") or "") == pid_str:
+            if isinstance(rec.get("url"), str) and rec.get("url"):
+                rec["mode"] = "personal"
+                rec.pop("public_id", None)
+                rec["enabled"] = False
+                rec["updated_at"] = time.time()
+            else:
+                user_proxies_db.pop(uid_key, None)
+            proxies_changed = True
+    if proxies_changed:
+        save_proxies_db()
+    return True
 
 
 def delete_all_public_proxies() -> int:
@@ -4322,6 +4414,9 @@ def grant_subscription_to_target(
             "quota_burned": False,
             "ever_had_quota": False,
             "converted_count": 0,
+            "clear_access": False,
+            "clear_granted_at": None,
+            "clear_expires_at": None,
         }
         licenses_db.append(new_rec)
         target_label = format_target_label(new_rec)
@@ -4394,6 +4489,9 @@ def grant_quota_to_target(
             "quota_burned": False,
             "ever_had_quota": True,
             "converted_count": 0,
+            "clear_access": False,
+            "clear_granted_at": None,
+            "clear_expires_at": None,
         }
         licenses_db.append(new_rec)
         target_label = format_target_label(new_rec)
@@ -5570,12 +5668,9 @@ async def process_admin_pub_proxy_del(callback: CallbackQuery, state: FSMContext
     parts = callback.data.split(":")
     pid = parts[1] if len(parts) > 1 else ""
     page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-    pub = find_public_proxy(pid)
-    if not pub:
+    if not delete_public_proxy_by_id(pid):
         await callback.answer("⚠️ Прокси не найден.", show_alert=True)
         return
-    public_proxies_db[:] = [p for p in public_proxies_db if str(p.get("id")) != pid]
-    save_public_proxies_db()
     try:
         await callback.message.edit_text(
             build_admin_public_proxies_text(page=page),
@@ -5961,13 +6056,13 @@ async def cmd_app(message: Message, state: FSMContext):
         )
         return
     await message.answer(
-        "✨ <b>Obsidian Session Studio</b>\n\n"
-        "Нажмите кнопку ниже, чтобы открыть Mini App в стиле чёрного Liquid Glass:",
+        "🩸 <b>Crimson Studio</b>\n\n"
+        "Нажмите кнопку ниже, чтобы открыть Mini App в кроваво-красном стиле Liquid Glass:",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="✨ Запустить Mini App",
+                        text="🩸 Запустить Crimson Studio",
                         web_app=WebAppInfo(url=webapp_url),
                     )
                 ]
@@ -10641,6 +10736,49 @@ async def run_webapp_clear_and_export_job(
         await cleanup_webapp_auth_session(user_id)
 
 
+def _prune_webapp_qr_results() -> None:
+    now = time.time()
+    expired = [
+        uid
+        for uid, entry in list(webapp_qr_results.items())
+        if now - float(entry.get("created_at") or 0.0) > WEBAPP_QR_RESULT_TTL_SEC
+    ]
+    for uid in expired:
+        webapp_qr_results.pop(uid, None)
+
+
+def _store_webapp_qr_result(
+    user_id: int,
+    state: str,
+    *,
+    result: Optional[Dict[str, Any]] = None,
+    error: Optional[str] = None,
+    attempt: int = 1,
+    max_attempts: int = 5,
+) -> None:
+    _prune_webapp_qr_results()
+    webapp_qr_results[user_id] = {
+        "state": state,
+        "result": result,
+        "error": error,
+        "attempt": int(attempt),
+        "max_attempts": int(max_attempts),
+        "created_at": time.time(),
+    }
+
+
+async def fetch_telegram_2fa_hint(client: TelegramClient, timeout: float = 4.0) -> Optional[str]:
+    try:
+        pwd_info = await asyncio.wait_for(client(GetPasswordRequest()), timeout=timeout)
+        hint = getattr(pwd_info, "hint", None)
+        if isinstance(hint, str):
+            hint = hint.strip()
+            return hint or None
+    except Exception as e:
+        logger.debug(f"Не удалось получить подсказку 2FA: {e}")
+    return None
+
+
 async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: int = 5) -> None:
     session_data = webapp_auth_sessions.get(user_id)
     if not session_data:
@@ -10681,6 +10819,13 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
                     res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
                 current["qr_state"] = "done"
                 current["qr_result"] = res
+                _store_webapp_qr_result(
+                    user_id,
+                    "done",
+                    result=res,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                )
                 return
             except asyncio.TimeoutError:
                 current = webapp_auth_sessions.get(user_id)
@@ -10698,6 +10843,7 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
                 current = webapp_auth_sessions.get(user_id)
                 if not current or current.get("client") is not client:
                     return
+                current["qr_hint"] = await fetch_telegram_2fa_hint(client)
                 current["qr_state"] = "password"
                 return
     except asyncio.CancelledError:
@@ -10912,6 +11058,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
         async with get_webapp_auth_lock(uid):
             webapp_clear_jobs.pop(uid, None)
+            webapp_qr_results.pop(uid, None)
             await cleanup_webapp_auth_session(uid)
             temp_dir = f"/tmp/wa_td_{uid}_{int(time.time())}"
             os.makedirs(temp_dir, exist_ok=True)
@@ -11164,7 +11311,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 session_data["authorized"] = True
                 return await complete_webapp_login_response(uid, uname, session_data)
             except SessionPasswordNeededError:
-                return web.json_response({"stage": "password", "hint": None})
+                hint = await fetch_telegram_2fa_hint(client)
+                return web.json_response({"stage": "password", "hint": hint})
             except PhoneCodeInvalidError:
                 logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeInvalidError")
                 return web.json_response({"error": "Неверный код подтверждения."}, status=400)
@@ -11198,6 +11346,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
         async with get_webapp_auth_lock(uid):
             webapp_clear_jobs.pop(uid, None)
+            webapp_qr_results.pop(uid, None)
             await cleanup_webapp_auth_session(uid)
             temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
             os.makedirs(temp_dir, exist_ok=True)
@@ -11230,6 +11379,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "qr_state": "waiting",
                     "qr_result": None,
                     "qr_error": None,
+                    "qr_hint": None,
                 }
                 webapp_auth_sessions[uid]["qr_task"] = asyncio.create_task(
                     webapp_qr_waiter(uid, uname, max_attempts=5)
@@ -11285,6 +11435,21 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                         "clear_job": job,
                     }
                 )
+            _prune_webapp_qr_results()
+            cached_qr = webapp_qr_results.get(uid)
+            if cached_qr:
+                return web.json_response(
+                    {
+                        "state": cached_qr.get("state", "done"),
+                        "qr_image": None,
+                        "attempt": int(cached_qr.get("attempt", 1)),
+                        "max_attempts": int(cached_qr.get("max_attempts", 5)),
+                        "error": cached_qr.get("error"),
+                        "result": cached_qr.get("result"),
+                        "hint": None,
+                        "clear_job": None,
+                    }
+                )
             return web.json_response(
                 {
                     "state": "expired",
@@ -11302,6 +11467,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "max_attempts": int(session_data.get("qr_max_attempts", 5)),
                 "error": session_data.get("qr_error"),
                 "result": session_data.get("qr_result"),
+                "hint": session_data.get("qr_hint"),
                 "clear_job": job if session_data.get("qr_state") == "cleaning" else None,
             }
         )
@@ -11310,6 +11476,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         webapp_clear_jobs.pop(uid, None)
+        webapp_qr_results.pop(uid, None)
         await cleanup_webapp_auth_session(uid)
         return web.json_response({"ok": True})
 
@@ -11521,18 +11688,40 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         direction = str(body.get("direction") or "tdata_to_session")
         raw_indices = body.get("indices") or []
 
-        job = webapp_convert_jobs.pop(job_id, None)
+        job = webapp_convert_jobs.get(job_id)
         if not job or int(job.get("user_id", 0)) != uid:
             return web.json_response({"error": "Задача конвертации TData не найдена или истекла."}, status=404)
 
-        work_dir = job["temp_dir"]
         accounts = job["accounts"]
-        valid_indices = [
-            int(i) for i in raw_indices if isinstance(i, int) and 0 <= int(i) < len(accounts)
-        ]
+        if not isinstance(raw_indices, list):
+            return web.json_response({"error": "Некорректный список выбранных аккаунтов."}, status=400)
+        valid_indices = list(
+            dict.fromkeys(
+                int(i)
+                for i in raw_indices
+                if isinstance(i, int) and not isinstance(i, bool) and 0 <= int(i) < len(accounts)
+            )
+        )
         if not valid_indices:
-            shutil.rmtree(work_dir, ignore_errors=True)
             return web.json_response({"error": "Не выбраны аккаунты для конвертации."}, status=400)
+
+        acc_status, acc_record = get_user_access_status(uid, uname)
+        if acc_status == "active" and acc_record is not None and not has_active_subscription(acc_record):
+            q_rem = int(acc_record.get("quota_remaining") or 0)
+            if len(valid_indices) > q_rem:
+                return web.json_response(
+                    {
+                        "error": (
+                            f"Недостаточно конвертаций! Осталось: {q_rem}, выбрано: {len(valid_indices)}."
+                        )
+                    },
+                    status=400,
+                )
+
+        job = webapp_convert_jobs.pop(job_id, None)
+        if not job:
+            return web.json_response({"error": "Задача конвертации уже выполняется или завершена."}, status=409)
+        work_dir = job["temp_dir"]
 
         out_dir = os.path.join(work_dir, "output")
         os.makedirs(out_dir, exist_ok=True)
@@ -11921,7 +12110,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         all_tickets = list(reversed(tickets_db.get("tickets", [])))
         open_t = sum(1 for t in all_tickets if t.get("status") == "open")
         closed_t = len(all_tickets) - open_t
-        all_reports = list(reversed(error_reports_db.get("reports", [])))
+        all_reports = [
+            {
+                **r,
+                "proxy_summary": (r.get("proxy_summary") or "").strip() or "Прямое подключение",
+            }
+            for r in reversed(error_reports_db.get("reports", []))
+            if isinstance(r, dict)
+        ]
         open_rep = sum(1 for r in all_reports if r.get("status") == "open")
         return web.json_response(
             {
@@ -12006,17 +12202,18 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         rgb_secondary = body.get("clear_rgb_secondary")
         if rgb_secondary is not None and (not isinstance(rgb_secondary, list) or len(rgb_secondary) != 3):
             return web.json_response({"error": "Укажите второй цвет [R, G, B] от 0 до 255."}, status=400)
-        mode = str(body.get("clear_rgb_mode") or "custom").strip().lower()
+        mode = str(body.get("clear_rgb_mode") or "gradient").strip().lower()
         if mode not in ("custom", "gradient", "rainbow"):
-            mode = "custom"
+            mode = "gradient"
         ui_settings_db.update(
             normalize_ui_settings(
                 {
+                    "theme": CRIMSON_THEME_ID,
                     "clear_rgb": rgb,
                     "clear_rgb_secondary": (
                         rgb_secondary
                         if rgb_secondary is not None
-                        else ui_settings_db.get("clear_rgb_secondary", [168, 85, 247])
+                        else ui_settings_db.get("clear_rgb_secondary", list(DEFAULT_CLEAR_RGB_SECONDARY))
                     ),
                     "clear_rgb_mode": mode,
                     "updated_at": time.time(),
@@ -12049,10 +12246,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     async def handle_admin_db_download(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
         zip_path, _l_cnt, _t_cnt, _p_cnt = create_database_zip()
-        with open(zip_path, "rb") as f:
-            payload = f.read()
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
+        try:
+            with open(zip_path, "rb") as f:
+                payload = f.read()
+        finally:
+            if zip_path and os.path.exists(zip_path):
+                os.remove(zip_path)
         return web.Response(
             body=payload,
             content_type="application/zip",
@@ -12078,13 +12277,18 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                             f.write(chunk)
             if not got:
                 return web.json_response({"error": "ZIP-файл не получен."}, status=400)
-            l_cnt, t_cnt, p_cnt = restore_database_from_zip(tmp_zip)
+            l_cnt, active_cnt, expired_cnt = restore_database_from_zip(tmp_zip)
+            t_cnt = len(tickets_db.get("tickets", []))
+            p_cnt = len(user_proxies_db) + len(public_proxies_db)
             return web.json_response(
                 {
                     "ok": True,
                     "licenses_count": l_cnt,
+                    "active_licenses_count": active_cnt,
+                    "expired_licenses_count": expired_cnt,
                     "tickets_count": t_cnt,
                     "proxies_count": p_cnt,
+                    "ui_settings": serialize_ui_settings(),
                 }
             )
         except Exception as e:
@@ -12191,8 +12395,20 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     async def handle_spa_fallback(request: web.Request) -> web.Response:
         if request.path.startswith("/api/"):
             return web.json_response({"error": "Маршрут API не найден."}, status=404)
+        rel_path = request.path.lstrip("/")
+        if rel_path and rel_path != "index.html" and os.path.isdir(WEBAPP_DIST_DIR):
+            dist_real = os.path.realpath(WEBAPP_DIST_DIR)
+            candidate = os.path.realpath(os.path.join(dist_real, rel_path))
+            try:
+                if (
+                    os.path.commonpath([dist_real, candidate]) == dist_real
+                    and os.path.isfile(candidate)
+                ):
+                    return web.FileResponse(candidate)
+            except ValueError:
+                pass
         index_path = os.path.join(WEBAPP_DIST_DIR, "index.html")
-        if os.path.exists(index_path):
+        if os.path.isfile(index_path):
             return web.FileResponse(
                 index_path,
                 headers={
@@ -12422,11 +12638,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         await require_webapp_user(request, require_active=False, require_owner=True)
         body = await read_json_body(request)
         pid = str(body.get("id") or "").strip()
-        pub = find_public_proxy(pid)
-        if not pub:
+        if not delete_public_proxy_by_id(pid):
             return web.json_response({"error": "Публичный прокси не найден."}, status=404)
-        public_proxies_db[:] = [p for p in public_proxies_db if str(p.get("id")) != pid]
-        save_public_proxies_db()
         return web.json_response({"ok": True, "public_proxies": serialize_public_proxies_for_admin()})
 
     async def handle_admin_public_proxies_delete_all(request: web.Request) -> web.Response:
@@ -12670,7 +12883,7 @@ async def main():
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
-                    text="Mini App",
+                    text="Crimson Studio",
                     web_app=WebAppInfo(url=webapp_url),
                 )
             )
