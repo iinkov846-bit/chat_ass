@@ -81,11 +81,52 @@ interface AccessSummary {
   clear_expires_at?: number | null;
 }
 
+type RgbMode = 'custom' | 'gradient' | 'rainbow';
+type TwoFaActionMode = 'none' | 'set' | 'disable';
+
 interface UiSettings {
   clear_rgb: [number, number, number];
+  clear_rgb_secondary?: [number, number, number];
   clear_hex: string;
-  clear_rgb_mode: 'custom' | 'rainbow';
+  clear_hex_secondary?: string;
+  clear_rgb_mode: RgbMode;
   updated_at?: number | null;
+}
+
+interface Saved2faPassword {
+  id: string;
+  password: string;
+  label: string;
+  created_at: number;
+  last_used_at: number;
+}
+
+interface UserAutosettings {
+  two_fa_mode: TwoFaActionMode;
+  two_fa_hint: string;
+  privacy_nobody: boolean;
+  selected_set_password_id?: string | null;
+  selected_disable_password_id?: string | null;
+  saved_2fa_passwords: Saved2faPassword[];
+  updated_at?: number | null;
+}
+
+interface AutosetupPayload {
+  two_fa_mode: TwoFaActionMode;
+  two_fa_password: string;
+  two_fa_hint: string;
+  privacy_nobody: boolean;
+}
+
+interface AutosetupSummary {
+  two_fa_action: TwoFaActionMode;
+  two_fa_ok: boolean | null;
+  two_fa_detail: string;
+  privacy_enabled: boolean;
+  privacy_ok: boolean | null;
+  privacy_updated: number;
+  privacy_total: number;
+  privacy_detail: string;
 }
 
 interface ClearSummary {
@@ -98,7 +139,7 @@ interface ClearSummary {
 interface ClearJobStep {
   id: string;
   label: string;
-  status: 'pending' | 'active' | 'done';
+  status: 'pending' | 'active' | 'done' | 'error';
   detail: string;
 }
 
@@ -106,11 +147,14 @@ interface ClearJobState {
   job_id: string;
   user_id: number;
   is_qr: boolean;
+  mode?: 'clear' | 'autosetup' | 'clear_and_autosetup';
   status: 'running' | 'done' | 'error';
   percent: number;
   current_step: string;
   steps: ClearJobStep[];
   summary: ClearSummary;
+  autosetup_summary?: AutosetupSummary;
+  clear_denied_message?: string | null;
   result?: AuthDonePayload | null;
   error?: string | null;
 }
@@ -178,6 +222,7 @@ interface BootstrapResponse {
   access: AccessSummary;
   proxy: ProxySummary;
   ui_settings?: UiSettings;
+  autosettings?: UserAutosettings;
   announcements?: AnnouncementItem[];
   admin_contact: string;
   open_ticket_id: number | null;
@@ -209,6 +254,7 @@ interface AuthDonePayload {
   access: AccessSummary;
   notice: string | null;
   clear_summary?: ClearSummary | null;
+  autosetup_summary?: AutosetupSummary | null;
   clear_denied_message?: string | null;
 }
 
@@ -917,6 +963,8 @@ const FORMAT_OPTIONS: {
 const SessionStudioTab: React.FC<{
   access: AccessSummary;
   uiSettings: UiSettings;
+  autosettings: UserAutosettings;
+  onAutosettingsUpdate: (next: UserAutosettings) => void;
   proxy: ProxySummary;
   onProxyUpdate: (proxy: ProxySummary) => void;
   onOpenProxyTab: () => void;
@@ -927,6 +975,8 @@ const SessionStudioTab: React.FC<{
 }> = ({
   access,
   uiSettings,
+  autosettings,
+  onAutosettingsUpdate,
   proxy,
   onProxyUpdate,
   onOpenProxyTab,
@@ -939,6 +989,17 @@ const SessionStudioTab: React.FC<{
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
   const [clearAccount, setClearAccount] = useState(false);
   const profile: ApiProfile = 'desktop';
+
+  const [twoFaMode, setTwoFaMode] = useState<TwoFaActionMode>(autosettings.two_fa_mode ?? 'none');
+  const [twoFaSetPassword, setTwoFaSetPassword] = useState('');
+  const [twoFaDisablePassword, setTwoFaDisablePassword] = useState('');
+  const [twoFaHint, setTwoFaHint] = useState(autosettings.two_fa_hint ?? '');
+  const [privacyNobody, setPrivacyNobody] = useState(Boolean(autosettings.privacy_nobody));
+  const [showSetPwd, setShowSetPwd] = useState(false);
+  const [showDisablePwd, setShowDisablePwd] = useState(false);
+  const [savingAutoPwd, setSavingAutoPwd] = useState(false);
+  const [modalRgbOverride, setModalRgbOverride] = useState<RgbMode | null>(null);
+  const lastAutoSyncRef = useRef<number | null | undefined>(undefined);
 
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
@@ -979,7 +1040,162 @@ const SessionStudioTab: React.FC<{
 
   const inTelegram = isInsideTelegram();
   const hasClearAccess = Boolean(access.is_owner || access.clear_access);
-  const isRainbow = uiSettings.clear_rgb_mode === 'rainbow';
+  const activeRgbMode: RgbMode = modalRgbOverride ?? uiSettings.clear_rgb_mode ?? 'custom';
+  const isRainbow = activeRgbMode === 'rainbow';
+  const isGradient = activeRgbMode === 'gradient';
+
+  useEffect(() => {
+    if (lastAutoSyncRef.current === autosettings.updated_at && lastAutoSyncRef.current !== undefined) {
+      return;
+    }
+    lastAutoSyncRef.current = autosettings.updated_at ?? null;
+    setTwoFaMode(autosettings.two_fa_mode ?? 'none');
+    setTwoFaHint(autosettings.two_fa_hint ?? '');
+    setPrivacyNobody(Boolean(autosettings.privacy_nobody));
+    const savedList = autosettings.saved_2fa_passwords ?? [];
+    if (autosettings.selected_set_password_id) {
+      const foundSet = savedList.find((p) => p.id === autosettings.selected_set_password_id);
+      if (foundSet) setTwoFaSetPassword(foundSet.password);
+    }
+    if (autosettings.selected_disable_password_id) {
+      const foundDis = savedList.find((p) => p.id === autosettings.selected_disable_password_id);
+      if (foundDis) setTwoFaDisablePassword(foundDis.password);
+    }
+  }, [autosettings]);
+
+  const buildAutosetupPayload = useCallback((): AutosetupPayload => {
+    if (!hasClearAccess) {
+      return {
+        two_fa_mode: 'none',
+        two_fa_password: '',
+        two_fa_hint: '',
+        privacy_nobody: false,
+      };
+    }
+    const pwd =
+      twoFaMode === 'set'
+        ? twoFaSetPassword
+        : twoFaMode === 'disable'
+          ? twoFaDisablePassword
+          : '';
+    return {
+      two_fa_mode: twoFaMode,
+      two_fa_password: pwd,
+      two_fa_hint: twoFaHint.trim(),
+      privacy_nobody: privacyNobody,
+    };
+  }, [hasClearAccess, twoFaMode, twoFaSetPassword, twoFaDisablePassword, twoFaHint, privacyNobody]);
+
+  const persistAutosettingsPatch = useCallback(
+    async (patch: Record<string, unknown>) => {
+      if (!inTelegram || !hasClearAccess) return;
+      try {
+        const res = await apiFetch<{ ok: boolean; autosettings: UserAutosettings }>(
+          '/api/webapp/autosettings/save',
+          {
+            method: 'POST',
+            body: JSON.stringify(patch),
+          }
+        );
+        if (res.autosettings) {
+          lastAutoSyncRef.current = res.autosettings.updated_at ?? null;
+          onAutosettingsUpdate(res.autosettings);
+        }
+      } catch {
+        // Ignore silent auto-save errors; user still submits with login request
+      }
+    },
+    [inTelegram, hasClearAccess, onAutosettingsUpdate]
+  );
+
+  const handleChangeTwoFaMode = (nextMode: TwoFaActionMode) => {
+    if (!hasClearAccess) return;
+    hapticImpact('light');
+    setTwoFaMode(nextMode);
+    void persistAutosettingsPatch({ two_fa_mode: nextMode });
+  };
+
+  const handleTogglePrivacyNobody = () => {
+    if (!hasClearAccess) return;
+    hapticImpact('light');
+    setPrivacyNobody((prev) => {
+      const next = !prev;
+      void persistAutosettingsPatch({ privacy_nobody: next });
+      return next;
+    });
+  };
+
+  const handleSaveAutoPassword = async (targetMode: 'set' | 'disable') => {
+    if (!hasClearAccess) {
+      onError('Автонастройка входа доступна только с дополнительной подпиской.');
+      return;
+    }
+    const pwdVal = (targetMode === 'set' ? twoFaSetPassword : twoFaDisablePassword).trim();
+    if (!pwdVal) {
+      onError('Введите пароль 2FA, чтобы сохранить его в базу данных.');
+      return;
+    }
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота для сохранения пароля.');
+      return;
+    }
+    setSavingAutoPwd(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; autosettings: UserAutosettings }>(
+        '/api/webapp/autosettings/passwords/save',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            password: pwdVal,
+            target_mode: targetMode,
+          }),
+        }
+      );
+      if (res.autosettings) {
+        lastAutoSyncRef.current = res.autosettings.updated_at ?? null;
+        onAutosettingsUpdate(res.autosettings);
+      }
+      hapticNotify('success');
+      onNotice('Пароль 2FA сохранён в вашей базе данных.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось сохранить пароль 2FA.');
+    } finally {
+      setSavingAutoPwd(false);
+    }
+  };
+
+  const handleSelectSavedPassword = (entry: Saved2faPassword, targetMode: 'set' | 'disable') => {
+    if (!hasClearAccess) return;
+    hapticImpact('light');
+    if (targetMode === 'set') {
+      setTwoFaSetPassword(entry.password);
+      void persistAutosettingsPatch({ two_fa_mode: 'set', selected_set_password_id: entry.id });
+    } else {
+      setTwoFaDisablePassword(entry.password);
+      void persistAutosettingsPatch({ two_fa_mode: 'disable', selected_disable_password_id: entry.id });
+    }
+  };
+
+  const handleDeleteSavedPassword = async (pwdId: string) => {
+    if (!inTelegram || !hasClearAccess) return;
+    try {
+      const res = await apiFetch<{ ok: boolean; autosettings: UserAutosettings }>(
+        '/api/webapp/autosettings/passwords/delete',
+        {
+          method: 'POST',
+          body: JSON.stringify({ id: pwdId }),
+        }
+      );
+      if (res.autosettings) {
+        lastAutoSyncRef.current = res.autosettings.updated_at ?? null;
+        onAutosettingsUpdate(res.autosettings);
+      }
+      hapticImpact('light');
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Не удалось удалить пароль.');
+    }
+  };
 
   const completeDoneFlow = useCallback(
     (res: AuthDonePayload) => {
@@ -999,6 +1215,17 @@ const SessionStudioTab: React.FC<{
     },
     [onAccessUpdate, onCleaningStateChange, onError, onNotice]
   );
+
+  const handleConfirmJobModalOk = () => {
+    hapticImpact('medium');
+    if (clearJob?.status === 'done' && clearJob.result) {
+      completeDoneFlow(clearJob.result);
+      return;
+    }
+    setClearJob(null);
+    onCleaningStateChange(null);
+    setStage('setup');
+  };
 
   useEffect(() => {
     return () => {
@@ -1024,7 +1251,14 @@ const SessionStudioTab: React.FC<{
           onCleaningStateChange(res.clear_job);
           setStage('cleaning');
         } else if (res.state === 'done' && res.result) {
-          completeDoneFlow(res.result);
+          if (res.clear_job) {
+            setClearJob(res.clear_job);
+            onCleaningStateChange(res.clear_job);
+            setStage('cleaning');
+            hapticNotify('success');
+          } else {
+            completeDoneFlow(res.result);
+          }
         } else if (res.state === 'error' && res.error) {
           onError(res.error);
         }
@@ -1043,6 +1277,7 @@ const SessionStudioTab: React.FC<{
 
   useEffect(() => {
     if (stage !== 'cleaning') return;
+    if (clearJob?.status === 'done' || clearJob?.status === 'error') return;
     let active = true;
     const pollClear = async () => {
       try {
@@ -1051,21 +1286,18 @@ const SessionStudioTab: React.FC<{
         setClearJob(job);
         onCleaningStateChange(job);
 
-        if (job.status === 'done' && job.result) {
-          completeDoneFlow(job.result);
+        if (job.status === 'done') {
+          hapticNotify('success');
         } else if (job.status === 'error') {
-          setClearJob(null);
-          onCleaningStateChange(null);
-          setStage('setup');
           hapticNotify('error');
-          onError(job.error || 'Ошибка очистки аккаунта.');
+          onError(job.error || 'Ошибка обработки аккаунта.');
         }
       } catch (err) {
         if (!active) return;
         setClearJob(null);
         onCleaningStateChange(null);
         setStage('setup');
-        onError(err instanceof Error ? err.message : 'Не удалось получить статус очистки.');
+        onError(err instanceof Error ? err.message : 'Не удалось получить статус обработки.');
       }
     };
 
@@ -1074,7 +1306,7 @@ const SessionStudioTab: React.FC<{
       active = false;
       window.clearInterval(timer);
     };
-  }, [stage, completeDoneFlow, onCleaningStateChange, onError]);
+  }, [stage, clearJob?.status, onCleaningStateChange, onError]);
 
   const resetFlow = async (cancelServer = true) => {
     if (cancelServer && inTelegram) {
@@ -1142,6 +1374,11 @@ const SessionStudioTab: React.FC<{
       onError('Введите номер телефона в международном формате.');
       return;
     }
+    const autosetupPayload = buildAutosetupPayload();
+    if (hasClearAccess && autosetupPayload.two_fa_mode === 'set' && !autosetupPayload.two_fa_password.trim()) {
+      onError('Укажите пароль для установки 2FA в разделе «Автонастройка входа».');
+      return;
+    }
 
     setBusy(true);
     setSetupFailed(false);
@@ -1156,6 +1393,7 @@ const SessionStudioTab: React.FC<{
           format,
           profile,
           clear_account: clearAccount,
+          autosetup: autosetupPayload,
           supports_proxy_check: true,
           ...(proxyAction ? { proxy_action: proxyAction } : {}),
         }),
@@ -1252,7 +1490,11 @@ const SessionStudioTab: React.FC<{
     try {
       const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/sign-in', {
         method: 'POST',
-        body: JSON.stringify({ code: code.trim(), clear_account: clearAccount }),
+        body: JSON.stringify({
+          code: code.trim(),
+          clear_account: clearAccount,
+          autosetup: buildAutosetupPayload(),
+        }),
       });
 
       if (res.stage === 'password') {
@@ -1286,7 +1528,11 @@ const SessionStudioTab: React.FC<{
     try {
       const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/sign-in', {
         method: 'POST',
-        body: JSON.stringify({ password, clear_account: clearAccount }),
+        body: JSON.stringify({
+          password,
+          clear_account: clearAccount,
+          autosetup: buildAutosetupPayload(),
+        }),
       });
 
       if (res.stage === 'cleaning' && res.clear_job) {
@@ -1310,12 +1556,21 @@ const SessionStudioTab: React.FC<{
       onError('Откройте Mini App через Telegram-бота, чтобы создать QR-сессию.');
       return;
     }
+    const autosetupPayload = buildAutosetupPayload();
+    if (hasClearAccess && autosetupPayload.two_fa_mode === 'set' && !autosetupPayload.two_fa_password.trim()) {
+      onError('Укажите пароль для установки 2FA в разделе «Автонастройка входа».');
+      return;
+    }
 
     setBusy(true);
     try {
       const res = await apiFetch<QrStatusResponse>('/api/webapp/auth/qr/start', {
         method: 'POST',
-        body: JSON.stringify({ format, clear_account: clearAccount }),
+        body: JSON.stringify({
+          format,
+          clear_account: clearAccount,
+          autosetup: autosetupPayload,
+        }),
       });
       setQrState(res);
       setStage('qr');
@@ -1564,7 +1819,7 @@ const SessionStudioTab: React.FC<{
               </div>
             )}
 
-            <div className="space-y-2 border-t border-white/[0.08] pt-3">
+            <div className="space-y-3 border-t border-white/[0.08] pt-3">
               <button
                 type="button"
                 onClick={() => {
@@ -1587,7 +1842,7 @@ const SessionStudioTab: React.FC<{
                       <span>Очистить аккаунт</span>
                     </div>
                     <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                      Удалит все чаты, контакты и чёрный список строго до создания TData / .session
+                      Удалит все чаты, контакты и чёрный список строго до автонастройки и создания файлов
                     </div>
                   </div>
                 </div>
@@ -1607,6 +1862,265 @@ const SessionStudioTab: React.FC<{
                   У вас нет дополнительной подписки на очистку аккаунта. Будет выполнено только разрешённое создание файлов.
                 </div>
               ) : null}
+
+              {/* Автонастройка входа */}
+              <div className="liquid-tile rounded-xl p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Shield className="h-4 w-4 text-sky-400 shrink-0" />
+                    <span className="text-xs sm:text-sm font-semibold text-white">Автонастройка входа</span>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {hasClearAccess ? (
+                      <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                        {twoFaMode === 'none' && !privacyNobody
+                          ? 'Отключена'
+                          : [
+                              twoFaMode === 'set' ? 'Установить 2FA' : twoFaMode === 'disable' ? 'Отключить 2FA' : '',
+                              privacyNobody ? 'Приватность: Никто' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                      </span>
+                    ) : null}
+                    <span
+                      className={`shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-md ${
+                        hasClearAccess
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-200 border border-amber-500/30'
+                      }`}
+                    >
+                      {hasClearAccess ? 'Доступ активен' : 'Доп. подписка'}
+                    </span>
+                  </div>
+                </div>
+
+                {!hasClearAccess ? (
+                  <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 flex items-start gap-2 leading-relaxed">
+                    <Lock className="h-4 w-4 text-amber-300 shrink-0 mt-0.5" />
+                    <span>
+                      Автонастройка 2FA и скрытие всей конфиденциальности на «Никто» доступны только по дополнительной подписке на очистку аккаунта.
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5 bg-black/45 p-1 rounded-xl border border-white/[0.08]">
+                      {(
+                        [
+                          { id: 'none', label: 'Не менять' },
+                          { id: 'set', label: 'Установить 2FA' },
+                          { id: 'disable', label: 'Отключить 2FA' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleChangeTwoFaMode(opt.id)}
+                          className={`rounded-lg py-2 px-2 text-[11px] sm:text-xs font-medium transition text-center ${
+                            twoFaMode === opt.id
+                              ? 'bg-white/14 text-white shadow-inner border border-white/15'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {twoFaMode === 'set' ? (
+                      <div className="space-y-2.5 rounded-xl bg-black/30 p-3 border border-white/[0.07]">
+                        <div className="text-[11px] text-slate-300 leading-snug">
+                          После входа пароль 2FA установится автоматически и запишется в вашу базу данных.
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={showSetPwd ? 'text' : 'password'}
+                              placeholder="Новый пароль 2FA..."
+                              value={twoFaSetPassword}
+                              onChange={(e) => setTwoFaSetPassword(e.target.value)}
+                              className="liquid-input w-full rounded-xl pl-3 pr-9 py-2.5 text-xs font-mono min-h-[40px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowSetPwd((p) => !p)}
+                              aria-label="Показать или скрыть пароль"
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                            >
+                              {showSetPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={savingAutoPwd || !twoFaSetPassword.trim()}
+                            onClick={() => handleSaveAutoPassword('set')}
+                            className="liquid-btn-ghost rounded-xl px-3 py-2 text-[11px] whitespace-nowrap min-h-[40px]"
+                          >
+                            {savingAutoPwd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Сохранить'}
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Подсказка для пароля (необязательно)"
+                          value={twoFaHint}
+                          onChange={(e) => setTwoFaHint(e.target.value)}
+                          onBlur={() => void persistAutosettingsPatch({ two_fa_hint: twoFaHint.trim() })}
+                          className="liquid-input w-full rounded-xl px-3 py-2 text-xs min-h-[38px]"
+                        />
+                        {autosettings.saved_2fa_passwords.length > 0 ? (
+                          <div className="space-y-1.5 pt-1">
+                            <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                              Заданные пароли (ваша БД)
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {autosettings.saved_2fa_passwords.map((entry) => {
+                                const active = twoFaSetPassword === entry.password;
+                                return (
+                                  <div
+                                    key={entry.id}
+                                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono ${
+                                      active
+                                        ? 'bg-sky-500/20 border-sky-400/50 text-white'
+                                        : 'bg-white/[0.04] border-white/10 text-slate-300'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSelectSavedPassword(entry, 'set')}
+                                      className="hover:text-white inline-flex items-center gap-1"
+                                    >
+                                      <KeyRound className="h-3 w-3 text-sky-400" />
+                                      <span>{entry.password}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteSavedPassword(entry.id)}
+                                      aria-label="Удалить сохранённый пароль"
+                                      className="text-slate-400 hover:text-rose-400 ml-0.5"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {twoFaMode === 'disable' ? (
+                      <div className="space-y-2.5 rounded-xl bg-black/30 p-3 border border-white/[0.07]">
+                        <div className="text-[11px] text-slate-300 leading-snug">
+                          Введите текущий пароль 2FA или выберите из заданных (сохранённых в вашей БД) для авто-отключения.
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type={showDisablePwd ? 'text' : 'password'}
+                              placeholder="Пароль для отключения 2FA..."
+                              value={twoFaDisablePassword}
+                              onChange={(e) => setTwoFaDisablePassword(e.target.value)}
+                              className="liquid-input w-full rounded-xl pl-3 pr-9 py-2.5 text-xs font-mono min-h-[40px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowDisablePwd((p) => !p)}
+                              aria-label="Показать или скрыть пароль"
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                            >
+                              {showDisablePwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={savingAutoPwd || !twoFaDisablePassword.trim()}
+                            onClick={() => handleSaveAutoPassword('disable')}
+                            className="liquid-btn-ghost rounded-xl px-3 py-2 text-[11px] whitespace-nowrap min-h-[40px]"
+                          >
+                            {savingAutoPwd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Сохранить'}
+                          </button>
+                        </div>
+                        {autosettings.saved_2fa_passwords.length > 0 ? (
+                          <div className="space-y-1.5 pt-1">
+                            <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                              Заданные пароли (выберите для отключения)
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {autosettings.saved_2fa_passwords.map((entry) => {
+                                const active = twoFaDisablePassword === entry.password;
+                                return (
+                                  <div
+                                    key={entry.id}
+                                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono ${
+                                      active
+                                        ? 'bg-emerald-500/20 border-emerald-400/50 text-white'
+                                        : 'bg-white/[0.04] border-white/10 text-slate-300'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSelectSavedPassword(entry, 'disable')}
+                                      className="hover:text-white inline-flex items-center gap-1"
+                                    >
+                                      <Lock className="h-3 w-3 text-emerald-400" />
+                                      <span>{entry.password}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteSavedPassword(entry.id)}
+                                      aria-label="Удалить сохранённый пароль"
+                                      className="text-slate-400 hover:text-rose-400 ml-0.5"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-400">
+                            Сохранённых паролей пока нет — при пустом поле будет использован пароль, введённый при входе.
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      onClick={handleTogglePrivacyNobody}
+                      className={`w-full rounded-xl p-3 text-left flex items-start justify-between gap-2.5 transition border ${
+                        privacyNobody
+                          ? 'bg-sky-500/12 border-sky-400/40'
+                          : 'bg-black/30 border-white/[0.08] hover:border-white/15'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {privacyNobody ? (
+                          <CheckSquare className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <Square className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-white">
+                            В конфиденциальности: всё на «Никто»
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                            Скроет онлайн, телефон, фото профиля, пересылку, звонки, приглашения, голосовые и «О себе»
+                          </div>
+                        </div>
+                      </div>
+                    </button>
+
+                    {clearAccount && (twoFaMode !== 'none' || privacyNobody) ? (
+                      <div className="rounded-lg px-2.5 py-1.5 text-[11px] font-mono bg-sky-500/10 border border-sky-500/25 text-sky-200">
+                        Порядок: 1) Очистка чатов → 2) Автонастройка → 3) Файлы аккаунта
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
             </div>
 
             {!(proxy.configured && proxy.enabled) ? (
@@ -1949,100 +2463,252 @@ const SessionStudioTab: React.FC<{
       ) : null}
 
       {stage === 'cleaning' && clearJob ? (
-        <div className="liquid-glass rounded-2xl p-5 sm:p-6 max-w-xl mx-auto space-y-5 relative overflow-hidden">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-4 min-w-0">
-              <div
-                className={`h-16 w-16 rounded-2xl rgb-shimmer-orb flex flex-col items-center justify-center shrink-0 ${
-                  isRainbow ? 'rgb-shimmer-orb-rainbow' : ''
-                }`}
-              >
-                <Eraser className="h-6 w-6 text-white drop-shadow" />
-                <span className="font-mono text-[11px] font-bold text-white tabular-nums mt-0.5">
-                  {clearJob.percent}%
-                </span>
-              </div>
-              <div className="min-w-0">
-                <h3 className="font-display text-base sm:text-lg font-semibold text-white">
-                  Очистка аккаунта перед экспортом
-                </h3>
-                <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
-                  Сначала удаляются все чаты, контакты и чёрный список — файлы будут собраны сразу после этого.
-                </p>
-              </div>
-            </div>
-            <div className="text-right shrink-0">
-              <div className="font-display text-2xl font-bold text-white font-mono tabular-nums">
-                {clearJob.percent}%
-              </div>
-              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Прогресс</div>
-            </div>
-          </div>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
+          <div
+            className={`absolute inset-0 pointer-events-none ${
+              isRainbow
+                ? 'rgb-shimmer-backdrop rgb-shimmer-rainbow'
+                : isGradient
+                  ? 'rgb-shimmer-gradient'
+                  : 'rgb-shimmer-backdrop'
+            }`}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            className={`relative z-10 w-full max-w-lg max-h-[90vh] overflow-y-auto liquid-glass rounded-3xl p-5 sm:p-6 space-y-5 rgb-modal-card ${
+              isRainbow
+                ? 'rgb-modal-card-rainbow'
+                : isGradient
+                  ? 'rgb-modal-card-gradient'
+                  : ''
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-mono uppercase tracking-[0.1em] text-slate-300 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/10">
+                {clearJob.status === 'done'
+                  ? 'Задание завершено'
+                  : clearJob.status === 'error'
+                    ? 'Завершено с ошибкой'
+                    : clearJob.mode === 'clear_and_autosetup'
+                      ? 'Очистка + Автонастройка'
+                      : clearJob.mode === 'autosetup'
+                        ? 'Автонастройка аккаунта'
+                        : 'Очистка аккаунта'}
+              </span>
 
-          <div className="h-2.5 w-full rounded-full bg-black/60 border border-white/[0.08] overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-500 ${
-                isRainbow ? 'rgb-shimmer-bar-rainbow' : 'rgb-shimmer-bar'
-              }`}
-              style={{ width: `${Math.max(4, Math.min(100, clearJob.percent))}%` }}
-            />
-          </div>
+              <div className="inline-flex items-center gap-1 rounded-lg bg-black/50 p-1 border border-white/10">
+                {(
+                  [
+                    { id: 'custom', label: '1 цвет' },
+                    { id: 'gradient', label: '2 RGB' },
+                    { id: 'rainbow', label: 'Спектр' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setModalRgbOverride(m.id)}
+                    className={`rounded-md px-2 py-0.5 text-[10px] font-mono transition ${
+                      activeRgbMode === m.id ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-          <div className="grid grid-cols-3 gap-2 text-center font-mono">
-            <div className="liquid-tile rounded-xl p-2.5">
-              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Чаты</div>
-              <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
-                {clearJob.summary.chats_deleted}/{clearJob.summary.chats_total}
-              </div>
-            </div>
-            <div className="liquid-tile rounded-xl p-2.5">
-              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Контакты</div>
-              <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
-                {clearJob.summary.contacts_deleted}
-              </div>
-            </div>
-            <div className="liquid-tile rounded-xl p-2.5">
-              <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Чёрный список</div>
-              <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
-                {clearJob.summary.unblocked}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            {clearJob.steps.map((st) => {
-              const isDone = st.status === 'done';
-              const isActive = st.status === 'active';
-              return (
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-4 min-w-0">
                 <div
-                  key={st.id}
-                  className={`rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-3 ${
-                    isActive ? 'liquid-tile-active' : 'liquid-tile'
+                  className={`h-16 w-16 rounded-2xl rgb-shimmer-orb flex flex-col items-center justify-center shrink-0 ${
+                    isRainbow
+                      ? 'rgb-shimmer-orb-rainbow'
+                      : isGradient
+                        ? 'rgb-shimmer-orb-gradient'
+                        : ''
                   }`}
                 >
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    {isDone ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
-                    ) : isActive ? (
-                      <Loader2 className="h-4 w-4 text-sky-400 animate-spin shrink-0 mt-0.5" />
-                    ) : (
-                      <div className="h-4 w-4 rounded-full border border-white/25 shrink-0 mt-0.5" />
-                    )}
-                    <div className="min-w-0">
-                      <div className={`text-xs font-medium ${isDone ? 'text-emerald-200' : 'text-white'}`}>
-                        {st.label}
-                      </div>
-                      {st.detail ? (
-                        <div className="text-[11px] font-mono text-slate-400 mt-0.5 break-words">{st.detail}</div>
-                      ) : null}
-                    </div>
-                  </div>
-                  <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400 shrink-0">
-                    {isDone ? 'Готово' : isActive ? 'В процессе' : 'Ожидание'}
+                  {clearJob.status === 'done' ? (
+                    <CheckCircle2 className="h-7 w-7 text-emerald-300 drop-shadow" />
+                  ) : clearJob.status === 'error' ? (
+                    <XCircle className="h-7 w-7 text-rose-300 drop-shadow" />
+                  ) : clearJob.mode === 'autosetup' ? (
+                    <ShieldCheck className="h-6 w-6 text-white drop-shadow" />
+                  ) : (
+                    <Eraser className="h-6 w-6 text-white drop-shadow" />
+                  )}
+                  <span className="font-mono text-[11px] font-bold text-white tabular-nums mt-0.5">
+                    {clearJob.percent}%
                   </span>
                 </div>
-              );
-            })}
+                <div className="min-w-0">
+                  <h3 className="font-display text-base sm:text-lg font-semibold text-white">
+                    {clearJob.status === 'done'
+                      ? 'Все задачи выполнены'
+                      : clearJob.status === 'error'
+                        ? 'Ошибка выполнения'
+                        : clearJob.mode === 'clear_and_autosetup'
+                          ? 'Очистка и автонастройка'
+                          : clearJob.mode === 'autosetup'
+                            ? 'Автонастройка входа'
+                            : 'Очистка аккаунта'}
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
+                    {clearJob.status === 'done'
+                      ? 'Аккаунт подготовлен и файлы успешно собраны. Нажмите «Ок», чтобы перейти к получению.'
+                      : clearJob.status === 'error'
+                        ? clearJob.error || 'Не удалось завершить обработку аккаунта.'
+                        : clearJob.mode === 'clear_and_autosetup'
+                          ? 'Сначала очищаются чаты и контакты, затем применяются 2FA и конфиденциальность, после чего создаются файлы.'
+                          : clearJob.mode === 'autosetup'
+                            ? 'Применяются выбранные параметры 2FA и конфиденциальности «Никто» перед сборкой файлов.'
+                            : 'Удаляются все чаты, контакты и чёрный список строго до создания файлов.'}
+                  </p>
+                </div>
+              </div>
+              <div className="text-right shrink-0">
+                <div className="font-display text-2xl font-bold text-white font-mono tabular-nums">
+                  {clearJob.percent}%
+                </div>
+                <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Готовность</div>
+              </div>
+            </div>
+
+            <div className="h-2.5 w-full rounded-full bg-black/60 border border-white/[0.1] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${
+                  isRainbow
+                    ? 'rgb-shimmer-bar-rainbow'
+                    : isGradient
+                      ? 'rgb-shimmer-bar-gradient'
+                      : 'rgb-shimmer-bar'
+                }`}
+                style={{ width: `${Math.max(4, Math.min(100, clearJob.percent))}%` }}
+              />
+            </div>
+
+            {clearJob.mode !== 'autosetup' ? (
+              <div className="grid grid-cols-3 gap-2 text-center font-mono">
+                <div className="liquid-tile rounded-xl p-2.5">
+                  <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Чаты</div>
+                  <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                    {clearJob.summary.chats_deleted}/{clearJob.summary.chats_total}
+                  </div>
+                </div>
+                <div className="liquid-tile rounded-xl p-2.5">
+                  <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">Контакты</div>
+                  <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                    {clearJob.summary.contacts_deleted}
+                  </div>
+                </div>
+                <div className="liquid-tile rounded-xl p-2.5">
+                  <div className="text-[10px] uppercase tracking-[0.08em] text-slate-400">ЧС</div>
+                  <div className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                    {clearJob.summary.unblocked}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {clearJob.autosetup_summary &&
+            (clearJob.autosetup_summary.two_fa_action !== 'none' || clearJob.autosetup_summary.privacy_enabled) ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                {clearJob.autosetup_summary.two_fa_action !== 'none' ? (
+                  <div className="liquid-tile rounded-xl p-2.5 space-y-0.5">
+                    <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                      Облачный пароль 2FA
+                    </div>
+                    <div
+                      className={`font-medium ${
+                        clearJob.autosetup_summary.two_fa_ok === true
+                          ? 'text-emerald-300'
+                          : clearJob.autosetup_summary.two_fa_ok === false
+                            ? 'text-amber-300'
+                            : 'text-white'
+                      }`}
+                    >
+                      {clearJob.autosetup_summary.two_fa_detail ||
+                        (clearJob.autosetup_summary.two_fa_action === 'set'
+                          ? 'Установка 2FA...'
+                          : 'Отключение 2FA...')}
+                    </div>
+                  </div>
+                ) : null}
+                {clearJob.autosetup_summary.privacy_enabled ? (
+                  <div className="liquid-tile rounded-xl p-2.5 space-y-0.5">
+                    <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                      Приватность «Никто»
+                    </div>
+                    <div
+                      className={`font-medium font-mono ${
+                        clearJob.autosetup_summary.privacy_ok === true ? 'text-emerald-300' : 'text-white'
+                      }`}
+                    >
+                      {clearJob.autosetup_summary.privacy_detail ||
+                        `${clearJob.autosetup_summary.privacy_updated}/${clearJob.autosetup_summary.privacy_total || '...'} разделов`}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="space-y-2">
+              {clearJob.steps.map((st) => {
+                const isDone = st.status === 'done';
+                const isActive = st.status === 'active';
+                const isErr = st.status === 'error';
+                return (
+                  <div
+                    key={st.id}
+                    className={`rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-3 ${
+                      isActive ? 'liquid-tile-active' : 'liquid-tile'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {isDone ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                      ) : isErr ? (
+                        <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                      ) : isActive ? (
+                        <Loader2 className="h-4 w-4 text-sky-400 animate-spin shrink-0 mt-0.5" />
+                      ) : (
+                        <div className="h-4 w-4 rounded-full border border-white/25 shrink-0 mt-0.5" />
+                      )}
+                      <div className="min-w-0">
+                        <div
+                          className={`text-xs font-medium ${
+                            isDone ? 'text-emerald-200' : isErr ? 'text-amber-200' : 'text-white'
+                          }`}
+                        >
+                          {st.label}
+                        </div>
+                        {st.detail ? (
+                          <div className="text-[11px] font-mono text-slate-400 mt-0.5 break-words">{st.detail}</div>
+                        ) : null}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400 shrink-0">
+                      {isDone ? 'Готово' : isErr ? 'Заметка' : isActive ? 'В процессе' : 'Ожидание'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {clearJob.status === 'done' || clearJob.status === 'error' ? (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={handleConfirmJobModalOk}
+                  className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[48px]"
+                >
+                  <Check className="h-4 w-4" />
+                  Ок
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -2067,6 +2733,21 @@ const SessionStudioTab: React.FC<{
                 разблокировано{' '}
                 <span className="font-mono font-semibold text-white">{doneResult.clear_summary.unblocked}</span>.
               </span>
+            </div>
+          ) : null}
+
+          {doneResult.autosetup_summary &&
+          (doneResult.autosetup_summary.two_fa_action !== 'none' || doneResult.autosetup_summary.privacy_enabled) ? (
+            <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-sky-500/12 border border-sky-500/35 text-sky-100 flex items-start gap-2.5 leading-relaxed">
+              <ShieldCheck className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                {doneResult.autosetup_summary.two_fa_detail ? (
+                  <div>{doneResult.autosetup_summary.two_fa_detail}</div>
+                ) : null}
+                {doneResult.autosetup_summary.privacy_detail ? (
+                  <div>{doneResult.autosetup_summary.privacy_detail}</div>
+                ) : null}
+              </div>
             </div>
           ) : null}
 
@@ -3066,12 +3747,12 @@ const SettingsSupportTab: React.FC<{
 
 type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'errors' | 'announcements' | 'design' | 'database';
 
-const RGB_PRESETS: { label: string; rgb: [number, number, number] }[] = [
-  { label: 'Неон Cyan', rgb: [56, 189, 248] },
-  { label: 'Фиолет', rgb: [168, 85, 247] },
-  { label: 'Изумруд', rgb: [16, 185, 129] },
-  { label: 'Рубин', rgb: [244, 63, 94] },
-  { label: 'Янтарь', rgb: [245, 158, 11] },
+const RGB_PRESETS: { label: string; rgb: [number, number, number]; rgb2: [number, number, number] }[] = [
+  { label: 'Неон Cyan → Фиолет', rgb: [56, 189, 248], rgb2: [168, 85, 247] },
+  { label: 'Фиолет → Роза', rgb: [168, 85, 247], rgb2: [244, 63, 94] },
+  { label: 'Изумруд → Циан', rgb: [16, 185, 129], rgb2: [56, 189, 248] },
+  { label: 'Рубин → Янтарь', rgb: [244, 63, 94], rgb2: [245, 158, 11] },
+  { label: 'Арктика', rgb: [125, 211, 252], rgb2: [99, 102, 241] },
 ];
 
 const AdminTab: React.FC<{
@@ -3096,7 +3777,10 @@ const AdminTab: React.FC<{
   const [licenseBusy, setLicenseBusy] = useState(false);
 
   const [rgbDraft, setRgbDraft] = useState<[number, number, number]>(uiSettings.clear_rgb);
-  const [rgbModeDraft, setRgbModeDraft] = useState<'custom' | 'rainbow'>(uiSettings.clear_rgb_mode);
+  const [rgbSecondaryDraft, setRgbSecondaryDraft] = useState<[number, number, number]>(
+    uiSettings.clear_rgb_secondary ?? [168, 85, 247]
+  );
+  const [rgbModeDraft, setRgbModeDraft] = useState<RgbMode>(uiSettings.clear_rgb_mode);
   const [rgbBusy, setRgbBusy] = useState(false);
 
   const [ticketFilter, setTicketFilter] = useState<'open' | 'closed'>('open');
@@ -3158,6 +3842,7 @@ const AdminTab: React.FC<{
       if (data.ui_settings) {
         onUiSettingsUpdate(data.ui_settings);
         setRgbDraft(data.ui_settings.clear_rgb);
+        setRgbSecondaryDraft(data.ui_settings.clear_rgb_secondary ?? [168, 85, 247]);
         setRgbModeDraft(data.ui_settings.clear_rgb_mode);
       }
     } catch (err) {
@@ -3279,14 +3964,16 @@ const AdminTab: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           clear_rgb: rgbDraft,
+          clear_rgb_secondary: rgbSecondaryDraft,
           clear_rgb_mode: rgbModeDraft,
         }),
       });
       onUiSettingsUpdate(res.ui_settings);
       setRgbDraft(res.ui_settings.clear_rgb);
+      setRgbSecondaryDraft(res.ui_settings.clear_rgb_secondary ?? rgbSecondaryDraft);
       setRgbModeDraft(res.ui_settings.clear_rgb_mode);
       hapticNotify('success');
-      onNotice('RGB-оформление очистки сохранено в локальной базе.');
+      onNotice('RGB-оформление окна очистки и автонастройки сохранено в локальной базе.');
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось сохранить RGB-настройки.');
@@ -3912,10 +4599,11 @@ const AdminTab: React.FC<{
             <div className="liquid-glass rounded-2xl p-4 space-y-3">
               <div className="text-sm font-semibold text-white flex items-center gap-2">
                 <Eraser className="h-4 w-4 text-sky-400" />
-                Доп. подписка: Очистка аккаунта
+                Доп. подписка: Очистка и автонастройка
               </div>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Эквивалентно командам бота <span className="font-mono text-slate-200">/license clear add ID</span> и{' '}
+                Открывает очистку аккаунта и автонастройку входа (2FA и конфиденциальность). Эквивалентно командам бота{' '}
+                <span className="font-mono text-slate-200">/license clear add ID</span> и{' '}
                 <span className="font-mono text-slate-200">/license clear del ID</span>.
               </p>
               <input
@@ -4877,53 +5565,89 @@ const AdminTab: React.FC<{
             <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
               <div className="flex items-center gap-2">
                 <Palette className="h-4 w-4 text-sky-400" />
-                <h3 className="font-display text-base font-semibold text-white">RGB переливание при очистке</h3>
+                <h3 className="font-display text-base font-semibold text-white">RGB-подсветка окна очистки и настройки</h3>
               </div>
-              <span className="font-mono text-xs text-slate-400">{rgbToHex(rgbDraft)}</span>
+              <span className="font-mono text-xs text-slate-400">
+                {rgbModeDraft === 'gradient'
+                  ? `${rgbToHex(rgbDraft)} → ${rgbToHex(rgbSecondaryDraft)}`
+                  : rgbModeDraft === 'rainbow'
+                    ? 'RGB-спектр'
+                    : rgbToHex(rgbDraft)}
+              </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setRgbModeDraft('custom')}
-                className={`rounded-xl py-2.5 px-3 text-xs font-medium min-h-[42px] ${
+                className={`rounded-xl py-2.5 px-2 text-xs font-medium min-h-[42px] ${
                   rgbModeDraft === 'custom' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
                 }`}
               >
-                Выбранный RGB
+                1 цвет RGB
+              </button>
+              <button
+                type="button"
+                onClick={() => setRgbModeDraft('gradient')}
+                className={`rounded-xl py-2.5 px-2 text-xs font-medium min-h-[42px] ${
+                  rgbModeDraft === 'gradient' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                }`}
+              >
+                2 цвета перелив
               </button>
               <button
                 type="button"
                 onClick={() => setRgbModeDraft('rainbow')}
-                className={`rounded-xl py-2.5 px-3 text-xs font-medium min-h-[42px] ${
+                className={`rounded-xl py-2.5 px-2 text-xs font-medium min-h-[42px] ${
                   rgbModeDraft === 'rainbow' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
                 }`}
               >
-                RGB-спектр перелив
+                RGB-спектр
               </button>
             </div>
 
-            <div className="liquid-tile rounded-xl p-3.5 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-medium text-white">Палитра цвета</div>
-                <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                  rgb({rgbDraft[0]}, {rgbDraft[1]}, {rgbDraft[2]})
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="liquid-tile rounded-xl p-3 flex items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-white">Основной цвет</div>
+                  <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+                    {rgbDraft[0]}, {rgbDraft[1]}, {rgbDraft[2]}
+                  </div>
                 </div>
+                <input
+                  type="color"
+                  aria-label="Основной цвет RGB"
+                  value={rgbToHex(rgbDraft)}
+                  onChange={(e) => setRgbDraft(hexToRgb(e.target.value))}
+                  className="h-9 w-12 rounded-lg bg-transparent border border-white/20 cursor-pointer shrink-0"
+                />
               </div>
-              <input
-                type="color"
-                aria-label="Выбор цвета RGB"
-                value={rgbToHex(rgbDraft)}
-                onChange={(e) => setRgbDraft(hexToRgb(e.target.value))}
-                className="h-10 w-16 rounded-lg bg-transparent border border-white/20 cursor-pointer"
-              />
+
+              <div className="liquid-tile rounded-xl p-3 flex items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-white">Второй цвет</div>
+                  <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+                    {rgbSecondaryDraft[0]}, {rgbSecondaryDraft[1]}, {rgbSecondaryDraft[2]}
+                  </div>
+                </div>
+                <input
+                  type="color"
+                  aria-label="Второй цвет RGB"
+                  value={rgbToHex(rgbSecondaryDraft)}
+                  onChange={(e) => setRgbSecondaryDraft(hexToRgb(e.target.value))}
+                  className="h-9 w-12 rounded-lg bg-transparent border border-white/20 cursor-pointer shrink-0"
+                />
+              </div>
             </div>
 
-            <div className="space-y-3">
+            <div className="space-y-2.5">
+              <div className="text-[11px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                Каналы основного RGB
+              </div>
               {(['R', 'G', 'B'] as const).map((ch, idx) => (
-                <div key={ch} className="space-y-1">
+                <div key={`p-${ch}`} className="space-y-1">
                   <div className="flex items-center justify-between text-xs font-mono">
-                    <span className="text-slate-300">{ch} (канал)</span>
+                    <span className="text-slate-300">{ch} (основной)</span>
                     <span className="text-white tabular-nums">{rgbDraft[idx]}</span>
                   </div>
                   <input
@@ -4945,17 +5669,53 @@ const AdminTab: React.FC<{
               ))}
             </div>
 
+            {rgbModeDraft === 'gradient' ? (
+              <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
+                <div className="text-[11px] font-mono uppercase tracking-[0.08em] text-slate-400">
+                  Каналы второго RGB
+                </div>
+                {(['R', 'G', 'B'] as const).map((ch, idx) => (
+                  <div key={`s-${ch}`} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="text-slate-300">{ch} (второй)</span>
+                      <span className="text-white tabular-nums">{rgbSecondaryDraft[idx]}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={255}
+                      value={rgbSecondaryDraft[idx]}
+                      onChange={(e) => {
+                        const val = Number.parseInt(e.target.value, 10) || 0;
+                        setRgbSecondaryDraft((prev) => {
+                          const next: [number, number, number] = [...prev] as [number, number, number];
+                          next[idx] = val;
+                          return next;
+                        });
+                      }}
+                      className="w-full accent-purple-400 cursor-pointer"
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
             <div className="flex flex-wrap gap-1.5">
               {RGB_PRESETS.map((preset) => (
                 <button
                   key={preset.label}
                   type="button"
-                  onClick={() => setRgbDraft(preset.rgb)}
+                  onClick={() => {
+                    setRgbDraft(preset.rgb);
+                    setRgbSecondaryDraft(preset.rgb2);
+                  }}
                   className="liquid-tile rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 inline-flex items-center gap-1.5"
                 >
                   <span
-                    className="h-2.5 w-2.5 rounded-full border border-white/30"
-                    style={{ backgroundColor: rgbToHex(preset.rgb) }}
+                    className="h-2.5 w-4 rounded-full border border-white/30"
+                    style={{
+                      background: `linear-gradient(90deg, ${rgbToHex(preset.rgb)}, ${rgbToHex(preset.rgb2)})`,
+                    }}
                   />
                   {preset.label}
                 </button>
@@ -4968,62 +5728,92 @@ const AdminTab: React.FC<{
               className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs inline-flex items-center justify-center gap-2 min-h-[44px]"
             >
               {rgbBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Palette className="h-4 w-4" />}
-              Сохранить RGB-фон в БД
+              Сохранить RGB-оформление в БД
             </button>
           </form>
 
           <div
-            className="lg:col-span-6 liquid-glass rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden min-h-[280px]"
+            className={`lg:col-span-6 liquid-glass rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden min-h-[320px] rgb-modal-card ${
+              rgbModeDraft === 'rainbow'
+                ? 'rgb-modal-card-rainbow'
+                : rgbModeDraft === 'gradient'
+                  ? 'rgb-modal-card-gradient'
+                  : ''
+            }`}
             style={
               {
                 '--clear-r': rgbDraft[0],
                 '--clear-g': rgbDraft[1],
                 '--clear-b': rgbDraft[2],
+                '--clear2-r': rgbSecondaryDraft[0],
+                '--clear2-g': rgbSecondaryDraft[1],
+                '--clear2-b': rgbSecondaryDraft[2],
               } as React.CSSProperties
             }
           >
             <div
-              className={`absolute inset-0 pointer-events-none rgb-shimmer-backdrop ${
-                rgbModeDraft === 'rainbow' ? 'rgb-shimmer-rainbow' : ''
+              className={`absolute inset-0 pointer-events-none ${
+                rgbModeDraft === 'rainbow'
+                  ? 'rgb-shimmer-backdrop rgb-shimmer-rainbow'
+                  : rgbModeDraft === 'gradient'
+                    ? 'rgb-shimmer-gradient'
+                    : 'rgb-shimmer-backdrop'
               }`}
             />
             <div className="relative z-10 flex items-center justify-between">
               <span className="text-[11px] uppercase tracking-[0.08em] text-slate-300 font-medium">
-                Предпросмотр фона очистки
+                Предпросмотр окна по центру
               </span>
               <span className="font-mono text-xs text-white/90">
-                {rgbModeDraft === 'rainbow' ? 'RGB-спектр' : rgbToHex(rgbDraft)}
+                {rgbModeDraft === 'rainbow'
+                  ? 'RGB-спектр'
+                  : rgbModeDraft === 'gradient'
+                    ? '2 RGB перелив'
+                    : rgbToHex(rgbDraft)}
               </span>
             </div>
 
-            <div className="relative z-10 my-6 flex flex-col items-center text-center gap-3">
+            <div className="relative z-10 my-5 flex flex-col items-center text-center gap-3">
               <div
                 className={`h-20 w-20 rounded-2xl rgb-shimmer-orb flex flex-col items-center justify-center ${
-                  rgbModeDraft === 'rainbow' ? 'rgb-shimmer-orb-rainbow' : ''
+                  rgbModeDraft === 'rainbow'
+                    ? 'rgb-shimmer-orb-rainbow'
+                    : rgbModeDraft === 'gradient'
+                      ? 'rgb-shimmer-orb-gradient'
+                      : ''
                 }`}
               >
                 <Eraser className="h-7 w-7 text-white" />
-                <span className="font-mono text-xs font-bold text-white mt-0.5">64%</span>
+                <span className="font-mono text-xs font-bold text-white mt-0.5">82%</span>
               </div>
               <div>
-                <div className="font-display text-base font-semibold text-white">Очистка аккаунта</div>
+                <div className="font-display text-base font-semibold text-white">Очистка и автонастройка</div>
                 <div className="text-xs text-slate-300 font-mono mt-0.5">
-                  Удаление чатов, контактов и чёрного списка...
+                  Чаты очищены → 2FA и «Никто» применены → Ок
                 </div>
               </div>
             </div>
 
-            <div className="relative z-10 space-y-2">
+            <div className="relative z-10 space-y-2.5">
               <div className="h-2.5 w-full rounded-full bg-black/60 border border-white/15 overflow-hidden">
                 <div
-                  className={`h-full rounded-full w-2/3 ${
-                    rgbModeDraft === 'rainbow' ? 'rgb-shimmer-bar-rainbow' : 'rgb-shimmer-bar'
+                  className={`h-full rounded-full w-4/5 ${
+                    rgbModeDraft === 'rainbow'
+                      ? 'rgb-shimmer-bar-rainbow'
+                      : rgbModeDraft === 'gradient'
+                        ? 'rgb-shimmer-bar-gradient'
+                        : 'rgb-shimmer-bar'
                   }`}
                 />
               </div>
-              <p className="text-[11px] text-slate-300/90 text-center">
-                Цвет переливания сохраняется в <span className="font-mono">settings.json</span> и бэкапе БД.
-              </p>
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-[11px] text-slate-300/90">
+                  Сохраняется в <span className="font-mono">settings.json</span> и бэкапе БД.
+                </p>
+                <span className="liquid-btn-primary rounded-lg px-3 py-1 text-[11px] font-semibold">
+                  Ок
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -5136,8 +5926,20 @@ const DEFAULT_ACCESS: AccessSummary = {
 
 const DEFAULT_UI_SETTINGS: UiSettings = {
   clear_rgb: [56, 189, 248],
+  clear_rgb_secondary: [168, 85, 247],
   clear_hex: '#38bdf8',
+  clear_hex_secondary: '#a855f7',
   clear_rgb_mode: 'custom',
+  updated_at: null,
+};
+
+const DEFAULT_USER_AUTOSETTINGS: UserAutosettings = {
+  two_fa_mode: 'none',
+  two_fa_hint: '',
+  privacy_nobody: false,
+  selected_set_password_id: null,
+  selected_disable_password_id: null,
+  saved_2fa_passwords: [],
   updated_at: null,
 };
 
@@ -5200,13 +6002,19 @@ export function App() {
   const access = bootstrap?.access ?? DEFAULT_ACCESS;
   const proxy = bootstrap?.proxy ?? DEFAULT_PROXY;
   const uiSettings = bootstrap?.ui_settings ?? DEFAULT_UI_SETTINGS;
+  const autosettings = bootstrap?.autosettings ?? DEFAULT_USER_AUTOSETTINGS;
 
   useEffect(() => {
     const [r, g, b] = uiSettings.clear_rgb ?? DEFAULT_UI_SETTINGS.clear_rgb;
+    const [r2, g2, b2] =
+      uiSettings.clear_rgb_secondary ?? DEFAULT_UI_SETTINGS.clear_rgb_secondary ?? [168, 85, 247];
     const root = document.documentElement;
     root.style.setProperty('--clear-r', String(r));
     root.style.setProperty('--clear-g', String(g));
     root.style.setProperty('--clear-b', String(b));
+    root.style.setProperty('--clear2-r', String(r2));
+    root.style.setProperty('--clear2-g', String(g2));
+    root.style.setProperty('--clear2-b', String(b2));
   }, [uiSettings]);
 
   const tgUnsafeUser = getTelegramWebApp()?.initDataUnsafe?.user;
@@ -5229,6 +6037,10 @@ export function App() {
 
   const handleUiSettingsUpdate = useCallback((nextSettings: UiSettings) => {
     setBootstrap((prev) => (prev ? { ...prev, ui_settings: nextSettings } : prev));
+  }, []);
+
+  const handleAutosettingsUpdate = useCallback((nextAutosettings: UserAutosettings) => {
+    setBootstrap((prev) => (prev ? { ...prev, autosettings: nextAutosettings } : prev));
   }, []);
 
   const handleDismissAnnouncement = useCallback((ann: AnnouncementItem) => {
@@ -5281,7 +6093,7 @@ export function App() {
   };
 
   const isRainbowBg = uiSettings.clear_rgb_mode === 'rainbow';
-  const activeStepObj = activeClearJob?.steps.find((s) => s.status === 'active');
+  const isGradientBg = uiSettings.clear_rgb_mode === 'gradient';
 
   return (
     <div className="obsidian-canvas relative min-h-screen text-slate-100 overflow-x-hidden flex flex-col lg:flex-row">
@@ -5291,25 +6103,14 @@ export function App() {
           className="fixed inset-0 z-0 pointer-events-none overflow-hidden"
         >
           <div
-            className={`absolute inset-0 rgb-shimmer-backdrop ${isRainbowBg ? 'rgb-shimmer-rainbow' : ''}`}
+            className={`absolute inset-0 ${
+              isRainbowBg
+                ? 'rgb-shimmer-backdrop rgb-shimmer-rainbow'
+                : isGradientBg
+                  ? 'rgb-shimmer-gradient'
+                  : 'rgb-shimmer-backdrop'
+            }`}
           />
-          <div className="absolute inset-0 flex flex-col items-center justify-center opacity-25 select-none px-6 text-center">
-            <div
-              className={`h-36 w-36 sm:h-44 sm:w-44 rounded-3xl rgb-shimmer-orb flex flex-col items-center justify-center ${
-                isRainbowBg ? 'rgb-shimmer-orb-rainbow' : ''
-              }`}
-            >
-              <Eraser className="h-14 w-14 sm:h-16 sm:w-16 text-white" />
-              <div className="font-mono text-2xl sm:text-3xl font-bold text-white tabular-nums mt-1">
-                {activeClearJob.percent}%
-              </div>
-            </div>
-            {activeStepObj ? (
-              <div className="mt-4 font-display text-sm sm:text-base font-medium text-white/90 max-w-md">
-                {activeStepObj.label}
-              </div>
-            ) : null}
-          </div>
         </div>
       ) : null}
       {isAllowed ? (
@@ -5530,6 +6331,8 @@ export function App() {
                   <SessionStudioTab
                     access={access}
                     uiSettings={uiSettings}
+                    autosettings={autosettings}
+                    onAutosettingsUpdate={handleAutosettingsUpdate}
                     proxy={proxy}
                     onProxyUpdate={handleProxyUpdate}
                     onOpenProxyTab={() => setActiveTab('settings')}

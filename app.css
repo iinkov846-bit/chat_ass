@@ -9,6 +9,9 @@
   --clear-r: 56;
   --clear-g: 189;
   --clear-b: 248;
+  --clear2-r: 168;
+  --clear2-g: 85;
+  --clear2-b: 247;
 }
 
 html,
@@ -270,6 +273,97 @@ body {
   animation: rgb-shimmer-shift 2.2s linear infinite;
 }
 
+@keyframes modal-pop-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.94) translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes rgb-ring-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.rgb-modal-card {
+  animation: modal-pop-in 240ms cubic-bezier(0.16, 1, 0.3, 1);
+  border: 1px solid rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.42);
+  box-shadow:
+    0 0 60px -12px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.rgb-modal-card-gradient {
+  border-color: rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.48);
+  box-shadow:
+    -18px 0 55px -15px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.46),
+    18px 0 55px -15px rgba(var(--clear2-r), var(--clear2-g), var(--clear2-b), 0.46),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.rgb-modal-card-rainbow {
+  border-color: rgba(255, 255, 255, 0.35);
+  box-shadow:
+    0 0 65px -10px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.52),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.rgb-shimmer-gradient {
+  background:
+    radial-gradient(
+      circle at 20% 22%,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.28),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 80% 78%,
+      rgba(var(--clear2-r), var(--clear2-g), var(--clear2-b), 0.28),
+      transparent 56%
+    ),
+    linear-gradient(
+      130deg,
+      rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.16) 0%,
+      rgba(255, 255, 255, 0.04) 45%,
+      rgba(var(--clear2-r), var(--clear2-g), var(--clear2-b), 0.18) 100%
+    );
+  background-size: 200% 200%;
+  animation: rgb-shimmer-shift 4.8s ease-in-out infinite;
+}
+
+.rgb-shimmer-orb-gradient {
+  background: linear-gradient(
+    135deg,
+    rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.45) 0%,
+    rgba(var(--clear2-r), var(--clear2-g), var(--clear2-b), 0.48) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  box-shadow:
+    -6px 0 28px rgba(var(--clear-r), var(--clear-g), var(--clear-b), 0.5),
+    6px 0 28px rgba(var(--clear2-r), var(--clear2-g), var(--clear2-b), 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  animation: clear-icon-float 2.8s ease-in-out infinite;
+}
+
+.rgb-shimmer-bar-gradient {
+  background: linear-gradient(
+    90deg,
+    rgb(var(--clear-r), var(--clear-g), var(--clear-b)) 0%,
+    rgba(255, 255, 255, 0.92) 50%,
+    rgb(var(--clear2-r), var(--clear2-g), var(--clear2-b)) 100%
+  );
+  background-size: 220% 100%;
+  box-shadow: 0 0 20px rgba(var(--clear2-r), var(--clear2-g), var(--clear2-b), 0.55);
+  animation: rgb-shimmer-shift 2.2s linear infinite;
+}
+
 .rgb-shimmer-bar-rainbow {
   background: linear-gradient(
     90deg,
@@ -297,11 +391,15 @@ body {
     transition: none;
   }
   .rgb-shimmer-backdrop,
+  .rgb-shimmer-gradient,
   .rgb-shimmer-rainbow,
   .rgb-shimmer-orb,
+  .rgb-shimmer-orb-gradient,
   .rgb-shimmer-orb-rainbow,
   .rgb-shimmer-bar,
-  .rgb-shimmer-bar-rainbow {
+  .rgb-shimmer-bar-gradient,
+  .rgb-shimmer-bar-rainbow,
+  .rgb-modal-card {
     animation: none;
   }
 }

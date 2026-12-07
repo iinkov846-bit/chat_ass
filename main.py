@@ -66,6 +66,8 @@ try:
     from telethon.errors import SendCodeUnavailableError
 except ImportError:
     SendCodeUnavailableError = None  # type: ignore[assignment]
+from telethon.tl import types as tl_types
+from telethon.tl.functions.account import GetPasswordRequest, SetPrivacyRequest
 from telethon.tl.functions.contacts import (
     DeleteContactsRequest,
     GetBlockedRequest,
@@ -73,6 +75,20 @@ from telethon.tl.functions.contacts import (
     UnblockRequest,
 )
 from telethon.utils import get_input_peer
+
+try:
+    from telethon.tl.functions.auth import SendCodeRequest
+except ImportError:
+    SendCodeRequest = None  # type: ignore[assignment]
+try:
+    from telethon.tl.functions.help import GetConfigRequest, GetNearestDcRequest
+except ImportError:
+    GetConfigRequest = None  # type: ignore[assignment]
+    GetNearestDcRequest = None  # type: ignore[assignment]
+try:
+    from telethon.tl.functions.help import GetAppConfigRequest
+except ImportError:
+    GetAppConfigRequest = None  # type: ignore[assignment]
 
 try:
     from telethon.tl.functions.contacts import ResetSavedRequest
@@ -100,6 +116,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 ANNOUNCEMENTS_FILE = os.path.join(DATA_DIR, "announcements.json")
 KNOWN_USERS_FILE = os.path.join(DATA_DIR, "known_users.json")
 ERROR_REPORTS_FILE = os.path.join(DATA_DIR, "error_reports.json")
+USER_AUTOSETTINGS_FILE = os.path.join(DATA_DIR, "user_autosettings.json")
 ADMIN_PUB_PROXIES_PER_PAGE = 10
 USER_PUB_PROXIES_PER_PAGE = 8
 ADMIN_ANNOUNCEMENTS_PER_PAGE = 6
@@ -160,8 +177,10 @@ public_proxies_db: List[Dict[str, Any]] = []
 announcements_db: List[Dict[str, Any]] = []
 known_users_db: Dict[str, Dict[str, Any]] = {}
 error_reports_db: Dict[str, Any] = {"next_id": 1, "reports": []}
+user_autosettings_db: Dict[str, Dict[str, Any]] = {}
 DEFAULT_UI_SETTINGS: Dict[str, Any] = {
     "clear_rgb": [56, 189, 248],
+    "clear_rgb_secondary": [168, 85, 247],
     "clear_rgb_mode": "custom",
     "updated_at": 0.0,
 }
@@ -378,14 +397,11 @@ def has_active_quota(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
     return q_exp is None or q_exp > ts
 
 
-def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
-    data = raw if isinstance(raw, dict) else {}
-    rgb_raw = data.get("clear_rgb")
-    rgb = [56, 189, 248]
-    if isinstance(rgb_raw, (list, tuple)) and len(rgb_raw) == 3:
+def _parse_rgb_triplet(raw_val: Any, fallback: List[int]) -> List[int]:
+    if isinstance(raw_val, (list, tuple)) and len(raw_val) == 3:
         parsed_rgb: List[int] = []
         valid = True
-        for ch in rgb_raw:
+        for ch in raw_val:
             try:
                 val = int(ch)
                 parsed_rgb.append(max(0, min(255, val)))
@@ -393,9 +409,16 @@ def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
                 valid = False
                 break
         if valid and len(parsed_rgb) == 3:
-            rgb = parsed_rgb
+            return parsed_rgb
+    return list(fallback)
+
+
+def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    rgb = _parse_rgb_triplet(data.get("clear_rgb"), [56, 189, 248])
+    rgb_secondary = _parse_rgb_triplet(data.get("clear_rgb_secondary"), [168, 85, 247])
     mode = str(data.get("clear_rgb_mode") or "custom").strip().lower()
-    if mode not in ("custom", "rainbow"):
+    if mode not in ("custom", "gradient", "rainbow"):
         mode = "custom"
     try:
         updated_at = float(data.get("updated_at") or 0.0)
@@ -403,6 +426,7 @@ def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
         updated_at = 0.0
     return {
         "clear_rgb": rgb,
+        "clear_rgb_secondary": rgb_secondary,
         "clear_rgb_mode": mode,
         "updated_at": updated_at,
     }
@@ -710,12 +734,206 @@ async def broadcast_announcement_to_users(bot: Bot, ann: Dict[str, Any]) -> Tupl
 def serialize_ui_settings() -> Dict[str, Any]:
     norm = normalize_ui_settings(ui_settings_db)
     r, g, b = norm["clear_rgb"]
+    r2, g2, b2 = norm["clear_rgb_secondary"]
     return {
         "clear_rgb": [r, g, b],
         "clear_hex": f"#{r:02x}{g:02x}{b:02x}",
+        "clear_rgb_secondary": [r2, g2, b2],
+        "clear_hex_secondary": f"#{r2:02x}{g2:02x}{b2:02x}",
         "clear_rgb_mode": norm["clear_rgb_mode"],
         "updated_at": norm["updated_at"],
     }
+
+
+def save_user_autosettings_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{USER_AUTOSETTINGS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(user_autosettings_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, USER_AUTOSETTINGS_FILE)
+
+
+def _normalize_saved_passwords_list(raw: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen_pwds = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pwd = str(item.get("password") or "")[:128]
+        if not pwd.strip() or pwd in seen_pwds:
+            continue
+        seen_pwds.add(pwd)
+        pid = str(item.get("id") or secrets.token_hex(4))[:24]
+        label = str(item.get("label") or "").strip()[:40]
+        try:
+            created_at = float(item.get("created_at") or time.time())
+        except (TypeError, ValueError):
+            created_at = time.time()
+        try:
+            last_used_at = float(item.get("last_used_at") or created_at)
+        except (TypeError, ValueError):
+            last_used_at = created_at
+        out.append(
+            {
+                "id": pid,
+                "password": pwd,
+                "label": label,
+                "created_at": created_at,
+                "last_used_at": last_used_at,
+            }
+        )
+    return out[-25:]
+
+
+def load_user_autosettings_db() -> None:
+    global user_autosettings_db
+    if not os.path.exists(USER_AUTOSETTINGS_FILE):
+        user_autosettings_db = {}
+        return
+    try:
+        with open(USER_AUTOSETTINGS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            user_autosettings_db = {}
+            return
+        cleaned: Dict[str, Dict[str, Any]] = {}
+        for k, v in raw.items():
+            if not str(k).isdigit() or not isinstance(v, dict):
+                continue
+            mode = str(v.get("two_fa_mode") or "none").strip().lower()
+            if mode not in ("none", "set", "disable"):
+                mode = "none"
+            cleaned[str(k)] = {
+                "two_fa_mode": mode,
+                "two_fa_hint": str(v.get("two_fa_hint") or "").strip()[:64],
+                "privacy_nobody": bool(v.get("privacy_nobody", False)),
+                "selected_set_password_id": str(v.get("selected_set_password_id") or "")[:24] or None,
+                "selected_disable_password_id": str(v.get("selected_disable_password_id") or "")[:24] or None,
+                "saved_2fa_passwords": _normalize_saved_passwords_list(v.get("saved_2fa_passwords")),
+                "updated_at": float(v.get("updated_at") or time.time()),
+            }
+        user_autosettings_db = cleaned
+        logger.info(f"Загружены настройки автонастройки входа для {len(user_autosettings_db)} пользователей.")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {USER_AUTOSETTINGS_FILE}: {e}")
+        user_autosettings_db = {}
+
+
+def get_user_autosettings_record(uid: int) -> Dict[str, Any]:
+    key = str(uid)
+    rec = user_autosettings_db.get(key)
+    if not isinstance(rec, dict):
+        rec = {
+            "two_fa_mode": "none",
+            "two_fa_hint": "",
+            "privacy_nobody": False,
+            "selected_set_password_id": None,
+            "selected_disable_password_id": None,
+            "saved_2fa_passwords": [],
+            "updated_at": time.time(),
+        }
+        user_autosettings_db[key] = rec
+    else:
+        rec["saved_2fa_passwords"] = _normalize_saved_passwords_list(rec.get("saved_2fa_passwords"))
+    return rec
+
+
+def upsert_user_saved_2fa_password(
+    uid: int, password: str, label: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    pwd = str(password or "")[:128]
+    if not pwd.strip():
+        return None
+    rec = get_user_autosettings_record(uid)
+    pwds: List[Dict[str, Any]] = rec.setdefault("saved_2fa_passwords", [])
+    now = time.time()
+    clean_label = str(label or "").strip()[:40]
+    for item in pwds:
+        if item.get("password") == pwd:
+            item["last_used_at"] = now
+            if clean_label:
+                item["label"] = clean_label
+            rec["updated_at"] = now
+            save_user_autosettings_db()
+            return item
+    entry = {
+        "id": secrets.token_hex(4),
+        "password": pwd,
+        "label": clean_label,
+        "created_at": now,
+        "last_used_at": now,
+    }
+    pwds.append(entry)
+    if len(pwds) > 25:
+        del pwds[:-25]
+    rec["updated_at"] = now
+    save_user_autosettings_db()
+    return entry
+
+
+def delete_user_saved_2fa_password(uid: int, pwd_id: str) -> bool:
+    rec = get_user_autosettings_record(uid)
+    pwds = rec.get("saved_2fa_passwords") or []
+    before = len(pwds)
+    rec["saved_2fa_passwords"] = [p for p in pwds if str(p.get("id")) != pwd_id]
+    if len(rec["saved_2fa_passwords"]) == before:
+        return False
+    if rec.get("selected_set_password_id") == pwd_id:
+        rec["selected_set_password_id"] = None
+    if rec.get("selected_disable_password_id") == pwd_id:
+        rec["selected_disable_password_id"] = None
+    rec["updated_at"] = time.time()
+    save_user_autosettings_db()
+    return True
+
+
+def serialize_user_autosettings(uid: int) -> Dict[str, Any]:
+    rec = get_user_autosettings_record(uid)
+    return {
+        "two_fa_mode": rec.get("two_fa_mode") or "none",
+        "two_fa_hint": rec.get("two_fa_hint") or "",
+        "privacy_nobody": bool(rec.get("privacy_nobody", False)),
+        "selected_set_password_id": rec.get("selected_set_password_id"),
+        "selected_disable_password_id": rec.get("selected_disable_password_id"),
+        "saved_2fa_passwords": list(reversed(rec.get("saved_2fa_passwords") or [])),
+        "updated_at": rec.get("updated_at"),
+    }
+
+
+def empty_user_autosettings() -> Dict[str, Any]:
+    return {
+        "two_fa_mode": "none",
+        "two_fa_hint": "",
+        "privacy_nobody": False,
+        "selected_set_password_id": None,
+        "selected_disable_password_id": None,
+        "saved_2fa_passwords": [],
+        "updated_at": None,
+    }
+
+
+def normalize_autosetup_config(raw: Any) -> Dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    mode = str(data.get("two_fa_mode") or "none").strip().lower()
+    if mode not in ("none", "set", "disable"):
+        mode = "none"
+    pwd = str(data.get("two_fa_password") or "")[:128]
+    hint = str(data.get("two_fa_hint") or "").strip()[:64]
+    privacy_nobody = bool(data.get("privacy_nobody", False))
+    return {
+        "two_fa_mode": mode,
+        "two_fa_password": pwd,
+        "two_fa_hint": hint,
+        "privacy_nobody": privacy_nobody,
+    }
+
+
+def has_autosetup_actions(cfg: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    return cfg.get("two_fa_mode") in ("set", "disable") or bool(cfg.get("privacy_nobody"))
 
 
 def has_clear_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
@@ -1251,6 +1469,8 @@ def create_database_zip() -> Tuple[str, int, int, int]:
             zf.writestr("known_users.json", json.dumps(known_users_db, ensure_ascii=False, indent=2))
         if error_reports_db.get("reports"):
             zf.writestr("error_reports.json", json.dumps(error_reports_db, ensure_ascii=False, indent=2))
+        if user_autosettings_db:
+            zf.writestr("user_autosettings.json", json.dumps(user_autosettings_db, ensure_ascii=False, indent=2))
         zf.writestr("settings.json", json.dumps(ui_settings_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
@@ -1259,10 +1479,10 @@ def create_database_zip() -> Tuple[str, int, int, int]:
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
     Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json,
-    announcements.json, known_users.json, error_reports.json, settings.json) из загруженного .zip архива
-    и заменяет локальную базу данных.
+    announcements.json, known_users.json, error_reports.json, user_autosettings.json, settings.json)
+    из загруженного .zip архива и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db, user_autosettings_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
@@ -1272,6 +1492,7 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         announcements_member: Optional[str] = None
         known_users_member: Optional[str] = None
         error_reports_member: Optional[str] = None
+        user_autosettings_member: Optional[str] = None
         settings_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
@@ -1294,6 +1515,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 known_users_member = info.filename
             elif base_name == "error_reports.json" and error_reports_member is None:
                 error_reports_member = info.filename
+            elif base_name == "user_autosettings.json" and user_autosettings_member is None:
+                user_autosettings_member = info.filename
             elif base_name == "settings.json" and settings_member is None:
                 settings_member = info.filename
 
@@ -1322,6 +1545,9 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         error_reports_raw: Optional[bytes] = None
         if error_reports_member and zf.getinfo(error_reports_member).file_size <= 20 * 1024 * 1024:
             error_reports_raw = zf.read(error_reports_member)
+        user_autosettings_raw: Optional[bytes] = None
+        if user_autosettings_member and zf.getinfo(user_autosettings_member).file_size <= 10 * 1024 * 1024:
+            user_autosettings_raw = zf.read(user_autosettings_member)
         settings_raw: Optional[bytes] = None
         if settings_member and zf.getinfo(settings_member).file_size <= 1 * 1024 * 1024:
             settings_raw = zf.read(settings_member)
@@ -1447,6 +1673,16 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 save_error_reports_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить error_reports.json из архива: {e}")
+
+    if user_autosettings_raw is not None:
+        try:
+            parsed_ua = json.loads(user_autosettings_raw.decode("utf-8"))
+            if isinstance(parsed_ua, dict):
+                with open(USER_AUTOSETTINGS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(parsed_ua, f, ensure_ascii=False, indent=2)
+                load_user_autosettings_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить user_autosettings.json из архива: {e}")
 
     if settings_raw is not None:
         try:
@@ -3623,18 +3859,43 @@ COUNTRY_LOCALES: Dict[str, Tuple[str, str]] = {
 }
 
 REALISTIC_DESKTOP_FINGERPRINTS: Tuple[Tuple[str, str, str], ...] = (
-    ("Desktop", "Windows 11", "5.12.3 x64"),
-    ("ASUS ROG Strix G16", "Windows 11", "5.12.3 x64"),
-    ("Lenovo ThinkPad X1 Carbon", "Windows 11", "5.12.3 x64"),
-    ("Dell XPS 15 9530", "Windows 11", "5.12.3 x64"),
-    ("HP Pavilion 15", "Windows 11", "5.12.3 x64"),
-    ("Acer Aspire 5", "Windows 10", "5.12.3 x64"),
-    ("MSI Modern 14", "Windows 11", "5.12.3 x64"),
-    ("MacBook Pro", "macOS 14.6", "5.12.3"),
-    ("MacBook Air", "macOS 15.1", "5.12.3"),
+    ("Desktop", "Windows 11", "5.16.4 x64"),
+    ("ASUS ROG Strix G16", "Windows 11", "5.16.4 x64"),
+    ("Lenovo ThinkPad X1 Carbon", "Windows 11", "5.16.4 x64"),
+    ("Dell XPS 15 9530", "Windows 11", "5.15.4 x64"),
+    ("HP Pavilion 15", "Windows 11", "5.16.4 x64"),
+    ("Acer Aspire 5", "Windows 10", "5.15.4 x64"),
+    ("MSI Modern 14", "Windows 11", "5.16.4 x64"),
+    ("MacBook Pro", "macOS 15.3", "5.16.4"),
+    ("MacBook Air", "macOS 15.2", "5.16.4"),
 )
 
+COUNTRY_TZ_OFFSETS: Dict[str, int] = {
+    "RU": 10800, "BY": 10800, "UA": 7200, "KZ": 18000, "UZ": 18000,
+    "KG": 21600, "TJ": 18000, "TM": 18000, "AZ": 14400, "AM": 14400,
+    "MD": 7200, "GE": 14400, "TR": 10800, "IN": 19800, "PK": 18000,
+    "BD": 21600, "ID": 25200, "VN": 25200, "TH": 25200, "MY": 28800,
+    "SG": 28800, "PH": 28800, "CN": 28800, "HK": 28800, "TW": 28800,
+    "JP": 32400, "KR": 32400, "AE": 14400, "SA": 10800, "EG": 7200,
+    "IL": 7200, "IR": 12600, "IQ": 10800, "GB": 0, "IE": 0, "PT": 0,
+    "DE": 3600, "AT": 3600, "CH": 3600, "FR": 3600, "ES": 3600, "IT": 3600,
+    "NL": 3600, "BE": 3600, "PL": 3600, "CZ": 3600, "SK": 3600, "HU": 3600,
+    "SE": 3600, "NO": 3600, "DK": 3600, "RS": 3600, "HR": 3600, "RO": 7200,
+    "BG": 7200, "GR": 7200, "FI": 7200, "US": -18000, "CA": -18000,
+    "BR": -10800, "AR": -10800, "MX": -21600, "CO": -18000, "CL": -10800,
+    "PE": -18000, "AU": 36000, "NZ": 46800, "ZA": 7200, "NG": 3600, "KE": 10800,
+}
+
 _DEFAULT_FP_MARKERS = ("pc 64bit", "linux", "unknown", "telethon", "python", "1.0")
+
+
+def infer_tz_offset_for_phone(phone: Optional[str] = None) -> int:
+    country = detect_phone_country(phone or "") if phone else None
+    if country:
+        code = str(country.get("code") or "").upper()
+        if code in COUNTRY_TZ_OFFSETS:
+            return COUNTRY_TZ_OFFSETS[code]
+    return 10800
 
 
 def select_realistic_desktop_fingerprint(seed_key: Optional[str] = None) -> Tuple[str, str, str]:
@@ -3659,7 +3920,7 @@ def ensure_realistic_api_fingerprint(api_params: Any, phone: Optional[str] = Non
         dev = default_dev
     if not sys_ver or any(m in sys_ver.lower() for m in _DEFAULT_FP_MARKERS):
         sys_ver = default_os
-    if not app_ver or any(m in app_ver.lower() for m in ("telethon", "unknown", "1.0")):
+    if not app_ver or any(m in app_ver.lower() for m in ("telethon", "unknown", "1.0", "5.12.")):
         app_ver = default_app
 
     if not lang_code or not sys_lang:
@@ -3670,6 +3931,7 @@ def ensure_realistic_api_fingerprint(api_params: Any, phone: Optional[str] = Non
     api_params.device_model = dev
     api_params.system_version = sys_ver
     api_params.app_version = app_ver
+    api_params.lang_pack = "tdesktop"
     api_params.lang_code = lang_code
     api_params.system_lang_code = sys_lang
     return api_params
@@ -3735,16 +3997,27 @@ def create_api_profile(_profile_name: str = "desktop", phone: Optional[str] = No
     return "desktop", api_obj
 
 
-def _sync_client_init_fingerprint(client: TelegramClient, api_params: Any) -> TelegramClient:
-    """Явно синхронизирует поля InitConnectionRequest с реалистичным профилем устройства."""
+def _sync_client_init_fingerprint(
+    client: TelegramClient, api_params: Any, phone: Optional[str] = None
+) -> TelegramClient:
+    """Явно синхронизирует все поля InitConnectionRequest (включая lang_pack='tdesktop' и tz_offset)."""
     init_req = getattr(client, "_init_request", None)
     if init_req is not None:
         try:
             init_req.device_model = str(api_params.device_model)
             init_req.system_version = str(api_params.system_version)
             init_req.app_version = str(api_params.app_version)
+            init_req.lang_pack = str(getattr(api_params, "lang_pack", "") or "tdesktop")
             init_req.lang_code = str(api_params.lang_code)
             init_req.system_lang_code = str(api_params.system_lang_code)
+            json_obj_cls = getattr(tl_types, "JsonObject", None)
+            json_kv_cls = getattr(tl_types, "JsonObjectValue", None)
+            json_num_cls = getattr(tl_types, "JsonNumber", None)
+            if json_obj_cls and json_kv_cls and json_num_cls and getattr(init_req, "params", None) is None:
+                tz_off = infer_tz_offset_for_phone(phone)
+                init_req.params = json_obj_cls(
+                    value=[json_kv_cls(key="tz_offset", value=json_num_cls(value=float(tz_off)))]
+                )
         except Exception:
             pass
     return client
@@ -3755,9 +4028,10 @@ def build_telethon_client(
     api_params: Any,
     proxy_cfg: Optional[Dict[str, Any]] = None,
     timeout: float = 15.0,
+    phone: Optional[str] = None,
 ) -> TelegramClient:
-    """Создаёт Telethon/opentele клиент с явным пользовательским отпечатком устройства и отключённым фоновым поллингом."""
-    ensure_realistic_api_fingerprint(api_params)
+    """Создаёт Telethon/opentele клиент с полным отпечатком Telegram Desktop (lang_pack, tz_offset, device)."""
+    ensure_realistic_api_fingerprint(api_params, phone=phone)
     kwargs: Dict[str, Any] = {
         "api": api_params,
         "proxy": proxy_cfg,
@@ -3792,21 +4066,82 @@ def build_telethon_client(
                 timeout=timeout,
                 flood_sleep_threshold=0,
             )
-    return _sync_client_init_fingerprint(client, api_params)
+    return _sync_client_init_fingerprint(client, api_params, phone=phone)
 
 
-async def send_telegram_code(client: TelegramClient, phone: str, _api_params: Any = None) -> Any:
+async def _warmup_desktop_dc_handshake(
+    client: TelegramClient, api_params: Any = None, phone: Optional[str] = None, switch_nearest: bool = True
+) -> None:
     """
-    Отправляет запрос кода авторизации штатным способом Telegram Desktop
-    (без мобильных флагов FlashCall/MissedCall) с обработкой DC-миграции.
+    Повторяет последовательность рукопожатия Telegram Desktop (InitConnection -> getNearestDc -> getConfig),
+    чтобы выбрать ближайший к прокси DC и проинициализировать соединение ДО отправки auth.sendCode.
     """
+    if api_params is not None:
+        _sync_client_init_fingerprint(client, api_params, phone=phone)
+    try:
+        if switch_nearest and GetNearestDcRequest is not None:
+            nearest = await asyncio.wait_for(client(GetNearestDcRequest()), timeout=10.0)
+            nearest_dc = getattr(nearest, "nearest_dc", None)
+            current_dc = getattr(getattr(client, "session", None), "dc_id", None)
+            if isinstance(nearest_dc, int) and nearest_dc > 0 and nearest_dc != current_dc:
+                logger.info(f"Pre-auth DC align -> nearest DC {nearest_dc} (from DC {current_dc})")
+                await client._switch_dc(nearest_dc)
+                if api_params is not None:
+                    _sync_client_init_fingerprint(client, api_params, phone=phone)
+    except Exception as e:
+        logger.debug(f"GetNearestDc warmup skipped: {e}")
+
+    try:
+        if GetConfigRequest is not None:
+            await asyncio.wait_for(client(GetConfigRequest()), timeout=10.0)
+        if GetAppConfigRequest is not None:
+            try:
+                await asyncio.wait_for(client(GetAppConfigRequest(hash=0)), timeout=8.0)
+            except TypeError:
+                await asyncio.wait_for(client(GetAppConfigRequest()), timeout=8.0)
+    except Exception as e:
+        logger.debug(f"GetConfig warmup skipped: {e}")
+
+
+async def _invoke_send_code(client: TelegramClient, phone: str, api_params: Any = None) -> Any:
+    code_settings_cls = getattr(tl_types, "CodeSettings", None)
+    if SendCodeRequest is not None and code_settings_cls is not None:
+        api_id = int(getattr(api_params, "api_id", None) or getattr(client, "api_id", None) or OFFICIAL_DESKTOP_API_ID)
+        api_hash = str(getattr(api_params, "api_hash", None) or getattr(client, "api_hash", None) or OFFICIAL_DESKTOP_API_HASH)
+        settings = code_settings_cls(
+            allow_flashcall=False,
+            current_number=False,
+            allow_app_hash=False,
+            allow_missed_call=False,
+            allow_firebase=False,
+        )
+        return await client(
+            SendCodeRequest(
+                phone_number=phone,
+                api_id=api_id,
+                api_hash=api_hash,
+                settings=settings,
+            )
+        )
+    return await client.send_code_request(phone)
+
+
+async def send_telegram_code(client: TelegramClient, phone: str, api_params: Any = None) -> Any:
+    """
+    Инициализирует штатное рукопожатие Telegram Desktop (lang_pack='tdesktop', tz_offset,
+    getNearestDc + getConfig) и отправляет auth.sendCode без антифрод-аномалий холодного сокета.
+    """
+    await _warmup_desktop_dc_handshake(client, api_params=api_params, phone=phone, switch_nearest=True)
+    await asyncio.sleep(0.35)
     for _ in range(3):
         try:
-            return await client.send_code_request(phone)
+            return await _invoke_send_code(client, phone, api_params=api_params)
         except (PhoneMigrateError, NetworkMigrateError) as migrate_err:
             logger.info(f"DC migration -> DC {migrate_err.new_dc} for {phone}")
             await client._switch_dc(migrate_err.new_dc)
-    return await client.send_code_request(phone)
+            await _warmup_desktop_dc_handshake(client, api_params=api_params, phone=phone, switch_nearest=False)
+            await asyncio.sleep(0.35)
+    return await _invoke_send_code(client, phone, api_params=api_params)
 
 
 ASIAN_8_COUNTRY_PREFIXES = (
@@ -7538,7 +7873,7 @@ async def start_bot_phone_auth(
         "started_at": time.time(),
     }
 
-    client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg)
+    client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg, phone=phone)
     log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
     try:
         logger.info(
@@ -9645,32 +9980,87 @@ async def finalize_webapp_auth_session(
 
 
 CLEAR_UNAUTHORIZED_MSG = (
-    "Очистка аккаунта не выполнена: у вас нет дополнительной подписки на очистку. "
+    "Очистка и автонастройка аккаунта не выполнены: у вас нет дополнительной подписки. "
     "Выполнено только разрешённое создание файлов."
 )
 
 
-def init_clear_job(user_id: int, is_qr: bool = False) -> Dict[str, Any]:
+def init_clear_job(
+    user_id: int,
+    is_qr: bool = False,
+    want_clear: bool = True,
+    autosetup_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    auto_cfg = normalize_autosetup_config(autosetup_cfg)
+    want_auto = has_autosetup_actions(auto_cfg)
+    if want_clear and want_auto:
+        mode = "clear_and_autosetup"
+    elif want_auto:
+        mode = "autosetup"
+    else:
+        mode = "clear"
+
+    steps: List[Dict[str, Any]] = [
+        {"id": "init", "label": "Проверка авторизованной сессии", "status": "active", "detail": ""}
+    ]
+    if want_clear:
+        steps.extend(
+            [
+                {"id": "chats", "label": "Очистка всех чатов, групп и каналов", "status": "pending", "detail": ""},
+                {"id": "contacts", "label": "Удаление всех контактов", "status": "pending", "detail": ""},
+                {"id": "blocked", "label": "Разблокировка чёрного списка", "status": "pending", "detail": ""},
+            ]
+        )
+    if auto_cfg["two_fa_mode"] == "set":
+        steps.append(
+            {"id": "twofa", "label": "Установка облачного пароля 2FA", "status": "pending", "detail": ""}
+        )
+    elif auto_cfg["two_fa_mode"] == "disable":
+        steps.append(
+            {"id": "twofa", "label": "Отключение облачного пароля 2FA", "status": "pending", "detail": ""}
+        )
+    if auto_cfg["privacy_nobody"]:
+        steps.append(
+            {"id": "privacy", "label": "Конфиденциальность: всё на «Никто»", "status": "pending", "detail": ""}
+        )
+
+    export_desc = (
+        "Создание TData / .session + .json (после очистки и автонастройки)"
+        if want_clear and want_auto
+        else (
+            "Создание TData / .session + .json (после автонастройки)"
+            if want_auto
+            else "Создание TData / .session + .json (после очистки)"
+        )
+    )
+    steps.append({"id": "export", "label": export_desc, "status": "pending", "detail": ""})
+
     job = {
         "job_id": secrets.token_hex(8),
         "user_id": user_id,
         "is_qr": is_qr,
+        "mode": mode,
         "status": "running",
         "percent": 3,
         "current_step": "init",
-        "steps": [
-            {"id": "init", "label": "Проверка авторизованной сессии", "status": "active", "detail": ""},
-            {"id": "chats", "label": "Очистка всех чатов, групп и каналов", "status": "pending", "detail": ""},
-            {"id": "contacts", "label": "Удаление всех контактов", "status": "pending", "detail": ""},
-            {"id": "blocked", "label": "Разблокировка чёрного списка", "status": "pending", "detail": ""},
-            {"id": "export", "label": "Создание TData / .session + .json (после очистки)", "status": "pending", "detail": ""},
-        ],
+        "steps": steps,
         "summary": {
             "chats_deleted": 0,
             "chats_total": 0,
             "contacts_deleted": 0,
             "unblocked": 0,
         },
+        "autosetup_summary": {
+            "two_fa_action": auto_cfg["two_fa_mode"],
+            "two_fa_ok": None,
+            "two_fa_detail": "",
+            "privacy_enabled": bool(auto_cfg["privacy_nobody"]),
+            "privacy_ok": None,
+            "privacy_updated": 0,
+            "privacy_total": 0,
+            "privacy_detail": "",
+        },
+        "clear_denied_message": None,
         "result": None,
         "error": None,
         "updated_at": time.time(),
@@ -9686,17 +10076,19 @@ def update_clear_job_step(
     *,
     detail: str = "",
     completed_steps: Optional[List[str]] = None,
+    step_status: str = "active",
 ) -> None:
     done_set = set(completed_steps or [])
     for st in job["steps"]:
         sid = st["id"]
-        if sid in done_set:
+        if sid in done_set and st["status"] != "error":
             st["status"] = "done"
         elif sid == active_step_id:
-            st["status"] = "active"
+            if st["status"] != "error" or step_status == "error":
+                st["status"] = step_status
             if detail:
                 st["detail"] = detail
-        elif st["status"] != "done":
+        elif st["status"] not in ("done", "error"):
             st["status"] = "pending"
         if sid == active_step_id and detail:
             st["detail"] = detail
@@ -9706,11 +10098,15 @@ def update_clear_job_step(
 
 
 async def perform_account_cleanup(
-    client: TelegramClient, job: Dict[str, Any]
+    client: TelegramClient,
+    job: Dict[str, Any],
+    pct_start: int = 6,
+    pct_end: int = 90,
+    complete_to_export: bool = True,
 ) -> Dict[str, int]:
     """
     Выполняет полную очистку аккаунта Telegram (все чаты/диалоги, все контакты, чёрный список)
-    строго ДО создания и экспорта файлов TData/.session/StringSession.
+    строго ДО автонастройки и экспорта файлов TData/.session/StringSession.
     """
     summary = {
         "chats_deleted": 0,
@@ -9718,11 +10114,19 @@ async def perform_account_cleanup(
         "contacts_deleted": 0,
         "unblocked": 0,
     }
+    span = max(10, pct_end - pct_start)
+    p_init = pct_start
+    p_chats_start = pct_start + int(span * 0.08)
+    p_chats_end = pct_start + int(span * 0.58)
+    p_contacts_start = pct_start + int(span * 0.62)
+    p_contacts_end = pct_start + int(span * 0.80)
+    p_blocked_start = pct_start + int(span * 0.82)
+    p_blocked_end = pct_end
 
-    update_clear_job_step(job, "init", 6, detail="Соединение установлено")
+    update_clear_job_step(job, "init", p_init, detail="Соединение установлено")
     me = await asyncio.wait_for(client.get_me(), timeout=15.0)
     me_id = getattr(me, "id", None)
-    update_clear_job_step(job, "chats", 10, detail="Сканирование диалогов...", completed_steps=["init"])
+    update_clear_job_step(job, "chats", p_chats_start, detail="Сканирование диалогов...", completed_steps=["init"])
 
     # 1. Очистка всех диалогов (личные, боты, группы, каналы, архив)
     dialogs: List[Any] = []
@@ -9734,7 +10138,7 @@ async def perform_account_cleanup(
     total_dialogs = len(dialogs)
     summary["chats_total"] = total_dialogs
     job["summary"] = dict(summary)
-    update_clear_job_step(job, "chats", 14, detail=f"Найдено диалогов: {total_dialogs}")
+    update_clear_job_step(job, "chats", p_chats_start + 2, detail=f"Найдено диалогов: {total_dialogs}")
 
     for idx, dialog in enumerate(dialogs, start=1):
         target_peer = getattr(dialog, "input_entity", None) or getattr(dialog, "entity", None)
@@ -9766,7 +10170,7 @@ async def perform_account_cleanup(
             if deleted:
                 summary["chats_deleted"] += 1
 
-        pct = 14 + int((idx / max(1, total_dialogs)) * 41)
+        pct = p_chats_start + 2 + int((idx / max(1, total_dialogs)) * max(1, p_chats_end - p_chats_start - 2))
         job["summary"] = dict(summary)
         update_clear_job_step(
             job,
@@ -9777,13 +10181,13 @@ async def perform_account_cleanup(
         await asyncio.sleep(0.06)
 
     if total_dialogs == 0:
-        update_clear_job_step(job, "chats", 55, detail="Чаты отсутствуют")
+        update_clear_job_step(job, "chats", p_chats_end, detail="Чаты отсутствуют")
 
     # 2. Удаление всех контактов
     update_clear_job_step(
         job,
         "contacts",
-        58,
+        p_contacts_start,
         detail="Загрузка контактов...",
         completed_steps=["init", "chats"],
     )
@@ -9813,7 +10217,10 @@ async def perform_account_cleanup(
                             pass
                 except Exception as e:
                     logger.warning(f"DeleteContactsRequest chunk error: {e}")
-                pct = 60 + int((min(total_contacts, start + len(chunk)) / total_contacts) * 14)
+                pct = p_contacts_start + int(
+                    (min(total_contacts, start + len(chunk)) / total_contacts)
+                    * max(1, p_contacts_end - p_contacts_start)
+                )
                 job["summary"] = dict(summary)
                 update_clear_job_step(
                     job,
@@ -9822,7 +10229,7 @@ async def perform_account_cleanup(
                     detail=f"Удалено контактов: {summary['contacts_deleted']} из {total_contacts}",
                 )
         else:
-            update_clear_job_step(job, "contacts", 74, detail="Контакты отсутствуют")
+            update_clear_job_step(job, "contacts", p_contacts_end, detail="Контакты отсутствуют")
 
         if ResetSavedRequest is not None:
             try:
@@ -9831,13 +10238,13 @@ async def perform_account_cleanup(
                 pass
     except Exception as e:
         logger.warning(f"Account cleanup contacts error: {e}")
-        update_clear_job_step(job, "contacts", 74, detail="Завершено с пропуском недоступных")
+        update_clear_job_step(job, "contacts", p_contacts_end, detail="Завершено с пропуском недоступных")
 
     # 3. Очистка чёрного списка
     update_clear_job_step(
         job,
         "blocked",
-        76,
+        p_blocked_start,
         detail="Проверка чёрного списка...",
         completed_steps=["init", "chats", "contacts"],
     )
@@ -9879,25 +10286,279 @@ async def perform_account_cleanup(
                 update_clear_job_step(
                     job,
                     "blocked",
-                    82,
+                    min(p_blocked_end - 1, p_blocked_start + 3),
                     detail=f"Разблокировано: {summary['unblocked']}",
                 )
                 await asyncio.sleep(0.05)
             if round_unblocked == 0:
                 break
         if summary["unblocked"] == 0:
-            update_clear_job_step(job, "blocked", 88, detail="Чёрный список пуст")
+            update_clear_job_step(job, "blocked", p_blocked_end, detail="Чёрный список пуст")
     except Exception as e:
         logger.warning(f"Account cleanup blocked users error: {e}")
 
     job["summary"] = dict(summary)
-    update_clear_job_step(
-        job,
-        "export",
-        90,
-        detail="Очистка завершена, собираю файлы аккаунта...",
-        completed_steps=["init", "chats", "contacts", "blocked"],
-    )
+    if complete_to_export:
+        update_clear_job_step(
+            job,
+            "export",
+            pct_end,
+            detail="Очистка завершена, собираю файлы аккаунта...",
+            completed_steps=["init", "chats", "contacts", "blocked"],
+        )
+    else:
+        update_clear_job_step(
+            job,
+            "blocked",
+            pct_end,
+            detail=f"Очистка завершена (чатов: {summary['chats_deleted']}, контактов: {summary['contacts_deleted']})",
+            completed_steps=["init", "chats", "contacts", "blocked"],
+        )
+    return summary
+
+
+PRIVACY_NOBODY_RULES: List[Tuple[str, str, bool]] = [
+    ("InputPrivacyKeyStatusTimestamp", "Время захода", False),
+    ("InputPrivacyKeyPhoneNumber", "Номер телефона", False),
+    ("InputPrivacyKeyAddedByPhone", "Поиск по номеру", True),
+    ("InputPrivacyKeyProfilePhoto", "Фото профиля", False),
+    ("InputPrivacyKeyForwards", "Пересылка сообщений", False),
+    ("InputPrivacyKeyPhoneCall", "Звонки", False),
+    ("InputPrivacyKeyPhoneP2P", "P2P в звонках", False),
+    ("InputPrivacyKeyChatInvite", "Группы и каналы", False),
+    ("InputPrivacyKeyVoiceMessages", "Голосовые сообщения", False),
+    ("InputPrivacyKeyAbout", "О себе", False),
+    ("InputPrivacyKeyBirthday", "День рождения", False),
+]
+
+
+async def perform_account_autosetup(
+    client: TelegramClient,
+    session_data: Dict[str, Any],
+    job: Dict[str, Any],
+    autosetup_cfg: Dict[str, Any],
+    pct_start: int = 15,
+    pct_end: int = 90,
+) -> Dict[str, Any]:
+    """
+    Выполняет автонастройку аккаунта Telegram строго ПОСЛЕ очистки (если включена)
+    и ДО генерации итоговых файлов (TData / .session + .json / StringSession).
+    """
+    cfg = normalize_autosetup_config(autosetup_cfg)
+    two_fa_mode = cfg["two_fa_mode"]
+    want_privacy = bool(cfg["privacy_nobody"])
+    summary = dict(job.get("autosetup_summary") or {})
+    summary["two_fa_action"] = two_fa_mode
+    summary["privacy_enabled"] = want_privacy
+
+    span = max(10, pct_end - pct_start)
+    p_twofa = pct_start
+    p_privacy_start = pct_start + (int(span * 0.35) if two_fa_mode in ("set", "disable") else 0)
+    p_privacy_end = pct_end
+
+    # 1. Настройка 2FA (установка или отключение)
+    if two_fa_mode == "set":
+        update_clear_job_step(job, "twofa", p_twofa, detail="Устанавливаю облачный пароль 2FA...")
+        new_pwd = cfg["two_fa_password"]
+        hint = cfg["two_fa_hint"]
+        current_pwd = session_data.get("2fa")
+        if not new_pwd.strip():
+            summary["two_fa_ok"] = False
+            summary["two_fa_detail"] = "Не указан пароль 2FA для установки"
+            update_clear_job_step(
+                job,
+                "twofa",
+                p_privacy_start,
+                detail=summary["two_fa_detail"],
+                step_status="error",
+            )
+        else:
+            try:
+                if current_pwd:
+                    await asyncio.wait_for(
+                        client.edit_2fa(current_password=current_pwd, new_password=new_pwd, hint=hint),
+                        timeout=20.0,
+                    )
+                else:
+                    await asyncio.wait_for(
+                        client.edit_2fa(new_password=new_pwd, hint=hint),
+                        timeout=20.0,
+                    )
+                session_data["2fa"] = new_pwd
+                summary["two_fa_ok"] = True
+                summary["two_fa_detail"] = "Облачный пароль 2FA установлен"
+                update_clear_job_step(
+                    job,
+                    "twofa",
+                    p_privacy_start,
+                    detail=summary["two_fa_detail"],
+                    completed_steps=["twofa"],
+                )
+            except PasswordHashInvalidError:
+                summary["two_fa_ok"] = False
+                summary["two_fa_detail"] = "На аккаунте уже установлен другой пароль 2FA"
+                update_clear_job_step(
+                    job,
+                    "twofa",
+                    p_privacy_start,
+                    detail=summary["two_fa_detail"],
+                    step_status="error",
+                )
+            except Exception as e:
+                logger.warning(f"Autosetup set 2FA error: {e}")
+                summary["two_fa_ok"] = False
+                summary["two_fa_detail"] = f"Ошибка установки 2FA: {str(e)[:120]}"
+                update_clear_job_step(
+                    job,
+                    "twofa",
+                    p_privacy_start,
+                    detail=summary["two_fa_detail"],
+                    step_status="error",
+                )
+
+    elif two_fa_mode == "disable":
+        update_clear_job_step(job, "twofa", p_twofa, detail="Проверяю статус облачного пароля...")
+        try:
+            pwd_info = await asyncio.wait_for(client(GetPasswordRequest()), timeout=15.0)
+            has_existing_pwd = bool(getattr(pwd_info, "has_password", False))
+        except Exception:
+            has_existing_pwd = True
+
+        if not has_existing_pwd:
+            session_data["2fa"] = None
+            summary["two_fa_ok"] = True
+            summary["two_fa_detail"] = "2FA на аккаунте уже отключена"
+            update_clear_job_step(
+                job,
+                "twofa",
+                p_privacy_start,
+                detail=summary["two_fa_detail"],
+                completed_steps=["twofa"],
+            )
+        else:
+            candidates: List[str] = []
+            if cfg["two_fa_password"]:
+                candidates.append(cfg["two_fa_password"])
+            if session_data.get("2fa") and str(session_data.get("2fa")) not in candidates:
+                candidates.append(str(session_data.get("2fa")))
+            if not candidates:
+                summary["two_fa_ok"] = False
+                summary["two_fa_detail"] = "Не указан текущий пароль для отключения 2FA"
+                update_clear_job_step(
+                    job,
+                    "twofa",
+                    p_privacy_start,
+                    detail=summary["two_fa_detail"],
+                    step_status="error",
+                )
+            else:
+                disabled_ok = False
+                last_err = ""
+                for cand in candidates:
+                    try:
+                        await asyncio.wait_for(
+                            client.edit_2fa(current_password=cand, new_password=None),
+                            timeout=20.0,
+                        )
+                        disabled_ok = True
+                        break
+                    except PasswordHashInvalidError:
+                        last_err = "Неверный текущий пароль 2FA"
+                    except Exception as e:
+                        last_err = str(e)[:120]
+                if disabled_ok:
+                    session_data["2fa"] = None
+                    summary["two_fa_ok"] = True
+                    summary["two_fa_detail"] = "Облачный пароль 2FA отключён"
+                    update_clear_job_step(
+                        job,
+                        "twofa",
+                        p_privacy_start,
+                        detail=summary["two_fa_detail"],
+                        completed_steps=["twofa"],
+                    )
+                else:
+                    summary["two_fa_ok"] = False
+                    summary["two_fa_detail"] = last_err or "Не удалось отключить 2FA"
+                    update_clear_job_step(
+                        job,
+                        "twofa",
+                        p_privacy_start,
+                        detail=summary["two_fa_detail"],
+                        step_status="error",
+                    )
+
+    # 2. Настройка конфиденциальности: всё на "Никто"
+    if want_privacy:
+        disallow_cls = getattr(tl_types, "InputPrivacyValueDisallowAll", None)
+        allow_contacts_cls = getattr(tl_types, "InputPrivacyValueAllowContacts", None)
+        resolved_keys: List[Tuple[Any, str, bool]] = []
+        for cls_name, label, fallback_contacts in PRIVACY_NOBODY_RULES:
+            k_cls = getattr(tl_types, cls_name, None)
+            if k_cls is not None:
+                resolved_keys.append((k_cls, label, fallback_contacts))
+
+        total_keys = len(resolved_keys)
+        updated_count = 0
+        summary["privacy_total"] = total_keys
+        update_clear_job_step(
+            job,
+            "privacy",
+            p_privacy_start,
+            detail="Применяю «Никто» ко всем разделам конфиденциальности...",
+        )
+        if disallow_cls is not None and total_keys > 0:
+            for idx, (k_cls, label, fallback_contacts) in enumerate(resolved_keys, start=1):
+                applied = False
+                for attempt_rule in ([disallow_cls()] + ([allow_contacts_cls()] if fallback_contacts and allow_contacts_cls else [])):
+                    try:
+                        await asyncio.wait_for(
+                            client(SetPrivacyRequest(key=k_cls(), rules=[attempt_rule])),
+                            timeout=12.0,
+                        )
+                        applied = True
+                        break
+                    except FloodWaitError as fw:
+                        if fw.seconds <= 10:
+                            await asyncio.sleep(fw.seconds + 0.5)
+                            try:
+                                await asyncio.wait_for(
+                                    client(SetPrivacyRequest(key=k_cls(), rules=[attempt_rule])),
+                                    timeout=12.0,
+                                )
+                                applied = True
+                                break
+                            except Exception:
+                                pass
+                        break
+                    except Exception:
+                        continue
+                if applied:
+                    updated_count += 1
+                pct = p_privacy_start + int((idx / max(1, total_keys)) * max(1, p_privacy_end - p_privacy_start))
+                summary["privacy_updated"] = updated_count
+                job["autosetup_summary"] = dict(summary)
+                update_clear_job_step(
+                    job,
+                    "privacy",
+                    pct,
+                    detail=f"{label}: {'Никто ✓' if applied else 'пропущено'} ({updated_count}/{total_keys})",
+                )
+                await asyncio.sleep(0.05)
+
+        summary["privacy_ok"] = updated_count > 0
+        summary["privacy_updated"] = updated_count
+        summary["privacy_detail"] = f"Установлено «Никто» в {updated_count} из {total_keys} разделов"
+        update_clear_job_step(
+            job,
+            "privacy",
+            p_privacy_end,
+            detail=summary["privacy_detail"],
+            completed_steps=["privacy"] if updated_count > 0 else [],
+            step_status="active" if updated_count > 0 else "error",
+        )
+
+    job["autosetup_summary"] = dict(summary)
     return summary
 
 
@@ -9909,30 +10570,73 @@ async def run_webapp_clear_and_export_job(
         if not session_data:
             raise ValueError("Сессия авторизации не найдена.")
         client: TelegramClient = session_data["client"]
-        summary = await perform_account_cleanup(client, job)
+        mode = str(job.get("mode") or "clear")
+        want_clear = mode in ("clear", "clear_and_autosetup")
+        want_auto = mode in ("autosetup", "clear_and_autosetup")
+        autosetup_cfg = session_data.get("autosetup") or {}
 
+        clear_summary: Optional[Dict[str, int]] = None
+        autosetup_summary: Optional[Dict[str, Any]] = None
+
+        if want_clear:
+            clear_summary = await perform_account_cleanup(
+                client,
+                job,
+                pct_start=6,
+                pct_end=58 if want_auto else 90,
+                complete_to_export=not want_auto,
+            )
+        else:
+            update_clear_job_step(
+                job,
+                "init",
+                12,
+                detail="Сессия подтверждена, запуск автонастройки...",
+                completed_steps=["init"],
+            )
+
+        if want_auto:
+            autosetup_summary = await perform_account_autosetup(
+                client,
+                session_data,
+                job,
+                autosetup_cfg,
+                pct_start=60 if want_clear else 16,
+                pct_end=90,
+            )
+
+        completed_before_export = [
+            st["id"] for st in job.get("steps", []) if st.get("id") != "export" and st.get("status") != "error"
+        ]
         update_clear_job_step(
             job,
             "export",
             94,
             detail="Экспорт TData / .session / StringSession...",
-            completed_steps=["init", "chats", "contacts", "blocked"],
+            completed_steps=completed_before_export,
         )
         done_res = await finalize_webapp_auth_session(user_id, username)
-        done_res["clear_summary"] = summary
+        if clear_summary is not None:
+            done_res["clear_summary"] = clear_summary
+        if autosetup_summary is not None:
+            done_res["autosetup_summary"] = autosetup_summary
+        if job.get("clear_denied_message"):
+            done_res["clear_denied_message"] = job["clear_denied_message"]
 
         for st in job["steps"]:
-            st["status"] = "done"
+            if st["status"] != "error":
+                st["status"] = "done"
             if st["id"] == "export":
                 st["detail"] = "Файлы успешно собраны"
+        job["current_step"] = "export"
         job["percent"] = 100
         job["status"] = "done"
         job["result"] = done_res
         job["updated_at"] = time.time()
     except Exception as e:
-        logger.warning(f"WebApp clear+export job failed for {user_id}: {e}")
+        logger.warning(f"WebApp clear+autosetup+export job failed for {user_id}: {e}")
         job["status"] = "error"
-        job["error"] = f"Ошибка во время очистки аккаунта: {e}"
+        job["error"] = f"Ошибка при обработке аккаунта: {e}"
         job["updated_at"] = time.time()
         await cleanup_webapp_auth_session(user_id)
 
@@ -9954,19 +10658,27 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
                 current = webapp_auth_sessions.get(user_id)
                 if not current or current.get("client") is not client:
                     return
+                has_extra_access = has_user_clear_access(user_id, username)
                 want_clear = bool(current.get("clear_account"))
-                if want_clear:
-                    if has_user_clear_access(user_id, username):
-                        job = init_clear_job(user_id, is_qr=True)
-                        current["qr_state"] = "cleaning"
-                        await run_webapp_clear_and_export_job(user_id, username, job)
-                        return
-                    res = await finalize_webapp_auth_session(user_id, username)
-                    res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
-                    current["qr_state"] = "done"
-                    current["qr_result"] = res
+                want_clear_allowed = want_clear and has_extra_access
+                auto_cfg = current.get("autosetup") or {}
+                want_auto = has_autosetup_actions(auto_cfg)
+                want_auto_allowed = want_auto and has_extra_access
+                if want_clear_allowed or want_auto_allowed:
+                    job = init_clear_job(
+                        user_id,
+                        is_qr=True,
+                        want_clear=want_clear_allowed,
+                        autosetup_cfg=auto_cfg if want_auto_allowed else {},
+                    )
+                    if (want_clear and not want_clear_allowed) or (want_auto and not want_auto_allowed):
+                        job["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
+                    current["qr_state"] = "cleaning"
+                    await run_webapp_clear_and_export_job(user_id, username, job)
                     return
                 res = await finalize_webapp_auth_session(user_id, username)
+                if (want_clear and not want_clear_allowed) or (want_auto and not want_auto_allowed):
+                    res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
                 current["qr_state"] = "done"
                 current["qr_result"] = res
                 return
@@ -10009,21 +10721,126 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         uname = user.get("username")
         await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.5)
         open_t = find_open_ticket_by_user(uid)
+        has_extra = has_user_clear_access(uid, uname)
         return web.json_response(
             {
                 "user": user,
                 "access": serialize_access_summary(uid, uname),
                 "proxy": serialize_proxy_summary(uid),
                 "ui_settings": serialize_ui_settings(),
+                "autosettings": serialize_user_autosettings(uid) if has_extra else empty_user_autosettings(),
                 "announcements": serialize_active_announcements(),
                 "admin_contact": ADMIN_CONTACT,
                 "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
             }
         )
 
+    def _persist_autosetup_for_user(
+        uid: int, uname: Optional[str], body: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        if not has_user_clear_access(uid, uname):
+            return normalize_autosetup_config({}), None
+        auto_cfg = normalize_autosetup_config(body.get("autosetup"))
+        if auto_cfg["two_fa_mode"] == "set" and not auto_cfg["two_fa_password"].strip():
+            return auto_cfg, "Укажите пароль для установки 2FA в автонастройке."
+        if "autosetup" in body and isinstance(body.get("autosetup"), dict):
+            rec = get_user_autosettings_record(uid)
+            rec["two_fa_mode"] = auto_cfg["two_fa_mode"]
+            rec["two_fa_hint"] = auto_cfg["two_fa_hint"]
+            rec["privacy_nobody"] = auto_cfg["privacy_nobody"]
+            if auto_cfg["two_fa_mode"] in ("set", "disable") and auto_cfg["two_fa_password"].strip():
+                saved_entry = upsert_user_saved_2fa_password(uid, auto_cfg["two_fa_password"])
+                if saved_entry:
+                    if auto_cfg["two_fa_mode"] == "set":
+                        rec["selected_set_password_id"] = saved_entry["id"]
+                    else:
+                        rec["selected_disable_password_id"] = saved_entry["id"]
+            rec["updated_at"] = time.time()
+            save_user_autosettings_db()
+        return auto_cfg, None
+
+    async def handle_autosettings_save(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        if not has_user_clear_access(uid, uname):
+            return web.json_response(
+                {"error": "Доступ к автонастройке открыт только при наличии дополнительной подписки на очистку."},
+                status=403,
+            )
+        body = await read_json_body(request)
+        rec = get_user_autosettings_record(uid)
+        if "two_fa_mode" in body:
+            mode = str(body.get("two_fa_mode") or "none").strip().lower()
+            rec["two_fa_mode"] = mode if mode in ("none", "set", "disable") else "none"
+        if "two_fa_hint" in body:
+            rec["two_fa_hint"] = str(body.get("two_fa_hint") or "").strip()[:64]
+        if "privacy_nobody" in body:
+            rec["privacy_nobody"] = bool(body.get("privacy_nobody"))
+        if "selected_set_password_id" in body:
+            rec["selected_set_password_id"] = str(body.get("selected_set_password_id") or "")[:24] or None
+        if "selected_disable_password_id" in body:
+            rec["selected_disable_password_id"] = str(body.get("selected_disable_password_id") or "")[:24] or None
+        pwd_val = str(body.get("two_fa_password") or "")[:128]
+        if bool(body.get("save_password")) and pwd_val.strip():
+            entry = upsert_user_saved_2fa_password(
+                uid, pwd_val, label=str(body.get("password_label") or "").strip() or None
+            )
+            if entry:
+                if rec.get("two_fa_mode") == "disable":
+                    rec["selected_disable_password_id"] = entry["id"]
+                else:
+                    rec["selected_set_password_id"] = entry["id"]
+        rec["updated_at"] = time.time()
+        save_user_autosettings_db()
+        return web.json_response({"ok": True, "autosettings": serialize_user_autosettings(uid)})
+
+    async def handle_autosettings_password_save(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        if not has_user_clear_access(uid, uname):
+            return web.json_response(
+                {"error": "Доступ к автонастройке открыт только при наличии дополнительной подписки на очистку."},
+                status=403,
+            )
+        body = await read_json_body(request)
+        pwd_val = str(body.get("password") or "")[:128]
+        if not pwd_val.strip():
+            return web.json_response({"error": "Введите пароль 2FA для сохранения."}, status=400)
+        label = str(body.get("label") or "").strip()[:40] or None
+        entry = upsert_user_saved_2fa_password(uid, pwd_val, label=label)
+        target_mode = str(body.get("target_mode") or "").strip().lower()
+        if entry and target_mode in ("set", "disable"):
+            rec = get_user_autosettings_record(uid)
+            if target_mode == "set":
+                rec["selected_set_password_id"] = entry["id"]
+            else:
+                rec["selected_disable_password_id"] = entry["id"]
+            save_user_autosettings_db()
+        return web.json_response(
+            {"ok": True, "entry": entry, "autosettings": serialize_user_autosettings(uid)}
+        )
+
+    async def handle_autosettings_password_delete(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        if not has_user_clear_access(uid, uname):
+            return web.json_response(
+                {"error": "Доступ к автонастройке открыт только при наличии дополнительной подписки на очистку."},
+                status=403,
+            )
+        body = await read_json_body(request)
+        pid = str(body.get("id") or "").strip()
+        if not pid or not delete_user_saved_2fa_password(uid, pid):
+            return web.json_response({"error": "Сохранённый пароль не найден."}, status=404)
+        return web.json_response({"ok": True, "autosettings": serialize_user_autosettings(uid)})
+
     async def handle_auth_send_code(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
+        uname = user.get("username")
         body = await read_json_body(request)
 
         phone = normalize_phone(str(body.get("phone") or ""))
@@ -10037,6 +10854,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
         clear_account = bool(body.get("clear_account", False))
+        autosetup_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
+        if auto_err:
+            return web.json_response({"error": auto_err}, status=400)
 
         proxy_action = str(body.get("proxy_action") or "").strip()
         supports_proxy_check = bool(body.get("supports_proxy_check"))
@@ -10122,7 +10942,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "started_at": time.time(),
             }
 
-            client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg)
+            client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg, phone=phone)
             log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
             try:
                 logger.info(
@@ -10140,6 +10960,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "phone": phone,
                     "format": chosen_format,
                     "clear_account": clear_account,
+                    "autosetup": autosetup_cfg,
                     "2fa": None,
                     "api": api_params,
                     "api_profile": profile_name,
@@ -10264,16 +11085,28 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         )
 
     async def complete_webapp_login_response(uid: int, uname: Optional[str], session_data: Dict[str, Any]) -> web.Response:
+        has_extra_access = has_user_clear_access(uid, uname)
         want_clear = bool(session_data.get("clear_account"))
-        if want_clear:
-            if has_user_clear_access(uid, uname):
-                job = init_clear_job(uid, is_qr=False)
-                asyncio.create_task(run_webapp_clear_and_export_job(uid, uname, job))
-                return web.json_response({"stage": "cleaning", "clear_job": job})
-            done_res = await finalize_webapp_auth_session(uid, uname)
-            done_res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
-            return web.json_response({"stage": "done", "result": done_res})
+        want_clear_allowed = want_clear and has_extra_access
+        auto_cfg = session_data.get("autosetup") or {}
+        want_auto = has_autosetup_actions(auto_cfg)
+        want_auto_allowed = want_auto and has_extra_access
+
+        if want_clear_allowed or want_auto_allowed:
+            job = init_clear_job(
+                uid,
+                is_qr=False,
+                want_clear=want_clear_allowed,
+                autosetup_cfg=auto_cfg if want_auto_allowed else {},
+            )
+            if (want_clear and not want_clear_allowed) or (want_auto and not want_auto_allowed):
+                job["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
+            asyncio.create_task(run_webapp_clear_and_export_job(uid, uname, job))
+            return web.json_response({"stage": "cleaning", "clear_job": job})
+
         done_res = await finalize_webapp_auth_session(uid, uname)
+        if (want_clear and not want_clear_allowed) or (want_auto and not want_auto_allowed):
+            done_res["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
         return web.json_response({"stage": "done", "result": done_res})
 
     async def handle_auth_sign_in(request: web.Request) -> web.Response:
@@ -10290,6 +11123,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             if "clear_account" in body:
                 session_data["clear_account"] = bool(body.get("clear_account"))
+            if "autosetup" in body and isinstance(body.get("autosetup"), dict):
+                auto_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
+                if auto_err:
+                    return web.json_response({"error": auto_err}, status=400)
+                session_data["autosetup"] = auto_cfg
 
             client: TelegramClient = session_data["client"]
 
@@ -10354,6 +11192,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
         clear_account = bool(body.get("clear_account", False))
+        autosetup_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
+        if auto_err:
+            return web.json_response({"error": auto_err}, status=400)
 
         async with get_webapp_auth_lock(uid):
             webapp_clear_jobs.pop(uid, None)
@@ -10376,6 +11217,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "phone": None,
                     "format": chosen_format,
                     "clear_account": clear_account,
+                    "autosetup": autosetup_cfg,
                     "2fa": None,
                     "api": api_params,
                     "api_profile": profile_name,
@@ -11161,13 +12003,21 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         rgb = body.get("clear_rgb")
         if not isinstance(rgb, list) or len(rgb) != 3:
             return web.json_response({"error": "Укажите массив [R, G, B] от 0 до 255."}, status=400)
+        rgb_secondary = body.get("clear_rgb_secondary")
+        if rgb_secondary is not None and (not isinstance(rgb_secondary, list) or len(rgb_secondary) != 3):
+            return web.json_response({"error": "Укажите второй цвет [R, G, B] от 0 до 255."}, status=400)
         mode = str(body.get("clear_rgb_mode") or "custom").strip().lower()
-        if mode not in ("custom", "rainbow"):
+        if mode not in ("custom", "gradient", "rainbow"):
             mode = "custom"
         ui_settings_db.update(
             normalize_ui_settings(
                 {
                     "clear_rgb": rgb,
+                    "clear_rgb_secondary": (
+                        rgb_secondary
+                        if rgb_secondary is not None
+                        else ui_settings_db.get("clear_rgb_secondary", [168, 85, 247])
+                    ),
                     "clear_rgb_mode": mode,
                     "updated_at": time.time(),
                 }
@@ -11674,6 +12524,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/auth/qr/start", handle_auth_qr_start)
     app.router.add_get("/api/webapp/auth/qr/status", handle_auth_qr_status)
     app.router.add_post("/api/webapp/auth/cancel", handle_auth_cancel)
+    app.router.add_post("/api/webapp/autosettings/save", handle_autosettings_save)
+    app.router.add_post("/api/webapp/autosettings/passwords/save", handle_autosettings_password_save)
+    app.router.add_post("/api/webapp/autosettings/passwords/delete", handle_autosettings_password_delete)
     app.router.add_post("/api/webapp/convert/session", handle_convert_session)
     app.router.add_post("/api/webapp/convert/tdata/inspect", handle_convert_tdata_inspect)
     app.router.add_post("/api/webapp/convert/tdata/run", handle_convert_tdata_run)
@@ -11796,6 +12649,7 @@ async def main():
     load_announcements_db()
     load_known_users_db()
     load_error_reports_db()
+    load_user_autosettings_db()
     load_ui_settings_db()
 
     asyncio.create_task(enrich_proxies_country_metadata(timeout_sec=4.0))
