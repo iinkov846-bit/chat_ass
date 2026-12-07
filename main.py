@@ -19,7 +19,7 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -1663,31 +1663,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     if public_proxies_raw is not None:
         try:
             parsed_pub = json.loads(public_proxies_raw.decode("utf-8"))
-            if isinstance(parsed_pub, list):
-                cleaned_pub: List[Dict[str, Any]] = []
-                for item in parsed_pub:
-                    if isinstance(item, dict) and isinstance(item.get("url"), str):
-                        pub_entry: Dict[str, Any] = {
-                            "id": str(item.get("id") or secrets.token_hex(4)),
-                            "label": str(item.get("label") or "Публичный прокси")[:40],
-                            "url": item["url"],
-                            "enabled": bool(item.get("enabled", True)),
-                            "created_at": float(item.get("created_at") or time.time()),
-                        }
-                        if isinstance(item.get("country_code"), str) and len(item["country_code"].strip()) == 2:
-                            pub_entry["country_code"] = item["country_code"].strip().upper()
-                        if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
-                            pub_entry["external_ip"] = item["external_ip"].strip()
-                        if isinstance(item.get("last_test_ok"), bool):
-                            pub_entry["last_test_ok"] = item["last_test_ok"]
-                        if isinstance(item.get("last_test_detail"), str):
-                            pub_entry["last_test_detail"] = item["last_test_detail"][:300]
-                        if item.get("last_tested_at") is not None:
-                            try:
-                                pub_entry["last_tested_at"] = float(item["last_tested_at"])
-                            except (TypeError, ValueError):
-                                pass
-                        cleaned_pub.append(pub_entry)
+            cleaned_pub, _ = _normalize_public_proxies_list(parsed_pub)
+            if isinstance(parsed_pub, (list, dict)):
                 public_proxies_db = cleaned_pub
                 save_public_proxies_db()
         except Exception as e:
@@ -1949,7 +1926,7 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🩸 Открыть Crimson Studio",
+                    text="✨ Открыть Mini App",
                     web_app=WebAppInfo(url=webapp_url),
                 )
             ]
@@ -2021,7 +1998,7 @@ def get_settings_hub_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🌐 Персональный прокси", callback_data="open_proxy_settings"
+                    text="🌐 Прокси (публ. и свой)", callback_data="open_proxy_settings"
                 )
             ],
             [
@@ -2552,8 +2529,77 @@ def save_public_proxies_db() -> None:
     os.replace(tmp_path, PUBLIC_PROXIES_FILE)
 
 
+def _coerce_proxy_enabled(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("false", "0", "no", "off", "disabled"):
+            return False
+        if low in ("true", "1", "yes", "on", "enabled"):
+            return True
+    return default
+
+
+def _normalize_public_proxies_list(raw_data: Any) -> Tuple[List[Dict[str, Any]], bool]:
+    items = raw_data
+    if isinstance(raw_data, dict):
+        for key in ("proxies", "public_proxies", "items"):
+            if isinstance(raw_data.get(key), list):
+                items = raw_data[key]
+                break
+    if not isinstance(items, list):
+        return [], False
+    cleaned: List[Dict[str, Any]] = []
+    repaired = False
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        raw_url = item["url"].strip()
+        if not raw_url:
+            continue
+        norm_url, _pdict = parse_proxy_string(raw_url)
+        final_url = norm_url or raw_url
+        if norm_url and norm_url != raw_url:
+            repaired = True
+        raw_id = str(item.get("id") or "").strip()
+        if not raw_id:
+            raw_id = secrets.token_hex(4)
+            repaired = True
+        try:
+            created_at = float(item.get("created_at") or time.time())
+        except (TypeError, ValueError):
+            created_at = time.time()
+        pub_entry: Dict[str, Any] = {
+            "id": raw_id,
+            "label": str(item.get("label") or "Публичный прокси").strip()[:40] or "Публичный прокси",
+            "url": final_url,
+            "enabled": _coerce_proxy_enabled(item.get("enabled", True), default=True),
+            "created_at": created_at,
+        }
+        if isinstance(item.get("country_code"), str) and len(item["country_code"].strip()) == 2:
+            pub_entry["country_code"] = item["country_code"].strip().upper()
+        if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
+            pub_entry["external_ip"] = item["external_ip"].strip()
+        if isinstance(item.get("last_test_ok"), bool):
+            pub_entry["last_test_ok"] = item["last_test_ok"]
+        if isinstance(item.get("last_test_detail"), str):
+            pub_entry["last_test_detail"] = item["last_test_detail"][:300]
+        if item.get("last_tested_at") is not None:
+            try:
+                pub_entry["last_tested_at"] = float(item["last_tested_at"])
+            except (TypeError, ValueError):
+                pass
+        cleaned.append(pub_entry)
+    return cleaned, repaired
+
+
 def load_public_proxies_db() -> None:
-    """Загружает пул публичных прокси с диска."""
+    """Загружает пул публичных прокси с диска и автоматически чинит неэкранированные URL."""
     global public_proxies_db
     if not os.path.exists(PUBLIC_PROXIES_FILE):
         public_proxies_db = []
@@ -2561,50 +2607,34 @@ def load_public_proxies_db() -> None:
     try:
         with open(PUBLIC_PROXIES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, list):
-            cleaned: List[Dict[str, Any]] = []
-            for item in data:
-                if isinstance(item, dict) and isinstance(item.get("url"), str):
-                    pub_entry: Dict[str, Any] = {
-                        "id": str(item.get("id") or secrets.token_hex(4)),
-                        "label": str(item.get("label") or "Публичный прокси")[:40],
-                        "url": item["url"],
-                        "enabled": bool(item.get("enabled", True)),
-                        "created_at": float(item.get("created_at") or time.time()),
-                    }
-                    if isinstance(item.get("country_code"), str) and len(item["country_code"].strip()) == 2:
-                        pub_entry["country_code"] = item["country_code"].strip().upper()
-                    if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
-                        pub_entry["external_ip"] = item["external_ip"].strip()
-                    if isinstance(item.get("last_test_ok"), bool):
-                        pub_entry["last_test_ok"] = item["last_test_ok"]
-                    if isinstance(item.get("last_test_detail"), str):
-                        pub_entry["last_test_detail"] = item["last_test_detail"][:300]
-                    if item.get("last_tested_at") is not None:
-                        try:
-                            pub_entry["last_tested_at"] = float(item["last_tested_at"])
-                        except (TypeError, ValueError):
-                            pass
-                    cleaned.append(pub_entry)
-            public_proxies_db = cleaned
-        else:
-            public_proxies_db = []
+        cleaned, repaired = _normalize_public_proxies_list(data)
+        public_proxies_db = cleaned
+        if repaired and cleaned:
+            save_public_proxies_db()
+            logger.info(f"Автоматически нормализованы URL публичных прокси: {len(cleaned)} шт.")
     except Exception as e:
         logger.error(f"Ошибка загрузки публичных прокси {PUBLIC_PROXIES_FILE}: {e}")
         public_proxies_db = []
 
 
 def find_public_proxy(proxy_id: Optional[str]) -> Optional[Dict[str, Any]]:
-    if not proxy_id:
+    target = str(proxy_id or "").strip()
+    if not target:
         return None
     for item in public_proxies_db:
-        if str(item.get("id")) == str(proxy_id):
+        if str(item.get("id") or "").strip() == target:
             return item
     return None
 
 
 def get_active_public_proxies() -> List[Dict[str, Any]]:
-    return [p for p in public_proxies_db if p.get("enabled", True) and p.get("url")]
+    return [
+        p
+        for p in public_proxies_db
+        if _coerce_proxy_enabled(p.get("enabled", True), default=True)
+        and isinstance(p.get("url"), str)
+        and bool(p["url"].strip())
+    ]
 
 
 def mask_public_proxy_for_user(url: str) -> str:
@@ -2743,50 +2773,140 @@ def delete_all_public_proxies() -> int:
     return count
 
 
+def _split_host_port_literal(host_port: str) -> Tuple[Optional[str], Optional[int]]:
+    hp = (host_port or "").strip().rstrip("/")
+    if not hp:
+        return None, None
+    if hp.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\]:(\d{1,5})", hp)
+        if not m:
+            return None, None
+        host = m.group(1).strip()
+        port = int(m.group(2))
+        return (host, port) if host and 1 <= port <= 65535 else (None, None)
+    if hp.count(":") == 1:
+        host, port_s = hp.split(":", 1)
+        host = host.strip()
+        if host and port_s.isdigit():
+            port = int(port_s)
+            if 1 <= port <= 65535:
+                return host, port
+    return None, None
+
+
 def parse_proxy_string(raw: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     """
-    Парсит строку прокси (URL или host:port[:user:pass]) и возвращает
-    (normalized_url, telethon_proxy_dict) либо (None, None).
+    Парсит строку прокси (URL или host:port[:user:pass], user:pass@host:port,
+    scheme://host:port:user:pass, host:port;user;pass), корректно экранирует
+    спецсимволы в логине/пароле и возвращает (normalized_url, telethon_proxy_dict).
     """
-    text = (raw or "").strip()
+    text = (raw or "").strip().strip('"\' ')
     if not text:
         return None, None
 
-    if "://" not in text:
-        parts = text.split(":")
-        if len(parts) == 2 and parts[1].isdigit():
-            text = f"socks5://{parts[0]}:{parts[1]}"
-        elif len(parts) == 4 and parts[1].isdigit():
-            text = f"socks5://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
-        elif len(parts) == 3 and parts[0].lower() in ("socks5", "socks4", "http", "https") and parts[2].isdigit():
-            text = f"{parts[0].lower()}://{parts[1]}:{parts[2]}"
-        elif len(parts) == 5 and parts[0].lower() in ("socks5", "socks4", "http", "https") and parts[2].isdigit():
-            text = f"{parts[0].lower()}://{parts[3]}:{parts[4]}@{parts[1]}:{parts[2]}"
-        else:
-            text = f"socks5://{text}"
+    scheme_raw = "socks5"
+    body = text
+    if "://" in text:
+        scheme_part, rest = text.split("://", 1)
+        scheme_raw = scheme_part.strip().lower()
+        body = rest.strip()
+    elif ";" in text:
+        semi_parts = [p.strip() for p in text.split(";")]
+        if len(semi_parts) == 3 and ":" in semi_parts[0]:
+            hp_h, hp_p = _split_host_port_literal(semi_parts[0])
+            if hp_h and hp_p:
+                body = f"{quote(semi_parts[1], safe='')}:{quote(semi_parts[2], safe='')}@{hp_h}:{hp_p}"
+        elif len(semi_parts) == 4 and semi_parts[1].isdigit():
+            body = f"{quote(semi_parts[2], safe='')}:{quote(semi_parts[3], safe='')}@{semi_parts[0]}:{semi_parts[1]}"
+
+    if scheme_raw in ("socks5", "socks5h"):
+        ptype = "socks5"
+        norm_scheme = "socks5"
+    elif scheme_raw in ("socks4", "socks4a"):
+        ptype = "socks4"
+        norm_scheme = "socks4"
+    elif scheme_raw in ("http", "https"):
+        ptype = "http"
+        norm_scheme = "http"
+    else:
+        return None, None
+
+    hostname: Optional[str] = None
+    port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
 
     try:
-        parsed = urlparse(text)
-        scheme = (parsed.scheme or "socks5").lower()
-        if scheme in ("socks5", "socks5h"):
-            ptype = "socks5"
-            norm_scheme = "socks5"
-        elif scheme in ("socks4", "socks4a"):
-            ptype = "socks4"
-            norm_scheme = "socks4"
-        elif scheme in ("http", "https"):
-            ptype = "http"
-            norm_scheme = "http"
-        else:
-            return None, None
+        # 1. Explicit user[:pass]@host:port (using rsplit so '@' inside passwords is safe!)
+        if "@" in body:
+            creds_part, host_part = body.rsplit("@", 1)
+            host_clean = host_part.split("/", 1)[0].split("?", 1)[0].strip()
+            h, p = _split_host_port_literal(host_clean)
+            if h and p:
+                hostname, port = h, p
+                if ":" in creds_part:
+                    u_raw, p_raw = creds_part.split(":", 1)
+                    username = unquote(u_raw) if "%" in u_raw else u_raw
+                    password = unquote(p_raw) if "%" in p_raw else p_raw
+                elif creds_part:
+                    username = unquote(creds_part) if "%" in creds_part else creds_part
+            else:
+                # Try reversed host:port@user:pass format
+                h2, p2 = _split_host_port_literal(creds_part.strip())
+                if h2 and p2 and ":" in host_part:
+                    hostname, port = h2, p2
+                    u_raw, p_raw = host_part.split(":", 1)
+                    username = unquote(u_raw) if "%" in u_raw else u_raw
+                    password = unquote(p_raw) if "%" in p_raw else p_raw
 
-        hostname = parsed.hostname
-        port = parsed.port
+        # 2. Colon formats without '@': host:port, host:port:user:pass (password may contain ':')
+        if hostname is None or port is None:
+            h, p = _split_host_port_literal(body.split("/", 1)[0])
+            if h and p:
+                hostname, port = h, p
+            else:
+                parts3 = body.split(":", 3)
+                if (
+                    len(parts3) == 4
+                    and parts3[0]
+                    and parts3[1].isdigit()
+                    and 1 <= int(parts3[1]) <= 65535
+                ):
+                    hostname = parts3[0].strip()
+                    port = int(parts3[1])
+                    username = unquote(parts3[2]) if "%" in parts3[2] else parts3[2]
+                    password = unquote(parts3[3]) if "%" in parts3[3] else parts3[3]
+                elif "://" not in text:
+                    parts_proto = body.split(":", 4)
+                    if (
+                        len(parts_proto) == 3
+                        and parts_proto[0].lower() in ("socks5", "socks5h", "socks4", "socks4a", "http", "https")
+                        and parts_proto[2].isdigit()
+                    ):
+                        return parse_proxy_string(f"{parts_proto[0]}://{parts_proto[1]}:{parts_proto[2]}")
+                    if (
+                        len(parts_proto) == 5
+                        and parts_proto[0].lower() in ("socks5", "socks5h", "socks4", "socks4a", "http", "https")
+                        and parts_proto[2].isdigit()
+                    ):
+                        u_enc = quote(parts_proto[3], safe="")
+                        p_enc = quote(parts_proto[4], safe="")
+                        return parse_proxy_string(
+                            f"{parts_proto[0]}://{u_enc}:{p_enc}@{parts_proto[1]}:{parts_proto[2]}"
+                        )
+
+        # 3. Fallback to standard urlparse
+        if hostname is None or port is None:
+            parsed = urlparse(f"{norm_scheme}://{body}")
+            hostname = parsed.hostname
+            port = int(parsed.port) if parsed.port else None
+            if parsed.username is not None:
+                username = unquote(parsed.username)
+            if parsed.password is not None:
+                password = unquote(parsed.password)
+
         if not hostname or not port or not (1 <= int(port) <= 65535):
             return None, None
-
-        username = unquote(parsed.username) if parsed.username is not None else None
-        password = unquote(parsed.password) if parsed.password is not None else None
 
         proxy_dict: Dict[str, Any] = {
             "proxy_type": ptype,
@@ -2796,14 +2916,14 @@ def parse_proxy_string(raw: str) -> Tuple[Optional[str], Optional[Dict[str, Any]
         }
         if username:
             proxy_dict["username"] = username
-        if password:
+        if password is not None and password != "":
             proxy_dict["password"] = password
 
         host_disp = f"[{hostname}]" if ":" in hostname else hostname
         if username and password is not None:
-            norm_url = f"{norm_scheme}://{username}:{password}@{host_disp}:{int(port)}"
+            norm_url = f"{norm_scheme}://{quote(username, safe='')}:{quote(password, safe='')}@{host_disp}:{int(port)}"
         elif username:
-            norm_url = f"{norm_scheme}://{username}@{host_disp}:{int(port)}"
+            norm_url = f"{norm_scheme}://{quote(username, safe='')}@{host_disp}:{int(port)}"
         else:
             norm_url = f"{norm_scheme}://{host_disp}:{int(port)}"
 
@@ -2984,6 +3104,30 @@ async def test_proxy_connection(
         await writer.drain()
         conn_hdr = await reader.readexactly(4)
         if conn_hdr[1] != 0x00:
+            # Некоторые SOCKS5-прокси разрешают только порты Telegram (443) и блокируют порт 80
+            try:
+                writer.close()
+            except Exception:
+                pass
+            reader, writer = await asyncio.open_connection(host, port)
+            writer.write(b"\x05\x02\x00\x02" if username is not None else b"\x05\x01\x00")
+            await writer.drain()
+            g2 = await reader.readexactly(2)
+            if g2[0] == 0x05 and g2[1] == 0x02 and username is not None:
+                u_b = str(username).encode("utf-8")[:255]
+                p_b = str(password or "").encode("utf-8")[:255]
+                writer.write(bytes([1, len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+                await writer.drain()
+                a2 = await reader.readexactly(2)
+                if a2[1] != 0x00:
+                    return False, "❌ Неверный логин или пароль для SOCKS5-прокси."
+            tg_dc_pkt = b"\x05\x01\x00\x01" + socket.inet_aton("149.154.167.51") + struct.pack("!H", 443)
+            writer.write(tg_dc_pkt)
+            await writer.drain()
+            tg_hdr = await reader.readexactly(4)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if tg_hdr[1] == 0x00:
+                return True, f"✅ SOCKS5-прокси доступен для Telegram DC! ({latency_ms} мс)"
             return False, f"❌ SOCKS5 не смог установить туннель (код {conn_hdr[1]})."
         atyp = conn_hdr[3]
         if atyp == 1:
@@ -3324,6 +3468,10 @@ for _cr in COUNTRY_RULES:
         COUNTRY_META_BY_CODE[_cc] = {"name": str(_cr["name"]), "dial_code": str(_cr["prefix"])}
 
 ip_country_cache: Dict[str, str] = {}
+_host_ipv4_cache: Dict[str, Tuple[Optional[str], float]] = {}
+_ip_geo_fail_cache: Dict[str, float] = {}
+_PROXY_GEO_FAIL_TTL_SEC = 300.0
+_proxy_geo_bg_task: Optional[asyncio.Task] = None
 ip_country_name_cache: Dict[str, str] = {}
 country_name_fallback_cache: Dict[str, str] = {}
 
@@ -3411,9 +3559,15 @@ async def lookup_ip_country_code(ip_addr: str) -> Optional[str]:
 async def batch_lookup_ips_geo(ips: List[str], timeout_sec: float = 2.5) -> Dict[str, str]:
     pending: List[str] = []
     seen = set()
+    now_ts = time.time()
     for raw_ip in ips:
         ip_clean = (raw_ip or "").strip()
-        if _is_ipv4_literal(ip_clean) and ip_clean not in ip_country_cache and ip_clean not in seen:
+        if (
+            _is_ipv4_literal(ip_clean)
+            and ip_clean not in ip_country_cache
+            and ip_clean not in seen
+            and (now_ts - _ip_geo_fail_cache.get(ip_clean, 0.0)) >= _PROXY_GEO_FAIL_TTL_SEC
+        ):
             seen.add(ip_clean)
             pending.append(ip_clean)
     if not pending:
@@ -3447,6 +3601,10 @@ async def batch_lookup_ips_geo(ips: List[str], timeout_sec: float = 2.5) -> Dict
                                         country_name_fallback_cache.setdefault(cc, cname)
     except Exception:
         pass
+    fail_ts = time.time()
+    for ip_q in pending:
+        if ip_q not in ip_country_cache:
+            _ip_geo_fail_cache[ip_q] = fail_ts
     return resolved
 
 
@@ -3507,11 +3665,32 @@ async def enrich_proxies_country_metadata(
             dns_candidates.append((idx, host))
 
     if dns_candidates:
-        dns_results = await asyncio.gather(
-            *(_resolve_host_ipv4(h) for _, h in dns_candidates[:20]),
-            return_exceptions=True,
-        )
-        for (target_idx, _host), res in zip(dns_candidates[:20], dns_results):
+        now_dns = time.time()
+        unique_hosts: List[str] = []
+        seen_hosts = set()
+        for _, h in dns_candidates:
+            hl = h.lower()
+            if hl in seen_hosts:
+                continue
+            seen_hosts.add(hl)
+            cached_dns = _host_ipv4_cache.get(hl)
+            if cached_dns and (now_dns - cached_dns[1]) < _PROXY_GEO_FAIL_TTL_SEC:
+                continue
+            unique_hosts.append(h)
+
+        if unique_hosts:
+            dns_sem = asyncio.Semaphore(25)
+
+            async def _resolve_cached(hostname_val: str) -> None:
+                async with dns_sem:
+                    ip_out = await _resolve_host_ipv4(hostname_val)
+                _host_ipv4_cache[hostname_val.lower()] = (ip_out, time.time())
+
+            await asyncio.gather(*(_resolve_cached(h) for h in unique_hosts), return_exceptions=True)
+
+        for target_idx, h in dns_candidates:
+            cached_dns = _host_ipv4_cache.get(h.lower())
+            res = cached_dns[0] if cached_dns else None
             if isinstance(res, str) and _is_ipv4_literal(res):
                 entry, _old_ip, is_pub = entry_ips[target_idx]
                 entry_ips[target_idx] = (entry, res, is_pub)
@@ -3540,6 +3719,22 @@ async def enrich_proxies_country_metadata(
         save_public_proxies_db()
     if user_changed:
         save_proxies_db()
+
+
+def schedule_proxy_geo_enrichment(
+    user_id: Optional[int] = None,
+    timeout_sec: float = 3.0,
+) -> None:
+    """Запускает фоновое определение стран для всех публичных прокси без блокировки HTTP-ответа."""
+    global _proxy_geo_bg_task
+    if _proxy_geo_bg_task is not None and not _proxy_geo_bg_task.done():
+        return
+    try:
+        _proxy_geo_bg_task = asyncio.create_task(
+            enrich_proxies_country_metadata(user_id=user_id, timeout_sec=timeout_sec)
+        )
+    except RuntimeError:
+        pass
 
 
 def format_proxy_geo_display(
@@ -3697,15 +3892,42 @@ async def find_and_activate_country_vpn(
             break
 
     if matched_pub is None:
-        for pub in active_pubs:
-            if pub.get("country_code"):
-                continue
-            cc = await resolve_proxy_country_code(str(pub.get("url") or ""), pub)
-            if cc:
-                save_public_proxies_db()
-                if cc == target_cc:
+        uncached_pubs = [p for p in active_pubs if not p.get("country_code")]
+        if uncached_pubs:
+            await enrich_proxies_country_metadata(user_id=user_id, timeout_sec=3.0)
+            for pub in active_pubs:
+                if pub.get("country_code") and str(pub["country_code"]).upper() == target_cc:
                     matched_pub = pub
                     break
+
+    if matched_pub is None:
+        still_uncached = [p for p in active_pubs if not p.get("country_code")][:15]
+        if still_uncached:
+            probe_sem = asyncio.Semaphore(8)
+
+            async def _probe_country(p_item: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+                async with probe_sem:
+                    cc_val = await resolve_proxy_country_code(str(p_item.get("url") or ""), p_item)
+                return p_item, cc_val
+
+            try:
+                probe_results = await asyncio.wait_for(
+                    asyncio.gather(*(_probe_country(p) for p in still_uncached), return_exceptions=True),
+                    timeout=6.0,
+                )
+            except asyncio.TimeoutError:
+                probe_results = []
+
+            updated_any = False
+            for res_item in probe_results:
+                if isinstance(res_item, tuple):
+                    p_item, cc_val = res_item
+                    if cc_val:
+                        updated_any = True
+                        if matched_pub is None and cc_val == target_cc:
+                            matched_pub = p_item
+            if updated_any:
+                save_public_proxies_db()
 
     if matched_pub is not None:
         entry: Dict[str, Any] = {
@@ -6056,13 +6278,13 @@ async def cmd_app(message: Message, state: FSMContext):
         )
         return
     await message.answer(
-        "🩸 <b>Crimson Studio</b>\n\n"
-        "Нажмите кнопку ниже, чтобы открыть Mini App в кроваво-красном стиле Liquid Glass:",
+        "<b>Session &amp; Converter</b>\n\n"
+        "Нажмите кнопку ниже, чтобы открыть Mini App:",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="🩸 Запустить Crimson Studio",
+                        text="✨ Запустить Mini App",
                         web_app=WebAppInfo(url=webapp_url),
                     )
                 ]
@@ -10865,7 +11087,18 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         uname = user.get("username")
-        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.5)
+        uncached_cnt = sum(1 for p in public_proxies_db if p.get("url") and not p.get("country_code"))
+        if uncached_cnt > 0:
+            if uncached_cnt <= 10:
+                try:
+                    await asyncio.wait_for(
+                        enrich_proxies_country_metadata(user_id=uid, timeout_sec=1.5),
+                        timeout=1.6,
+                    )
+                except asyncio.TimeoutError:
+                    schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=3.5)
+            else:
+                schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=4.0)
         open_t = find_open_ticket_by_user(uid)
         has_extra = has_user_clear_access(uid, uname)
         return web.json_response(
@@ -11828,6 +12061,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             return web.json_response({"error": "Не удалось отправить файлы (ссылки истекли)."}, status=404)
         return web.json_response({"ok": True, "sent": sent})
 
+    async def handle_proxy_list(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=3.5)
+        return web.json_response({"proxy": serialize_proxy_summary(uid)})
+
     async def handle_proxy_set(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
@@ -11856,7 +12095,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 if cc:
                     user_proxies_db[str(uid)]["country_code"] = cc
                 save_proxies_db()
-        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.0)
+        schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=3.0)
         return web.json_response(
             {
                 "proxy": serialize_proxy_summary(uid),
@@ -11870,13 +12109,24 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         body = await read_json_body(request)
         pub_id = str(body.get("id") or "").strip()
         pub = find_public_proxy(pub_id)
-        if not pub or not pub.get("enabled", True):
+        if not pub or not _coerce_proxy_enabled(pub.get("enabled", True), default=True):
             return web.json_response({"error": "Выбранный публичный прокси недоступен."}, status=404)
 
+        norm_url, p_dict = parse_proxy_string(str(pub.get("url") or ""))
+        if not norm_url or not p_dict:
+            return web.json_response(
+                {"error": "Некорректный формат адреса у выбранного публичного прокси."},
+                status=400,
+            )
+        if norm_url != pub.get("url"):
+            pub["url"] = norm_url
+            save_public_proxies_db()
+
+        canonical_id = str(pub["id"]).strip()
         prev = user_proxies_db.get(str(uid)) or {}
         entry: Dict[str, Any] = {
             "mode": "public",
-            "public_id": pub_id,
+            "public_id": canonical_id,
             "enabled": True,
             "updated_at": time.time(),
         }
@@ -11888,20 +12138,19 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             entry["external_ip"] = prev["external_ip"]
         user_proxies_db[str(uid)] = entry
         save_proxies_db()
-        _, p_dict = parse_proxy_string(pub["url"])
+
         test_res = {"ok": True, "detail": "Активирован"}
-        if p_dict:
-            ok, detail = await test_proxy_connection(p_dict)
-            if ok:
-                ext_ip = extract_tested_ip_from_detail(detail)
-                if ext_ip:
-                    pub["external_ip"] = ext_ip
-                    cc = await lookup_ip_country_code(ext_ip)
-                    if cc:
-                        pub["country_code"] = cc
-                    save_public_proxies_db()
-            test_res = {"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)}
-        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.0)
+        ok, detail = await test_proxy_connection(p_dict, timeout=4.5)
+        if ok:
+            ext_ip = extract_tested_ip_from_detail(detail)
+            if ext_ip:
+                pub["external_ip"] = ext_ip
+                cc = await lookup_ip_country_code(ext_ip)
+                if cc:
+                    pub["country_code"] = cc
+                save_public_proxies_db()
+        test_res = {"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)}
+        schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=3.0)
         return web.json_response({"proxy": serialize_proxy_summary(uid), "test": test_res})
 
     async def handle_proxy_toggle(request: web.Request) -> web.Response:
@@ -11950,7 +12199,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                         if cc:
                             rec["country_code"] = cc
                         save_proxies_db()
-        await enrich_proxies_country_metadata(user_id=uid, timeout_sec=2.0)
+        schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=3.0)
         return web.json_response(
             {
                 "ok": ok,
@@ -12423,7 +12672,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         )
 
     async def handle_admin_public_proxy_add(request: web.Request) -> web.Response:
-        await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_user = await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_uid = int(admin_user["id"])
         body = await read_json_body(request)
         raw = str(body.get("raw") or "").strip()
         label = str(body.get("label") or "").strip() or None
@@ -12435,26 +12685,62 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 {"error": "Неверный формат прокси. Используйте socks5://user:pass@ip:port или ip:port:user:pass."},
                 status=400,
             )
-        await enrich_proxies_country_metadata(timeout_sec=2.5)
+        if len(added) <= 20:
+            try:
+                await asyncio.wait_for(enrich_proxies_country_metadata(timeout_sec=2.5), timeout=3.0)
+            except asyncio.TimeoutError:
+                schedule_proxy_geo_enrichment(timeout_sec=4.0)
+        else:
+            schedule_proxy_geo_enrichment(timeout_sec=5.0)
         return web.json_response(
             {
                 "ok": True,
                 "added_count": len(added),
                 "skipped_count": len(errors),
+                "public_proxies_count": len(get_active_public_proxies()),
                 "public_proxies": serialize_public_proxies_for_admin(),
+                "proxy": serialize_proxy_summary(admin_uid),
             }
         )
 
     async def handle_admin_public_proxy_toggle(request: web.Request) -> web.Response:
-        await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_user = await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_uid = int(admin_user["id"])
         body = await read_json_body(request)
         pid = str(body.get("id") or "").strip()
         pub = find_public_proxy(pid)
         if not pub:
             return web.json_response({"error": "Публичный прокси не найден."}, status=404)
-        pub["enabled"] = not bool(pub.get("enabled", True))
+        pub["enabled"] = not _coerce_proxy_enabled(pub.get("enabled", True), default=True)
         save_public_proxies_db()
-        return web.json_response({"ok": True, "public_proxies": serialize_public_proxies_for_admin()})
+        return web.json_response(
+            {
+                "ok": True,
+                "public_proxies_count": len(get_active_public_proxies()),
+                "public_proxies": serialize_public_proxies_for_admin(),
+                "proxy": serialize_proxy_summary(admin_uid),
+            }
+        )
+
+    async def handle_admin_public_proxies_enable_all(request: web.Request) -> web.Response:
+        admin_user = await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_uid = int(admin_user["id"])
+        enabled_now = 0
+        for pub in public_proxies_db:
+            if not _coerce_proxy_enabled(pub.get("enabled", True), default=True):
+                pub["enabled"] = True
+                enabled_now += 1
+        if enabled_now:
+            save_public_proxies_db()
+        return web.json_response(
+            {
+                "ok": True,
+                "enabled_count": enabled_now,
+                "public_proxies_count": len(get_active_public_proxies()),
+                "public_proxies": serialize_public_proxies_for_admin(),
+                "proxy": serialize_proxy_summary(admin_uid),
+            }
+        )
 
     async def handle_admin_public_proxy_test(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
@@ -12635,21 +12921,32 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         return web.json_response({"ok": True})
 
     async def handle_admin_public_proxy_delete(request: web.Request) -> web.Response:
-        await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_user = await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_uid = int(admin_user["id"])
         body = await read_json_body(request)
         pid = str(body.get("id") or "").strip()
         if not delete_public_proxy_by_id(pid):
             return web.json_response({"error": "Публичный прокси не найден."}, status=404)
-        return web.json_response({"ok": True, "public_proxies": serialize_public_proxies_for_admin()})
+        return web.json_response(
+            {
+                "ok": True,
+                "public_proxies_count": len(get_active_public_proxies()),
+                "public_proxies": serialize_public_proxies_for_admin(),
+                "proxy": serialize_proxy_summary(admin_uid),
+            }
+        )
 
     async def handle_admin_public_proxies_delete_all(request: web.Request) -> web.Response:
-        await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_user = await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_uid = int(admin_user["id"])
         deleted = delete_all_public_proxies()
         return web.json_response(
             {
                 "ok": True,
                 "deleted_count": deleted,
+                "public_proxies_count": 0,
                 "public_proxies": serialize_public_proxies_for_admin(),
+                "proxy": serialize_proxy_summary(admin_uid),
             }
         )
 
@@ -12745,6 +13042,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/convert/tdata/run", handle_convert_tdata_run)
     app.router.add_get("/api/webapp/download/{token}", handle_download_artifact)
     app.router.add_post("/api/webapp/send-to-chat", handle_send_to_chat)
+    app.router.add_get("/api/webapp/proxy/list", handle_proxy_list)
     app.router.add_post("/api/webapp/proxy/set", handle_proxy_set)
     app.router.add_post("/api/webapp/proxy/select-public", handle_proxy_select_public)
     app.router.add_post("/api/webapp/proxy/toggle", handle_proxy_toggle)
@@ -12769,6 +13067,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/error-reports/delete", handle_admin_error_report_delete)
     app.router.add_post("/api/webapp/admin/public-proxies/add", handle_admin_public_proxy_add)
     app.router.add_post("/api/webapp/admin/public-proxies/toggle", handle_admin_public_proxy_toggle)
+    app.router.add_post("/api/webapp/admin/public-proxies/enable-all", handle_admin_public_proxies_enable_all)
     app.router.add_post("/api/webapp/admin/public-proxies/test", handle_admin_public_proxy_test)
     app.router.add_post("/api/webapp/admin/public-proxies/test-all", handle_admin_public_proxies_test_all)
     app.router.add_post("/api/webapp/admin/public-proxies/delete", handle_admin_public_proxy_delete)
@@ -12883,7 +13182,7 @@ async def main():
         try:
             await bot.set_chat_menu_button(
                 menu_button=MenuButtonWebApp(
-                    text="Crimson Studio",
+                    text="Mini App",
                     web_app=WebAppInfo(url=webapp_url),
                 )
             )
