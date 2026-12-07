@@ -179,9 +179,9 @@ known_users_db: Dict[str, Dict[str, Any]] = {}
 error_reports_db: Dict[str, Any] = {"next_id": 1, "reports": []}
 user_autosettings_db: Dict[str, Dict[str, Any]] = {}
 DEFAULT_UI_SETTINGS: Dict[str, Any] = {
-    "clear_rgb": [56, 189, 248],
-    "clear_rgb_secondary": [168, 85, 247],
-    "clear_rgb_mode": "custom",
+    "clear_rgb": [239, 35, 60],
+    "clear_rgb_secondary": [153, 27, 27],
+    "clear_rgb_mode": "gradient",
     "updated_at": 0.0,
 }
 ui_settings_db: Dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
@@ -415,11 +415,11 @@ def _parse_rgb_triplet(raw_val: Any, fallback: List[int]) -> List[int]:
 
 def normalize_ui_settings(raw: Any) -> Dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
-    rgb = _parse_rgb_triplet(data.get("clear_rgb"), [56, 189, 248])
-    rgb_secondary = _parse_rgb_triplet(data.get("clear_rgb_secondary"), [168, 85, 247])
-    mode = str(data.get("clear_rgb_mode") or "custom").strip().lower()
+    rgb = _parse_rgb_triplet(data.get("clear_rgb"), [239, 35, 60])
+    rgb_secondary = _parse_rgb_triplet(data.get("clear_rgb_secondary"), [153, 27, 27])
+    mode = str(data.get("clear_rgb_mode") or "gradient").strip().lower()
     if mode not in ("custom", "gradient", "rainbow"):
-        mode = "custom"
+        mode = "gradient"
     try:
         updated_at = float(data.get("updated_at") or 0.0)
     except (TypeError, ValueError):

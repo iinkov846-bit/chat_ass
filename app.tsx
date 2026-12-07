@@ -28,6 +28,7 @@ import {
   Loader2,
   Lock,
   Megaphone,
+  Menu,
   MessageSquare,
   Palette,
   Paperclip,
@@ -479,8 +480,8 @@ function initTelegramChrome(): void {
   try {
     tg.ready();
     tg.expand();
-    tg.setHeaderColor?.('#050507');
-    tg.setBackgroundColor?.('#050507');
+    tg.setHeaderColor?.('#040102');
+    tg.setBackgroundColor?.('#040102');
   } catch {
     // Ignore unsupported WebView methods
   }
@@ -970,6 +971,7 @@ const SessionStudioTab: React.FC<{
   onOpenProxyTab: () => void;
   onAccessUpdate: (access: AccessSummary) => void;
   onCleaningStateChange: (job: ClearJobState | null) => void;
+  previewDemoSignal?: number;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
 }> = ({
@@ -982,6 +984,7 @@ const SessionStudioTab: React.FC<{
   onOpenProxyTab,
   onAccessUpdate,
   onCleaningStateChange,
+  previewDemoSignal = 0,
   onNotice,
   onError,
 }) => {
@@ -998,6 +1001,9 @@ const SessionStudioTab: React.FC<{
   const [showSetPwd, setShowSetPwd] = useState(false);
   const [showDisablePwd, setShowDisablePwd] = useState(false);
   const [savingAutoPwd, setSavingAutoPwd] = useState(false);
+  const [autosetupExpanded, setAutosetupExpanded] = useState(false);
+  const [clearAnimKey, setClearAnimKey] = useState(0);
+  const [autoAnimKey, setAutoAnimKey] = useState(0);
   const [modalRgbOverride, setModalRgbOverride] = useState<RgbMode | null>(null);
   const lastAutoSyncRef = useRef<number | null | undefined>(undefined);
 
@@ -1108,9 +1114,37 @@ const SessionStudioTab: React.FC<{
     [inTelegram, hasClearAccess, onAutosettingsUpdate]
   );
 
+  const isAutosetupActive = hasClearAccess && (twoFaMode !== 'none' || privacyNobody);
+
+  const handleToggleClearAccount = () => {
+    hapticImpact('light');
+    setClearAnimKey((k) => k + 1);
+    setClearAccount((prev) => !prev);
+  };
+
+  const handleToggleAutosetupMaster = () => {
+    hapticImpact('light');
+    if (!hasClearAccess) {
+      setAutosetupExpanded(true);
+      return;
+    }
+    setAutoAnimKey((k) => k + 1);
+    if (isAutosetupActive) {
+      setTwoFaMode('none');
+      setPrivacyNobody(false);
+      setAutosetupExpanded(false);
+      void persistAutosettingsPatch({ two_fa_mode: 'none', privacy_nobody: false });
+    } else {
+      setPrivacyNobody(true);
+      setAutosetupExpanded(true);
+      void persistAutosettingsPatch({ privacy_nobody: true });
+    }
+  };
+
   const handleChangeTwoFaMode = (nextMode: TwoFaActionMode) => {
     if (!hasClearAccess) return;
     hapticImpact('light');
+    setAutoAnimKey((k) => k + 1);
     setTwoFaMode(nextMode);
     void persistAutosettingsPatch({ two_fa_mode: nextMode });
   };
@@ -1118,6 +1152,7 @@ const SessionStudioTab: React.FC<{
   const handleTogglePrivacyNobody = () => {
     if (!hasClearAccess) return;
     hapticImpact('light');
+    setAutoAnimKey((k) => k + 1);
     setPrivacyNobody((prev) => {
       const next = !prev;
       void persistAutosettingsPatch({ privacy_nobody: next });
@@ -1136,7 +1171,26 @@ const SessionStudioTab: React.FC<{
       return;
     }
     if (!inTelegram) {
-      onError('Откройте Mini App через Telegram-бота для сохранения пароля.');
+      const nextEntry: Saved2faPassword = {
+        id: `prev-${Date.now()}`,
+        password: pwdVal,
+        label: twoFaHint.trim() || 'Превью',
+        created_at: Date.now() / 1000,
+        last_used_at: Date.now() / 1000,
+      };
+      onAutosettingsUpdate({
+        ...autosettings,
+        two_fa_mode: targetMode,
+        saved_2fa_passwords: [
+          nextEntry,
+          ...autosettings.saved_2fa_passwords.filter((p) => p.password !== pwdVal),
+        ],
+        selected_set_password_id: targetMode === 'set' ? nextEntry.id : autosettings.selected_set_password_id,
+        selected_disable_password_id:
+          targetMode === 'disable' ? nextEntry.id : autosettings.selected_disable_password_id,
+        updated_at: Date.now(),
+      });
+      onNotice('Пароль 2FA добавлен в предпросмотр.');
       return;
     }
     setSavingAutoPwd(true);
@@ -1178,7 +1232,15 @@ const SessionStudioTab: React.FC<{
   };
 
   const handleDeleteSavedPassword = async (pwdId: string) => {
-    if (!inTelegram || !hasClearAccess) return;
+    if (!hasClearAccess) return;
+    if (!inTelegram) {
+      onAutosettingsUpdate({
+        ...autosettings,
+        saved_2fa_passwords: autosettings.saved_2fa_passwords.filter((p) => p.id !== pwdId),
+        updated_at: Date.now(),
+      });
+      return;
+    }
     try {
       const res = await apiFetch<{ ok: boolean; autosettings: UserAutosettings }>(
         '/api/webapp/autosettings/passwords/delete',
@@ -1276,6 +1338,7 @@ const SessionStudioTab: React.FC<{
   }, [stage, completeDoneFlow, onCleaningStateChange, onError]);
 
   useEffect(() => {
+    if (!inTelegram) return;
     if (stage !== 'cleaning') return;
     if (clearJob?.status === 'done' || clearJob?.status === 'error') return;
     let active = true;
@@ -1306,7 +1369,71 @@ const SessionStudioTab: React.FC<{
       active = false;
       window.clearInterval(timer);
     };
-  }, [stage, clearJob?.status, onCleaningStateChange, onError]);
+  }, [inTelegram, stage, clearJob?.status, onCleaningStateChange, onError]);
+
+  useEffect(() => {
+    if (inTelegram || previewDemoSignal <= 0) return;
+    const runningJob: ClearJobState = {
+      job_id: 'preview-demo',
+      user_id: 7965947895,
+      is_qr: false,
+      mode: 'clear_and_autosetup',
+      status: 'running',
+      percent: 58,
+      current_step: 'Применение 2FA и приватности «Никто»',
+      steps: [
+        { id: 'chats', label: 'Очистка чатов и диалогов', status: 'done', detail: 'Удалено 18 из 18' },
+        { id: 'contacts', label: 'Очистка контактов и ЧС', status: 'done', detail: '24 контакта · 3 ЧС' },
+        { id: 'autosetup', label: 'Автонастройка 2FA и «Никто»', status: 'active', detail: 'Обновление 6/8 разделов' },
+        { id: 'build', label: 'Сборка файлов аккаунта', status: 'pending', detail: '' },
+      ],
+      summary: { chats_deleted: 18, chats_total: 18, contacts_deleted: 24, unblocked: 3 },
+      autosetup_summary: {
+        two_fa_action: 'set',
+        two_fa_ok: true,
+        two_fa_detail: 'Установлен пароль 2FA (WorkPass2026)',
+        privacy_enabled: true,
+        privacy_ok: null,
+        privacy_updated: 6,
+        privacy_total: 8,
+        privacy_detail: '6/8 разделов',
+      },
+    };
+    setClearJob(runningJob);
+    onCleaningStateChange(runningJob);
+    setStage('cleaning');
+
+    const t = window.setTimeout(() => {
+      const doneJob: ClearJobState = {
+        ...runningJob,
+        status: 'done',
+        percent: 100,
+        current_step: 'Готово',
+        steps: runningJob.steps.map((s) =>
+          s.id === 'autosetup'
+            ? { ...s, status: 'done', detail: '2FA задан · 8/8 «Никто»' }
+            : s.id === 'build'
+              ? { ...s, status: 'done', detail: 'TData + .session собраны' }
+              : s
+        ),
+        autosetup_summary: {
+          two_fa_action: 'set',
+          two_fa_ok: true,
+          two_fa_detail: 'Пароль 2FA успешно установлен',
+          privacy_enabled: true,
+          privacy_ok: true,
+          privacy_updated: 8,
+          privacy_total: 8,
+          privacy_detail: 'Все 8 разделов скрыты («Никто»)',
+        },
+        result: null,
+      };
+      setClearJob(doneJob);
+      onCleaningStateChange(doneJob);
+    }, 1700);
+
+    return () => window.clearTimeout(t);
+  }, [inTelegram, previewDemoSignal, onCleaningStateChange]);
 
   const resetFlow = async (cancelServer = true) => {
     if (cancelServer && inTelegram) {
@@ -1609,35 +1736,32 @@ const SessionStudioTab: React.FC<{
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight">
-            Генератор сессий
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-400">
-            Создание TData, пары .session + .json и строк StringSession
-          </p>
-        </div>
+        <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight">
+          Генератор сессий
+        </h2>
 
-        <div className="liquid-tile rounded-xl px-3 py-2 text-xs font-medium text-slate-200 flex items-center gap-2 max-w-full">
+        <button
+          type="button"
+          onClick={onOpenProxyTab}
+          className="text-xs font-mono text-slate-300 hover:text-white inline-flex items-center gap-1.5 max-w-full transition"
+        >
           <Globe className={`h-3.5 w-3.5 shrink-0 ${proxy.configured && proxy.enabled ? 'text-sky-400' : 'text-slate-500'}`} />
           <span className="truncate">
             {proxy.configured && proxy.enabled
               ? formatProxyShortLabel(proxy)
-              : 'Прямое подключение'}
+              : 'Подключить прокси'}
           </span>
-        </div>
+        </button>
       </div>
 
       {stage === 'setup' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-6 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] uppercase tracking-[0.08em] text-slate-400 font-medium">
-                1. Формат результата
-              </span>
+          <div className="lg:col-span-5 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="text-xs font-medium text-slate-300">
+              Формат результата
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
               {FORMAT_OPTIONS.map((opt) => {
                 const Icon = opt.icon;
                 const selected = format === opt.id;
@@ -1649,19 +1773,14 @@ const SessionStudioTab: React.FC<{
                       hapticImpact('light');
                       setFormat(opt.id);
                     }}
-                    className={`rounded-xl p-3.5 text-left transition min-h-[76px] flex flex-col justify-between ${
+                    className={`rounded-2xl p-3.5 text-left transition min-h-[78px] flex flex-col justify-between ${
                       selected ? 'liquid-tile-active' : 'liquid-tile'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <Icon className={`h-4 w-4 ${selected ? 'text-sky-400' : 'text-slate-400'}`} />
-                      <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-slate-400">
-                        {selected ? 'Выбрано' : ''}
-                      </span>
-                    </div>
-                    <div className="mt-2">
-                      <div className="text-sm font-semibold text-white">{opt.title}</div>
-                      <div className="text-xs text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
+                    <Icon className={`h-4 w-4 ${selected ? 'text-sky-400' : 'text-slate-400'}`} />
+                    <div className="mt-2.5">
+                      <div className="text-xs sm:text-sm font-semibold text-white leading-tight">{opt.title}</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
                     </div>
                   </button>
                 );
@@ -1669,10 +1788,10 @@ const SessionStudioTab: React.FC<{
             </div>
           </div>
 
-          <div className="lg:col-span-6 liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+          <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] uppercase tracking-[0.08em] text-slate-400 font-medium">
-                2. Авторизация аккаунта
+              <span className="text-xs font-medium text-slate-300">
+                Авторизация аккаунта
               </span>
               <div className="inline-flex rounded-xl bg-black/50 p-1 border border-white/[0.08]">
                 <button
@@ -1709,29 +1828,17 @@ const SessionStudioTab: React.FC<{
             </div>
 
             {loginMethod === 'phone' ? (
-              <form onSubmit={handleStartPhone} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="block text-xs text-slate-300 font-medium" htmlFor="studio-phone">
-                    Номер телефона Telegram
-                  </label>
-                  <input
-                    id="studio-phone"
-                    type="tel"
-                    inputMode="tel"
-                    placeholder="+43 664 1234567 или +7 999 1234567"
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    className="liquid-input w-full rounded-xl px-3.5 py-3 text-sm font-mono min-h-[46px]"
-                  />
-                </div>
-
-                <div className="liquid-tile rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                  <span className="text-slate-400 inline-flex items-center gap-1.5">
-                    <Smartphone className="h-3.5 w-3.5 text-sky-400" />
-                    Клиент авторизации
-                  </span>
-                  <span className="font-mono text-slate-200">Telegram Desktop</span>
-                </div>
+              <form onSubmit={handleStartPhone} className="space-y-3">
+                <input
+                  id="studio-phone"
+                  type="tel"
+                  inputMode="tel"
+                  aria-label="Номер телефона Telegram"
+                  placeholder="+43 664 1234567 или +7 999 1234567"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3.5 py-3 text-sm font-mono min-h-[46px]"
+                />
 
                 <button
                   type="submit"
@@ -1739,7 +1846,7 @@ const SessionStudioTab: React.FC<{
                   className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm inline-flex items-center justify-center gap-2 min-h-[46px] whitespace-nowrap"
                 >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Phone className="h-4 w-4" />}
-                  Отправить код подтверждения
+                  Отправить код
                 </button>
 
                 {setupFailed && lastAttemptPhone ? (
@@ -1819,323 +1926,403 @@ const SessionStudioTab: React.FC<{
               </div>
             )}
 
-            <div className="space-y-3 border-t border-white/[0.08] pt-3">
-              <button
-                type="button"
-                onClick={() => {
-                  hapticImpact('light');
-                  setClearAccount((prev) => !prev);
+            <div className="space-y-2.5 border-t border-white/[0.08] pt-3.5">
+              {/* Очистить аккаунт + анимированный ластик + переключатель Выкл/Вкл */}
+              <div
+                onClick={handleToggleClearAccount}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleToggleClearAccount();
+                  }
                 }}
-                className={`w-full rounded-xl p-3.5 text-left flex items-start justify-between gap-3 transition ${
+                className={`w-full rounded-2xl p-3 cursor-pointer flex items-center justify-between gap-3 transition select-none ${
                   clearAccount ? 'liquid-tile-active' : 'liquid-tile'
                 }`}
               >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  {clearAccount ? (
-                    <CheckSquare className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <Square className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
-                  )}
-                  <div className="min-w-0">
-                    <div className="text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 flex-wrap">
-                      <Eraser className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                      <span>Очистить аккаунт</span>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`relative h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0 overflow-hidden ${
+                      clearAccount ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
+                    }`}
+                  >
+                    <div
+                      key={`eraser-${clearAnimKey}`}
+                      className={`relative flex items-center justify-center ${
+                        clearAnimKey > 0 ? 'eraser-anim-active' : ''
+                      }`}
+                    >
+                      <Eraser
+                        className={`h-4 w-4 ${clearAccount ? 'text-white' : 'text-slate-300'}`}
+                      />
                     </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                      Удалит все чаты, контакты и чёрный список строго до автонастройки и создания файлов
+                    {clearAnimKey > 0 ? (
+                      <span
+                        key={`sweep-${clearAnimKey}`}
+                        aria-hidden="true"
+                        className="eraser-sweep-line pointer-events-none absolute bottom-1.5 left-2 right-2 h-[2px] rounded-full bg-gradient-to-r from-rose-300 via-white to-rose-400"
+                      />
+                    ) : null}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-semibold text-white">Очистить аккаунт</div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {hasClearAccess
+                        ? 'Удалит чаты, контакты и ЧС до сборки'
+                        : 'Требуется доп. подписка на очистку'}
                     </div>
                   </div>
                 </div>
-                <span
-                  className={`shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-md ${
-                    hasClearAccess
-                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-amber-500/15 text-amber-200 border border-amber-500/30'
-                  }`}
-                >
-                  {hasClearAccess ? 'Доступ активен' : 'Доп. подписка'}
-                </span>
-              </button>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`text-[11px] font-mono font-medium ${
+                      clearAccount ? 'text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    {clearAccount ? 'Вкл' : 'Выкл'}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={clearAccount}
+                    aria-label="Очистить аккаунт"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleClearAccount();
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                      clearAccount
+                        ? 'toggle-switch-track-on'
+                        : 'toggle-switch-track'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                        clearAccount ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
 
               {clearAccount && !hasClearAccess ? (
-                <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 leading-relaxed">
-                  У вас нет дополнительной подписки на очистку аккаунта. Будет выполнено только разрешённое создание файлов.
+                <div className="text-xs text-amber-300/90 px-1">
+                  Нет подписки на очистку — будут созданы только файлы.
                 </div>
               ) : null}
 
-              {/* Автонастройка входа */}
-              <div className="liquid-tile rounded-xl p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2">
-                    <Shield className="h-4 w-4 text-sky-400 shrink-0" />
-                    <span className="text-xs sm:text-sm font-semibold text-white">Автонастройка входа</span>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {hasClearAccess ? (
-                      <span className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
-                        {twoFaMode === 'none' && !privacyNobody
-                          ? 'Отключена'
-                          : [
-                              twoFaMode === 'set' ? 'Установить 2FA' : twoFaMode === 'disable' ? 'Отключить 2FA' : '',
-                              privacyNobody ? 'Приватность: Никто' : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' · ')}
-                      </span>
-                    ) : null}
-                    <span
-                      className={`shrink-0 text-[10px] font-mono px-2 py-0.5 rounded-md ${
-                        hasClearAccess
-                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-amber-500/15 text-amber-200 border border-amber-500/30'
+              {/* Автонастройка 2FA и приватности + анимированный щит + переключатель Выкл/Вкл */}
+              <div
+                className={`rounded-2xl transition ${
+                  isAutosetupActive ? 'liquid-tile-active' : 'liquid-tile'
+                }`}
+              >
+                <div
+                  onClick={() => {
+                    hapticImpact('light');
+                    setAutosetupExpanded((prev) => !prev);
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={autosetupExpanded}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      hapticImpact('light');
+                      setAutosetupExpanded((prev) => !prev);
+                    }
+                  }}
+                  className="w-full p-3 cursor-pointer flex items-center justify-between gap-3 select-none"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`relative h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0 overflow-hidden ${
+                        isAutosetupActive ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
                       }`}
                     >
-                      {hasClearAccess ? 'Доступ активен' : 'Доп. подписка'}
+                      <div
+                        key={`shield-${autoAnimKey}`}
+                        className={`relative flex items-center justify-center ${
+                          autoAnimKey > 0 ? 'shield-anim-active' : ''
+                        }`}
+                      >
+                        <ShieldCheck
+                          className={`h-4 w-4 ${isAutosetupActive ? 'text-white' : 'text-slate-300'}`}
+                        />
+                      </div>
+                      {autoAnimKey > 0 ? (
+                        <span
+                          key={`sheen-${autoAnimKey}`}
+                          aria-hidden="true"
+                          className="shield-sweep-sheen pointer-events-none absolute inset-y-0 w-4 bg-gradient-to-r from-transparent via-white/45 to-transparent"
+                        />
+                      ) : null}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs sm:text-sm font-semibold text-white">Автонастройка</div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {!hasClearAccess
+                          ? 'Доступно с подпиской на очистку'
+                          : !isAutosetupActive
+                            ? '2FA и приватность без изменений'
+                            : [
+                                twoFaMode === 'set' ? 'Установить 2FA' : twoFaMode === 'disable' ? 'Отключить 2FA' : '',
+                                privacyNobody ? 'Приватность: Никто' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`text-[11px] font-mono font-medium ${
+                        isAutosetupActive ? 'text-white' : 'text-slate-400'
+                      }`}
+                    >
+                      {isAutosetupActive ? 'Вкл' : 'Выкл'}
                     </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isAutosetupActive}
+                      aria-label="Автонастройка входа"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleAutosetupMaster();
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                        isAutosetupActive
+                          ? 'toggle-switch-track-on'
+                          : 'toggle-switch-track'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                          isAutosetupActive ? 'translate-x-5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                    <ChevronRight
+                      className={`h-4 w-4 text-slate-400 shrink-0 transition-transform duration-150 ${
+                        autosetupExpanded ? 'rotate-90 text-sky-400' : ''
+                      }`}
+                    />
                   </div>
                 </div>
 
-                {!hasClearAccess ? (
-                  <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 flex items-start gap-2 leading-relaxed">
-                    <Lock className="h-4 w-4 text-amber-300 shrink-0 mt-0.5" />
-                    <span>
-                      Автонастройка 2FA и скрытие всей конфиденциальности на «Никто» доступны только по дополнительной подписке на очистку аккаунта.
-                    </span>
-                  </div>
-                ) : (
-                  <>
-                    <div className="grid grid-cols-3 gap-1.5 bg-black/45 p-1 rounded-xl border border-white/[0.08]">
-                      {(
-                        [
-                          { id: 'none', label: 'Не менять' },
-                          { id: 'set', label: 'Установить 2FA' },
-                          { id: 'disable', label: 'Отключить 2FA' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => handleChangeTwoFaMode(opt.id)}
-                          className={`rounded-lg py-2 px-2 text-[11px] sm:text-xs font-medium transition text-center ${
-                            twoFaMode === opt.id
-                              ? 'bg-white/14 text-white shadow-inner border border-white/15'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {twoFaMode === 'set' ? (
-                      <div className="space-y-2.5 rounded-xl bg-black/30 p-3 border border-white/[0.07]">
-                        <div className="text-[11px] text-slate-300 leading-snug">
-                          После входа пароль 2FA установится автоматически и запишется в вашу базу данных.
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <div className="relative flex-1">
-                            <input
-                              type={showSetPwd ? 'text' : 'password'}
-                              placeholder="Новый пароль 2FA..."
-                              value={twoFaSetPassword}
-                              onChange={(e) => setTwoFaSetPassword(e.target.value)}
-                              className="liquid-input w-full rounded-xl pl-3 pr-9 py-2.5 text-xs font-mono min-h-[40px]"
-                            />
+                {autosetupExpanded ? (
+                  <div className="px-3 pb-3 pt-2 border-t border-white/[0.08] space-y-3">
+                    {!hasClearAccess ? (
+                      <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/25 text-amber-200 flex items-center gap-2">
+                        <Lock className="h-4 w-4 text-amber-300 shrink-0" />
+                        <span>Требуется дополнительная подписка на очистку аккаунта.</span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-3 gap-1.5 bg-black/45 p-1 rounded-xl border border-white/[0.08]">
+                          {(
+                            [
+                              { id: 'none', label: 'Не менять' },
+                              { id: 'set', label: 'Установить 2FA' },
+                              { id: 'disable', label: 'Отключить 2FA' },
+                            ] as const
+                          ).map((opt) => (
                             <button
+                              key={opt.id}
                               type="button"
-                              onClick={() => setShowSetPwd((p) => !p)}
-                              aria-label="Показать или скрыть пароль"
-                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                              onClick={() => handleChangeTwoFaMode(opt.id)}
+                              className={`rounded-lg py-2 px-2 text-[11px] sm:text-xs font-medium transition text-center ${
+                                twoFaMode === opt.id
+                                  ? 'bg-white/14 text-white shadow-inner border border-white/15'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
                             >
-                              {showSetPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                              {opt.label}
                             </button>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={savingAutoPwd || !twoFaSetPassword.trim()}
-                            onClick={() => handleSaveAutoPassword('set')}
-                            className="liquid-btn-ghost rounded-xl px-3 py-2 text-[11px] whitespace-nowrap min-h-[40px]"
-                          >
-                            {savingAutoPwd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Сохранить'}
-                          </button>
+                          ))}
                         </div>
-                        <input
-                          type="text"
-                          placeholder="Подсказка для пароля (необязательно)"
-                          value={twoFaHint}
-                          onChange={(e) => setTwoFaHint(e.target.value)}
-                          onBlur={() => void persistAutosettingsPatch({ two_fa_hint: twoFaHint.trim() })}
-                          className="liquid-input w-full rounded-xl px-3 py-2 text-xs min-h-[38px]"
-                        />
-                        {autosettings.saved_2fa_passwords.length > 0 ? (
-                          <div className="space-y-1.5 pt-1">
-                            <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
-                              Заданные пароли (ваша БД)
+
+                        {twoFaMode === 'set' ? (
+                          <div className="space-y-2.5">
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showSetPwd ? 'text' : 'password'}
+                                  placeholder="Новый пароль 2FA..."
+                                  value={twoFaSetPassword}
+                                  onChange={(e) => setTwoFaSetPassword(e.target.value)}
+                                  className="liquid-input w-full rounded-xl pl-3 pr-9 py-2.5 text-xs font-mono min-h-[40px]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowSetPwd((p) => !p)}
+                                  aria-label="Показать или скрыть пароль"
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                                >
+                                  {showSetPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={savingAutoPwd || !twoFaSetPassword.trim()}
+                                onClick={() => handleSaveAutoPassword('set')}
+                                className="liquid-btn-ghost rounded-xl px-3 py-2 text-[11px] whitespace-nowrap min-h-[40px]"
+                              >
+                                {savingAutoPwd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Сохранить'}
+                              </button>
                             </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {autosettings.saved_2fa_passwords.map((entry) => {
-                                const active = twoFaSetPassword === entry.password;
-                                return (
-                                  <div
-                                    key={entry.id}
-                                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono ${
-                                      active
-                                        ? 'bg-sky-500/20 border-sky-400/50 text-white'
-                                        : 'bg-white/[0.04] border-white/10 text-slate-300'
-                                    }`}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSelectSavedPassword(entry, 'set')}
-                                      className="hover:text-white inline-flex items-center gap-1"
+                            <input
+                              type="text"
+                              placeholder="Подсказка (необязательно)"
+                              value={twoFaHint}
+                              onChange={(e) => setTwoFaHint(e.target.value)}
+                              onBlur={() => void persistAutosettingsPatch({ two_fa_hint: twoFaHint.trim() })}
+                              className="liquid-input w-full rounded-xl px-3 py-2 text-xs min-h-[38px]"
+                            />
+                            {autosettings.saved_2fa_passwords.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5">
+                                {autosettings.saved_2fa_passwords.map((entry) => {
+                                  const active = twoFaSetPassword === entry.password;
+                                  return (
+                                    <div
+                                      key={entry.id}
+                                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono ${
+                                        active
+                                          ? 'bg-sky-500/20 border-sky-400/50 text-white'
+                                          : 'bg-white/[0.04] border-white/10 text-slate-300'
+                                      }`}
                                     >
-                                      <KeyRound className="h-3 w-3 text-sky-400" />
-                                      <span>{entry.password}</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleDeleteSavedPassword(entry.id)}
-                                      aria-label="Удалить сохранённый пароль"
-                                      className="text-slate-400 hover:text-rose-400 ml-0.5"
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSelectSavedPassword(entry, 'set')}
+                                        className="hover:text-white inline-flex items-center gap-1"
+                                      >
+                                        <KeyRound className="h-3 w-3 text-sky-400" />
+                                        <span>{entry.password}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteSavedPassword(entry.id)}
+                                        aria-label="Удалить сохранённый пароль"
+                                        className="text-slate-400 hover:text-rose-400 ml-0.5"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
                           </div>
                         ) : null}
-                      </div>
-                    ) : null}
 
-                    {twoFaMode === 'disable' ? (
-                      <div className="space-y-2.5 rounded-xl bg-black/30 p-3 border border-white/[0.07]">
-                        <div className="text-[11px] text-slate-300 leading-snug">
-                          Введите текущий пароль 2FA или выберите из заданных (сохранённых в вашей БД) для авто-отключения.
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <div className="relative flex-1">
-                            <input
-                              type={showDisablePwd ? 'text' : 'password'}
-                              placeholder="Пароль для отключения 2FA..."
-                              value={twoFaDisablePassword}
-                              onChange={(e) => setTwoFaDisablePassword(e.target.value)}
-                              className="liquid-input w-full rounded-xl pl-3 pr-9 py-2.5 text-xs font-mono min-h-[40px]"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowDisablePwd((p) => !p)}
-                              aria-label="Показать или скрыть пароль"
-                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                            >
-                              {showDisablePwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                            </button>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={savingAutoPwd || !twoFaDisablePassword.trim()}
-                            onClick={() => handleSaveAutoPassword('disable')}
-                            className="liquid-btn-ghost rounded-xl px-3 py-2 text-[11px] whitespace-nowrap min-h-[40px]"
-                          >
-                            {savingAutoPwd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Сохранить'}
-                          </button>
-                        </div>
-                        {autosettings.saved_2fa_passwords.length > 0 ? (
-                          <div className="space-y-1.5 pt-1">
-                            <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-slate-400">
-                              Заданные пароли (выберите для отключения)
+                        {twoFaMode === 'disable' ? (
+                          <div className="space-y-2.5">
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showDisablePwd ? 'text' : 'password'}
+                                  placeholder="Пароль для отключения 2FA..."
+                                  value={twoFaDisablePassword}
+                                  onChange={(e) => setTwoFaDisablePassword(e.target.value)}
+                                  className="liquid-input w-full rounded-xl pl-3 pr-9 py-2.5 text-xs font-mono min-h-[40px]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowDisablePwd((p) => !p)}
+                                  aria-label="Показать или скрыть пароль"
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                                >
+                                  {showDisablePwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={savingAutoPwd || !twoFaDisablePassword.trim()}
+                                onClick={() => handleSaveAutoPassword('disable')}
+                                className="liquid-btn-ghost rounded-xl px-3 py-2 text-[11px] whitespace-nowrap min-h-[40px]"
+                              >
+                                {savingAutoPwd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Сохранить'}
+                              </button>
                             </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {autosettings.saved_2fa_passwords.map((entry) => {
-                                const active = twoFaDisablePassword === entry.password;
-                                return (
-                                  <div
-                                    key={entry.id}
-                                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono ${
-                                      active
-                                        ? 'bg-emerald-500/20 border-emerald-400/50 text-white'
-                                        : 'bg-white/[0.04] border-white/10 text-slate-300'
-                                    }`}
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSelectSavedPassword(entry, 'disable')}
-                                      className="hover:text-white inline-flex items-center gap-1"
+                            {autosettings.saved_2fa_passwords.length > 0 ? (
+                              <div className="flex flex-wrap gap-1.5">
+                                {autosettings.saved_2fa_passwords.map((entry) => {
+                                  const active = twoFaDisablePassword === entry.password;
+                                  return (
+                                    <div
+                                      key={entry.id}
+                                      className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono ${
+                                        active
+                                          ? 'bg-emerald-500/20 border-emerald-400/50 text-white'
+                                          : 'bg-white/[0.04] border-white/10 text-slate-300'
+                                      }`}
                                     >
-                                      <Lock className="h-3 w-3 text-emerald-400" />
-                                      <span>{entry.password}</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleDeleteSavedPassword(entry.id)}
-                                      aria-label="Удалить сохранённый пароль"
-                                      className="text-slate-400 hover:text-rose-400 ml-0.5"
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
-                                  </div>
-                                );
-                              })}
-                            </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleSelectSavedPassword(entry, 'disable')}
+                                        className="hover:text-white inline-flex items-center gap-1"
+                                      >
+                                        <Lock className="h-3 w-3 text-emerald-400" />
+                                        <span>{entry.password}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteSavedPassword(entry.id)}
+                                        aria-label="Удалить сохранённый пароль"
+                                        className="text-slate-400 hover:text-rose-400 ml-0.5"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
                           </div>
-                        ) : (
-                          <div className="text-[11px] text-slate-400">
-                            Сохранённых паролей пока нет — при пустом поле будет использован пароль, введённый при входе.
-                          </div>
-                        )}
-                      </div>
-                    ) : null}
+                        ) : null}
 
-                    <button
-                      type="button"
-                      onClick={handleTogglePrivacyNobody}
-                      className={`w-full rounded-xl p-3 text-left flex items-start justify-between gap-2.5 transition border ${
-                        privacyNobody
-                          ? 'bg-sky-500/12 border-sky-400/40'
-                          : 'bg-black/30 border-white/[0.08] hover:border-white/15'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0">
-                        {privacyNobody ? (
-                          <CheckSquare className="h-4 w-4 text-sky-400 shrink-0 mt-0.5" />
-                        ) : (
-                          <Square className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-white">
-                            В конфиденциальности: всё на «Никто»
-                          </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                            Скроет онлайн, телефон, фото профиля, пересылку, звонки, приглашения, голосовые и «О себе»
-                          </div>
-                        </div>
-                      </div>
-                    </button>
-
-                    {clearAccount && (twoFaMode !== 'none' || privacyNobody) ? (
-                      <div className="rounded-lg px-2.5 py-1.5 text-[11px] font-mono bg-sky-500/10 border border-sky-500/25 text-sky-200">
-                        Порядок: 1) Очистка чатов → 2) Автонастройка → 3) Файлы аккаунта
-                      </div>
-                    ) : null}
-                  </>
-                )}
+                        <button
+                          type="button"
+                          onClick={handleTogglePrivacyNobody}
+                          className="w-full py-2 px-1 text-left flex items-center gap-2.5 transition hover:opacity-95"
+                        >
+                          {privacyNobody ? (
+                            <CheckSquare className="h-4 w-4 text-sky-400 shrink-0" />
+                          ) : (
+                            <Square className="h-4 w-4 text-slate-500 shrink-0" />
+                          )}
+                          <span className="text-xs font-medium text-white">
+                            Вся конфиденциальность на «Никто»
+                          </span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ) : null}
               </div>
             </div>
 
             {!(proxy.configured && proxy.enabled) ? (
-              <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-200 flex items-start gap-2 leading-relaxed">
-                <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  Прокси не подключён — вход пойдёт с общего IP сервера. Для защиты от заморозки выберите публичный или свой SOCKS5-прокси страны номера во вкладке «Прокси».
-                </span>
-              </div>
+              <button
+                type="button"
+                onClick={onOpenProxyTab}
+                className="w-full text-left text-xs text-amber-300/90 hover:text-amber-200 inline-flex items-center gap-2 pt-1 transition"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Прокси отключён — подключить во вкладке «Прокси»</span>
+              </button>
             ) : null}
 
             <div className="liquid-tile rounded-xl px-3.5 py-2.5 text-[11px] text-slate-400 space-y-1 leading-relaxed">
               <div className="text-slate-300 font-medium flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
-                Защита от заморозки аккаунта
+                <ShieldCheck className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                <span>Защита от заморозки аккаунта</span>
               </div>
               <div>• Используйте прокси страны номера и не запрашивайте код чаще 1 раза в минуту.</div>
               <div>• На прогретых аккаунтах безопаснее входить по QR-коду с заранее включённой 2FA.</div>
@@ -3248,6 +3435,12 @@ const SettingsSupportTab: React.FC<{
   };
 
   const handleToggleProxy = async () => {
+    if (!inTelegram) {
+      const nextEnabled = !proxy.enabled;
+      onProxyUpdate({ ...proxy, enabled: nextEnabled });
+      onNotice(nextEnabled ? 'Прокси включён (предпросмотр).' : 'Прокси поставлен на паузу (предпросмотр).');
+      return;
+    }
     setProxyBusy(true);
     try {
       const res = await apiFetch<{ proxy: ProxySummary }>('/api/webapp/proxy/toggle', { method: 'POST' });
@@ -3271,6 +3464,10 @@ const SettingsSupportTab: React.FC<{
   };
 
   const handleTestProxy = async () => {
+    if (!inTelegram) {
+      setTestResult({ ok: true, detail: `Соединение активно · ${formatProxyShortLabel(proxy)} · 142 ms` });
+      return;
+    }
     setProxyBusy(true);
     setTestResult(null);
     try {
@@ -3292,6 +3489,19 @@ const SettingsSupportTab: React.FC<{
   };
 
   const handleDeleteProxy = async () => {
+    if (!inTelegram) {
+      onProxyUpdate({
+        ...proxy,
+        configured: false,
+        enabled: false,
+        mode: 'none',
+        public_id: null,
+        public_label: null,
+        display_label: null,
+        public_proxies: proxy.public_proxies.map((p) => ({ ...p, selected: false })),
+      });
+      return;
+    }
     setProxyBusy(true);
     setTestResult(null);
     try {
@@ -3311,7 +3521,26 @@ const SettingsSupportTab: React.FC<{
 
   const handleSelectPublicProxy = async (pubId: string) => {
     if (!inTelegram) {
-      onError('Откройте Mini App через Telegram-бота, чтобы выбрать публичный прокси.');
+      const picked = proxy.public_proxies.find((p) => p.id === pubId);
+      if (!picked) return;
+      onProxyUpdate({
+        ...proxy,
+        configured: true,
+        enabled: true,
+        mode: 'public',
+        public_id: picked.id,
+        public_label: picked.label,
+        masked_url: picked.masked_url,
+        country_code: picked.country_code,
+        country_name: picked.country_name,
+        dial_code: picked.dial_code,
+        flag: picked.flag,
+        ip: picked.ip,
+        host: picked.host,
+        display_label: picked.display_label,
+        public_proxies: proxy.public_proxies.map((p) => ({ ...p, selected: p.id === pubId })),
+      });
+      setTestResult({ ok: true, detail: `Подключён прокси ${formatProxyShortLabel(picked)}` });
       return;
     }
     setProxyBusy(true);
@@ -3823,7 +4052,111 @@ const AdminTab: React.FC<{
   const inTelegram = isInsideTelegram();
 
   const loadOverview = useCallback(async () => {
-    if (!inTelegram) return;
+    if (!inTelegram) {
+      setOverview({
+        stats: {
+          total_licenses: 14,
+          active_licenses: 9,
+          total_conversions: 128,
+          open_tickets: 1,
+          closed_tickets: 7,
+          proxies_count: 6,
+          public_proxies_count: 3,
+          open_error_reports: 1,
+          total_error_reports: 2,
+        },
+        licenses: [
+          {
+            user_id: 7965947895,
+            username: 'bl4ckrose',
+            label: 'bl4ckrose',
+            is_active: true,
+            sub_active: true,
+            expires_at: Date.now() / 1000 + 86400 * 19,
+            sub_remaining_seconds: 86400 * 19,
+            quota_active: false,
+            quota_remaining: 0,
+            quota_expires_at: null,
+            quota_remaining_seconds: null,
+            quota_burned: false,
+            ever_had_quota: false,
+            converted_count: 14,
+            clear_active: true,
+            clear_expires_at: null,
+          },
+          {
+            user_id: 518290441,
+            username: 'session_ops',
+            label: '@session_ops',
+            is_active: true,
+            sub_active: false,
+            expires_at: null,
+            sub_remaining_seconds: null,
+            quota_active: true,
+            quota_remaining: 8,
+            quota_expires_at: null,
+            quota_remaining_seconds: null,
+            quota_burned: false,
+            ever_had_quota: true,
+            converted_count: 12,
+            clear_active: false,
+            clear_expires_at: null,
+          },
+        ],
+        tickets: [
+          {
+            ticket_id: 12,
+            user_id: 518290441,
+            username: 'session_ops',
+            full_name: 'Session Ops',
+            status: 'open',
+            created_at: Date.now() / 1000 - 1800,
+            updated_at: Date.now() / 1000 - 600,
+            messages: [
+              { sender: 'user', text: 'Нужен резидентский прокси под +91.', ts: Date.now() / 1000 - 600 },
+            ],
+          },
+        ],
+        error_reports: [
+          {
+            id: 2,
+            user_id: 7965947895,
+            username: 'bl4ckrose',
+            full_name: 'bl4ckrose',
+            phone: '+919002460994',
+            issue_type: 'code_not_received',
+            code_type: 'SentCodeTypeApp',
+            proxy_summary: 'Индия 🇮🇳 +91 ▪ iP: 13.143.127.152',
+            device_info: 'Dell XPS 15 9530 / Windows 11 / 5.16.4 x64 (en/en-IN)',
+            user_comment: 'Демонстрационный тикет ошибки в предпросмотре.',
+            console_logs: [
+              'Pre-auth DC align -> nearest DC 5 (from DC 2)',
+              'send_code_request +919002460994 [desktop]: type=SentCodeTypeApp',
+            ],
+            status: 'open',
+            created_at: Date.now() / 1000 - 420,
+            updated_at: Date.now() / 1000 - 420,
+          },
+        ],
+        public_proxies: [
+          {
+            id: 'pub-us-1',
+            label: 'USA Residential',
+            enabled: true,
+            masked_url: 'socks5://208.70.8.182:1080',
+            scheme: 'socks5',
+            host: '208.70.8.182',
+            port: 1080,
+            last_test_ok: true,
+            last_test_detail: 'USA 🇺🇸 +1 · 118 ms',
+          },
+        ],
+        announcements: [],
+        recipients_count: 24,
+        ui_settings: uiSettings,
+      });
+      return;
+    }
     setLoading(true);
     try {
       const data = await apiFetch<AdminOverviewResponse>('/api/webapp/admin/overview');
@@ -3850,7 +4183,7 @@ const AdminTab: React.FC<{
     } finally {
       setLoading(false);
     }
-  }, [inTelegram, onError, onUiSettingsUpdate]);
+  }, [inTelegram, onError, onUiSettingsUpdate, uiSettings]);
 
   useEffect(() => {
     void loadOverview();
@@ -5925,11 +6258,11 @@ const DEFAULT_ACCESS: AccessSummary = {
 };
 
 const DEFAULT_UI_SETTINGS: UiSettings = {
-  clear_rgb: [56, 189, 248],
-  clear_rgb_secondary: [168, 85, 247],
-  clear_hex: '#38bdf8',
-  clear_hex_secondary: '#a855f7',
-  clear_rgb_mode: 'custom',
+  clear_rgb: [239, 35, 60],
+  clear_rgb_secondary: [153, 27, 27],
+  clear_hex: '#ef233c',
+  clear_hex_secondary: '#991b1b',
+  clear_rgb_mode: 'gradient',
   updated_at: null,
 };
 
@@ -5956,14 +6289,129 @@ function readDismissedAnnouncements(): Record<string, number> {
   }
 }
 
+const PREVIEW_INITIAL_BOOTSTRAP: BootstrapResponse = {
+  user: {
+    id: 7965947895,
+    username: 'bl4ckrose',
+    first_name: 'bl4ckrose',
+    last_name: '',
+    full_name: 'bl4ckrose',
+  },
+  access: {
+    status: 'owner',
+    is_owner: true,
+    mode: 'owner',
+    expires_at: null,
+    remaining_seconds: null,
+    quota_remaining: 0,
+    quota_expires_at: null,
+    quota_remaining_seconds: null,
+    converted_count: 14,
+    denial_message: '',
+    clear_access: true,
+    clear_expires_at: null,
+  },
+  proxy: {
+    configured: true,
+    enabled: true,
+    mode: 'public',
+    public_id: 'pub-us-1',
+    public_label: 'USA Residential',
+    masked_url: 'socks5://208.70.8.182:1080',
+    scheme: 'socks5',
+    host: '208.70.8.182',
+    port: 1080,
+    country_code: 'US',
+    country_name: 'USA',
+    dial_code: '+1',
+    flag: '🇺🇸',
+    ip: '208.70.8.182',
+    display_label: 'USA 🇺🇸 +1  ▪  iP: 208.70.8.182',
+    public_proxies: [
+      {
+        id: 'pub-us-1',
+        label: 'USA Residential',
+        masked_url: 'socks5://208.70.8.182:1080',
+        scheme: 'socks5',
+        host: '208.70.8.182',
+        port: 1080,
+        country_code: 'US',
+        country_name: 'USA',
+        dial_code: '+1',
+        flag: '🇺🇸',
+        ip: '208.70.8.182',
+        display_label: 'USA 🇺🇸 +1  ▪  iP: 208.70.8.182',
+        selected: true,
+      },
+      {
+        id: 'pub-de-2',
+        label: 'Germany Frank',
+        masked_url: 'socks5://91.107.214.88:1080',
+        scheme: 'socks5',
+        host: '91.107.214.88',
+        port: 1080,
+        country_code: 'DE',
+        country_name: 'Германия',
+        dial_code: '+49',
+        flag: '🇩🇪',
+        ip: '91.107.214.88',
+        display_label: 'Германия 🇩🇪 +49  ▪  iP: 91.107.214.88',
+        selected: false,
+      },
+      {
+        id: 'pub-in-3',
+        label: 'India Mumbai',
+        masked_url: 'socks5://13.143.127.152:1080',
+        scheme: 'socks5',
+        host: '13.143.127.152',
+        port: 1080,
+        country_code: 'IN',
+        country_name: 'Индия',
+        dial_code: '+91',
+        flag: '🇮🇳',
+        ip: '13.143.127.152',
+        display_label: 'Индия 🇮🇳 +91  ▪  iP: 13.143.127.152',
+        selected: false,
+      },
+    ],
+  },
+  ui_settings: {
+    clear_rgb: [239, 35, 60],
+    clear_rgb_secondary: [153, 27, 27],
+    clear_hex: '#ef233c',
+    clear_hex_secondary: '#991b1b',
+    clear_rgb_mode: 'gradient',
+    updated_at: 1,
+  },
+  autosettings: {
+    two_fa_mode: 'set',
+    two_fa_hint: 'Основной',
+    privacy_nobody: true,
+    selected_set_password_id: 'prev-1',
+    selected_disable_password_id: null,
+    saved_2fa_passwords: [
+      { id: 'prev-1', password: 'WorkPass2026', label: 'Основной', created_at: 1, last_used_at: 1 },
+      { id: 'prev-2', password: 'Reserve#88', label: 'Резерв', created_at: 1, last_used_at: 1 },
+    ],
+    updated_at: 1,
+  },
+  announcements: [],
+  admin_contact: '@admin',
+  open_ticket_id: null,
+};
+
 export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('studio');
-  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
+  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(() =>
+    isInsideTelegram() ? null : PREVIEW_INITIAL_BOOTSTRAP
+  );
   const [loading, setLoading] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
   const [dismissedAnnouncements, setDismissedAnnouncements] = useState<Record<string, number>>(() =>
     readDismissedAnnouncements()
   );
+  const [previewDemoSignal, setPreviewDemoSignal] = useState(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -6026,6 +6474,18 @@ export function App() {
 
   const isAllowed = !inTelegram || !bootstrap || access.status === 'owner' || access.status === 'active';
   const isOwner = Boolean(access.is_owner);
+  const isCrimsonMenu = true;
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   const handleAccessUpdate = useCallback((nextAccess: AccessSummary) => {
     setBootstrap((prev) => (prev ? { ...prev, access: nextAccess } : prev));
@@ -6064,18 +6524,50 @@ export function App() {
     id: TabId;
     label: string;
     shortLabel: string;
+    subtitle: string;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
-    { id: 'studio', label: 'Получить сессию', shortLabel: 'Сессия', icon: KeyRound },
-    { id: 'converter', label: 'Конвертер', shortLabel: 'Конвертер', icon: ArrowRightLeft },
-    { id: 'settings', label: 'Прокси и помощь', shortLabel: 'Прокси', icon: Settings },
+    {
+      id: 'studio',
+      label: 'Получить сессию',
+      shortLabel: 'Сессия',
+      subtitle: 'Вход, 2FA и очистка',
+      icon: KeyRound,
+    },
+    {
+      id: 'converter',
+      label: 'Конвертер',
+      shortLabel: 'Конвертер',
+      subtitle: 'TData, .session и String',
+      icon: ArrowRightLeft,
+    },
+    {
+      id: 'settings',
+      label: 'Прокси и помощь',
+      shortLabel: 'Прокси',
+      subtitle: 'Сеть и поддержка',
+      icon: Settings,
+    },
     ...(isOwner
-      ? [{ id: 'admin' as TabId, label: 'Админ-панель', shortLabel: 'Админ', icon: Shield }]
+      ? [
+          {
+            id: 'admin' as TabId,
+            label: 'Админ-панель',
+            shortLabel: 'Админ',
+            subtitle: 'Доступ и RGB-цвета',
+            icon: Shield,
+          },
+        ]
       : []),
   ];
 
+  const activeNavItem = navItems.find((item) => item.id === activeTab) ?? navItems[0];
+  const activeProxyDisplay = proxy.enabled ? formatProxyShortLabel(proxy) : 'Прямое подключение';
+
   const renderAccessLine = () => {
-    if (!inTelegram) return 'Автономный предпросмотр интерфейса';
+    if (!inTelegram) {
+      return 'Preview · Кроваво-красный';
+    }
     if (!bootstrap) return loading ? 'Синхронизация профиля...' : 'Подключение...';
     const clearSuffix = access.clear_access && !isOwner ? ' · Очистка ✓' : '';
     if (isOwner) return `Владелец · Конвертаций: ${access.converted_count}`;
@@ -6096,7 +6588,9 @@ export function App() {
   const isGradientBg = uiSettings.clear_rgb_mode === 'gradient';
 
   return (
-    <div className="obsidian-canvas relative min-h-screen text-slate-100 overflow-x-hidden flex flex-col lg:flex-row">
+    <div
+      className="relative min-h-screen text-slate-100 overflow-x-hidden flex flex-col lg:flex-row theme-blood-crimson"
+    >
       {activeClearJob ? (
         <div
           aria-hidden="true"
@@ -6114,92 +6608,248 @@ export function App() {
         </div>
       ) : null}
       {isAllowed ? (
-        <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 p-4 border-r border-white/[0.07] liquid-glass-dock sticky top-0 h-screen justify-between">
-          <div className="space-y-6">
-            <div className="px-2 pt-1">
-              <div className="flex items-center gap-2.5">
-                <div className="h-9 w-9 rounded-xl liquid-tile-active flex items-center justify-center">
-                  <Sparkles className="h-4 w-4 text-sky-400" />
-                </div>
-                <div>
-                  <div className="font-display text-sm font-semibold text-white tracking-tight">
-                    Obsidian Studio
+        isCrimsonMenu ? (
+          <aside className="hidden lg:flex lg:flex-col lg:w-[278px] lg:shrink-0 lg:m-4 lg:rounded-[28px] lg:h-[calc(100vh-2rem)] lg:sticky lg:top-4 p-4 crimson-menu-panel justify-between">
+            <div className="space-y-5">
+              <div className="px-1.5 pt-1 pb-3 border-b border-rose-500/15">
+                <div className="flex items-center gap-3">
+                  <div className="h-10 w-10 rounded-[14px] crimson-orb-btn-active flex items-center justify-center shrink-0">
+                    <Sparkles className="h-4 w-4 text-white" />
                   </div>
-                  <div className="text-[11px] font-mono text-slate-400">Session & Converter</div>
+                  <div className="min-w-0">
+                    <div className="font-display text-sm font-semibold text-white tracking-tight truncate">
+                      Crimson Studio
+                    </div>
+                    <div className="text-[11px] font-mono text-rose-200/65 truncate">
+                      Session & Converter
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <nav className="space-y-2" aria-label="Разделы Mini App">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        hapticImpact('light');
+                        setActiveTab(item.id);
+                      }}
+                      className={`w-full rounded-2xl p-2.5 flex items-center justify-between gap-3 text-left transition ${
+                        active
+                          ? 'crimson-menu-item-active text-white'
+                          : 'crimson-menu-item text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={`h-9 w-9 rounded-[12px] flex items-center justify-center shrink-0 ${
+                            active ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
+                          }`}
+                        >
+                          <Icon className="h-4 w-4 text-white" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold leading-tight truncate whitespace-nowrap">
+                            {item.label}
+                          </div>
+                          <div className="text-[11px] text-rose-100/55 truncate mt-0.5">
+                            {item.subtitle}
+                          </div>
+                        </div>
+                      </div>
+                      {active ? (
+                        <span className="w-1 h-5 rounded-full crimson-neon-bar shrink-0" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-rose-200/35 shrink-0" />
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  hapticImpact('light');
+                  setActiveTab('settings');
+                }}
+                className="w-full text-left crimson-menu-item rounded-2xl p-3 space-y-1 transition"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-rose-200/70 inline-flex items-center gap-1.5">
+                    <Globe className="h-3.5 w-3.5 text-sky-400" />
+                    Активный прокси
+                  </span>
+                  <ChevronRight className="h-3.5 w-3.5 text-rose-200/45" />
+                </div>
+                <div className="text-xs font-mono text-white truncate tabular-nums">
+                  {activeProxyDisplay}
+                </div>
+              </button>
+
+              <div className="crimson-menu-item rounded-2xl p-3 space-y-1">
+                <div className="text-xs font-semibold text-white truncate">{userLabel}</div>
+                <div className="text-[11px] font-mono text-rose-200/65 tabular-nums leading-snug">
+                  {renderAccessLine()}
                 </div>
               </div>
             </div>
-
-            <nav className="space-y-1.5" aria-label="Разделы Mini App">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      hapticImpact('light');
-                      setActiveTab(item.id);
-                    }}
-                    className={`w-full rounded-xl px-3.5 py-3 text-sm font-medium flex items-center gap-3 min-h-[46px] whitespace-nowrap transition ${
-                      active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
-                    }`}
-                  >
-                    <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          <div className="liquid-tile rounded-2xl p-3.5 space-y-1.5">
-            <div className="text-xs font-medium text-white truncate">{userLabel}</div>
-            <div className="text-[11px] font-mono text-slate-400 tabular-nums leading-snug">
-              {renderAccessLine()}
-            </div>
-          </div>
-        </aside>
-      ) : null}
-
-      <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
-        <header className="sticky top-0 z-20 px-4 sm:px-6 pt-3 pb-2 bg-[#050507]/70 backdrop-blur-xl border-b border-white/[0.06]">
-          <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="font-display text-base font-semibold text-white truncate flex items-center gap-2">
-                <span className="lg:hidden inline-flex h-6 w-6 rounded-lg liquid-tile-active items-center justify-center shrink-0">
-                  <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-                </span>
-                <span className="truncate">{userLabel}</span>
+          </aside>
+        ) : (
+          <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 p-4 border-r border-white/[0.07] liquid-glass-dock sticky top-0 h-screen justify-between">
+            <div className="space-y-6">
+              <div className="px-2 pt-1">
+                <div className="flex items-center gap-2.5">
+                  <div className="h-9 w-9 rounded-xl liquid-tile-active flex items-center justify-center">
+                    <Sparkles className="h-4 w-4 text-sky-400" />
+                  </div>
+                  <div>
+                    <div className="font-display text-sm font-semibold text-white tracking-tight">
+                      Obsidian Studio
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-400">Session & Converter</div>
+                  </div>
+                </div>
               </div>
-              <div className="text-[11px] sm:text-xs font-mono text-slate-400 tabular-nums truncate">
+
+              <nav className="space-y-1.5" aria-label="Разделы Mini App">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        hapticImpact('light');
+                        setActiveTab(item.id);
+                      }}
+                      className={`w-full rounded-xl px-3.5 py-3 text-sm font-medium flex items-center gap-3 min-h-[46px] whitespace-nowrap transition ${
+                        active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                      }`}
+                    >
+                      <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            <div className="liquid-tile rounded-2xl p-3.5 space-y-1.5">
+              <div className="text-xs font-medium text-white truncate">{userLabel}</div>
+              <div className="text-[11px] font-mono text-slate-400 tabular-nums leading-snug">
                 {renderAccessLine()}
               </div>
             </div>
+          </aside>
+        )
+      ) : null}
 
-            {inTelegram ? (
-              <button
-                type="button"
-                onClick={loadBootstrap}
-                disabled={loading}
-                className="liquid-btn-ghost rounded-xl p-2.5 min-h-[42px] min-w-[42px] inline-flex items-center justify-center shrink-0"
-                aria-label="Обновить данные"
-              >
-                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-sky-400' : 'text-slate-300'}`} />
-              </button>
-            ) : null}
+      <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
+        <header className="sticky top-0 z-20 px-4 sm:px-6 pt-2.5 pb-2 bg-[#040102]/75 backdrop-blur-xl border-b border-rose-500/15">
+          <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="font-display text-base font-semibold text-white truncate flex items-center gap-2.5">
+                {isCrimsonMenu ? (
+                  <span className="lg:hidden inline-flex h-8 w-8 rounded-[11px] crimson-orb-btn-active items-center justify-center shrink-0">
+                    {(() => {
+                      const ActiveIcon = activeNavItem.icon;
+                      return <ActiveIcon className="h-3.5 w-3.5 text-white" />;
+                    })()}
+                  </span>
+                ) : (
+                  <span className="lg:hidden inline-flex h-6 w-6 rounded-lg liquid-tile-active items-center justify-center shrink-0">
+                    <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                  </span>
+                )}
+                <span className="truncate">
+                  {isCrimsonMenu ? activeNavItem.label : userLabel}
+                </span>
+              </div>
+              <div className="text-[11px] sm:text-xs font-mono text-slate-400 tabular-nums truncate">
+                {isCrimsonMenu ? (inTelegram ? renderAccessLine() : userLabel) : renderAccessLine()}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {inTelegram ? (
+                <button
+                  type="button"
+                  onClick={loadBootstrap}
+                  disabled={loading}
+                  className={`${
+                    isCrimsonMenu ? 'crimson-orb-btn rounded-[12px] h-10 w-10' : 'liquid-btn-ghost rounded-xl p-2.5 min-h-[42px] min-w-[42px]'
+                  } inline-flex items-center justify-center shrink-0`}
+                  aria-label="Обновить данные"
+                >
+                  <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-sky-400' : 'text-slate-200'}`} />
+                </button>
+              ) : null}
+
+              {isAllowed && isCrimsonMenu ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setMobileMenuOpen((open) => !open);
+                  }}
+                  aria-expanded={mobileMenuOpen}
+                  aria-label="Открыть меню"
+                  className="lg:hidden crimson-orb-btn rounded-[12px] h-10 w-10 inline-flex items-center justify-center shrink-0"
+                >
+                  {mobileMenuOpen ? <X className="h-4 w-4 text-white" /> : <Menu className="h-4 w-4 text-white" />}
+                </button>
+              ) : null}
+            </div>
           </div>
         </header>
 
         <main className="flex-1 px-4 sm:px-6 py-4 sm:py-6">
           <div className="max-w-5xl mx-auto space-y-4">
             {!inTelegram ? (
-              <div className="liquid-glass rounded-2xl px-4 py-3 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2 border-white/10">
-                <span>
-                  Предпросмотр оболочки Mini App. Чтобы выполнять вход, конвертацию и управление БД, откройте
-                  приложение через кнопку внутри Telegram-бота.
-                </span>
+              <div className="liquid-glass rounded-2xl p-2.5 sm:px-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-rose-100/80 px-1">
+                  Кроваво-красный стиль · Preview
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextClear = !access.clear_access;
+                      if (!nextClear && activeTab === 'admin') {
+                        setActiveTab('studio');
+                      }
+                      handleAccessUpdate({
+                        ...access,
+                        is_owner: nextClear,
+                        clear_access: nextClear,
+                      });
+                    }}
+                    className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs whitespace-nowrap min-h-[34px]"
+                  >
+                    {access.clear_access ? 'Очистка ✓' : 'Без 2FA'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('studio');
+                      setPreviewDemoSignal((n) => n + 1);
+                    }}
+                    className="liquid-btn-primary rounded-xl px-3 py-1.5 text-xs whitespace-nowrap min-h-[34px]"
+                  >
+                    Демо очистки
+                  </button>
+                </div>
               </div>
             ) : null}
 
@@ -6338,6 +6988,7 @@ export function App() {
                     onOpenProxyTab={() => setActiveTab('settings')}
                     onAccessUpdate={handleAccessUpdate}
                     onCleaningStateChange={setActiveClearJob}
+                    previewDemoSignal={previewDemoSignal}
                     onNotice={showNotice}
                     onError={showError}
                   />
@@ -6378,37 +7029,203 @@ export function App() {
       </div>
 
       {isAllowed ? (
-        <nav
-          aria-label="Мобильная навигация"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-30 px-3 pt-2 pb-safe liquid-glass-dock border-t border-white/10"
+        isCrimsonMenu ? (
+          <nav
+            aria-label="Мобильная навигация"
+            className="lg:hidden fixed bottom-0 inset-x-0 z-30 pt-3 pb-safe pointer-events-none crimson-orb-dock-fade"
+          >
+            <div className="max-w-sm mx-auto px-4 pb-2 flex items-center justify-center gap-4 pointer-events-auto">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={item.label}
+                    onClick={() => {
+                      hapticImpact('light');
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="group relative flex flex-col items-center justify-center min-w-[58px] focus-visible:outline-none"
+                  >
+                    <span
+                      className={`h-[50px] w-[50px] rounded-[17px] flex items-center justify-center ${
+                        active ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
+                      }`}
+                    >
+                      <Icon className="h-[20px] w-[20px]" />
+                    </span>
+                    <span
+                      className={`mt-1.5 text-[11px] font-medium leading-none whitespace-nowrap transition-colors ${
+                        active ? 'text-white' : 'text-rose-100/60 group-hover:text-rose-100/85'
+                      }`}
+                    >
+                      {item.shortLabel}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        ) : (
+          <nav
+            aria-label="Мобильная навигация"
+            className="lg:hidden fixed bottom-0 inset-x-0 z-30 px-3 pt-2 pb-safe liquid-glass-dock border-t border-white/10"
+          >
+            <div
+              className={`max-w-lg mx-auto grid gap-1.5 ${
+                navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+              }`}
+            >
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setActiveTab(item.id);
+                    }}
+                    className={`rounded-xl py-2 px-1 flex flex-col items-center justify-center gap-1 min-h-[50px] whitespace-nowrap transition ${
+                      active ? 'liquid-tile-active text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+                    <span className="text-[11px] font-medium leading-none">{item.shortLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        )
+      ) : null}
+
+      {isAllowed && isCrimsonMenu && mobileMenuOpen ? (
+        <div
+          className="lg:hidden fixed inset-0 z-40 flex items-start justify-center p-4 pt-16 bg-black/75 backdrop-blur-md"
+          onClick={() => setMobileMenuOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Меню навигации"
         >
           <div
-            className={`max-w-lg mx-auto grid gap-1.5 ${
-              navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
-            }`}
+            className="w-full max-w-md crimson-menu-panel rounded-[26px] p-4 space-y-4"
+            onClick={(e) => e.stopPropagation()}
           >
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-rose-500/15">
+              <div className="min-w-0">
+                <div className="font-display text-sm font-semibold text-white truncate">
+                  Меню навигации
+                </div>
+                <div className="text-[11px] font-mono text-rose-200/65 truncate tabular-nums">
+                  {userLabel} · {renderAccessLine()}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Закрыть меню"
+                className="crimson-orb-btn rounded-[12px] h-9 w-9 inline-flex items-center justify-center shrink-0"
+              >
+                <X className="h-4 w-4 text-white" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full rounded-2xl p-2.5 flex items-center justify-between gap-3 text-left transition ${
+                      active
+                        ? 'crimson-menu-item-active text-white'
+                        : 'crimson-menu-item text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0 ${
+                          active ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
+                        }`}
+                      >
+                        <Icon className="h-4 w-4 text-white" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold leading-tight truncate">
+                          {item.label}
+                        </div>
+                        <div className="text-[11px] text-rose-100/55 truncate mt-0.5">
+                          {item.subtitle}
+                        </div>
+                      </div>
+                    </div>
+                    {active ? (
+                      <span className="w-1 h-5 rounded-full crimson-neon-bar shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-rose-200/40 shrink-0" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 border-t border-rose-500/15 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  hapticImpact('light');
+                  setActiveTab('settings');
+                  setMobileMenuOpen(false);
+                }}
+                className="w-full crimson-menu-item rounded-2xl p-3 flex items-center justify-between gap-3 text-left"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[11px] text-rose-200/70 inline-flex items-center gap-1.5">
+                    <Globe className="h-3.5 w-3.5 text-sky-400" />
+                    Активный прокси
+                  </div>
+                  <div className="text-xs font-mono text-white truncate tabular-nums">
+                    {activeProxyDisplay}
+                  </div>
+                </div>
+                <span className="text-[11px] font-medium text-rose-300 shrink-0">Сменить</span>
+              </button>
+
+              {userId ? (
                 <button
-                  key={item.id}
                   type="button"
-                  onClick={() => {
-                    hapticImpact('light');
-                    setActiveTab(item.id);
+                  onClick={async () => {
+                    const ok = await copyToClipboard(String(userId));
+                    if (ok) {
+                      setCopiedId(true);
+                      window.setTimeout(() => setCopiedId(false), 1800);
+                    }
                   }}
-                  className={`rounded-xl py-2 px-1 flex flex-col items-center justify-center gap-1 min-h-[50px] whitespace-nowrap transition ${
-                    active ? 'liquid-tile-active text-white' : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  className="w-full crimson-menu-item rounded-2xl px-3 py-2.5 flex items-center justify-between gap-2 text-xs font-mono text-slate-200"
                 >
-                  <Icon className={`h-4 w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
-                  <span className="text-[11px] font-medium leading-none">{item.shortLabel}</span>
+                  <span>Telegram ID: {userId}</span>
+                  {copiedId ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 text-rose-200/60" />
+                  )}
                 </button>
-              );
-            })}
+              ) : null}
+            </div>
           </div>
-        </nav>
+        </div>
       ) : null}
     </div>
   );
