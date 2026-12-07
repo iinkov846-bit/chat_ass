@@ -6753,7 +6753,7 @@ export function App() {
         )
       ) : null}
 
-      <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
+      <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-28 lg:pb-8">
         <header className="sticky top-0 z-20 px-4 sm:px-6 pt-2.5 pb-2 bg-[#040102]/75 backdrop-blur-xl border-b border-rose-500/15">
           <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
             <div className="min-w-0">
