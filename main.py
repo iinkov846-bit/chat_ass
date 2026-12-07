@@ -139,7 +139,7 @@ def get_webapp_build_version() -> str:
     try:
         if os.path.exists(index_path):
             digest = hashlib.sha1()
-            digest.update(b"theme:blood-crimson\n")
+            digest.update(b"theme:blood-crimson:clean-brand-v2\n")
             with open(index_path, "rb") as f:
                 digest.update(f.read())
             if os.path.isdir(assets_dir):
@@ -12641,6 +12641,39 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         save_tickets_db()
         return web.json_response({"ok": True})
 
+    _js_brand_empty_re = re.compile(rb'(["\'`])\s*(?:Crimson|Obsidian)\s+Studio\s*\1')
+    _js_brand_fallback_re = re.compile(rb'(["\'`])\s*Obsidian\s+Session\s+Studio\s*\1')
+    _html_brand_re = re.compile(rb'(?:Crimson|Obsidian)(?:\s+Session)?\s+Studio', re.IGNORECASE)
+    _html_asset_url_re = re.compile(rb'((?:src|href)=["\'])((?:\./|/)?assets/[^"\'?]+\.(?:js|mjs|css))(["\'])')
+    _dist_patch_cache: Dict[str, Tuple[int, int, Optional[bytes]]] = {}
+    _no_store_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
+    def _get_patched_js_bytes(filepath: str) -> Optional[bytes]:
+        try:
+            st = os.stat(filepath)
+        except OSError:
+            return None
+        cached = _dist_patch_cache.get(filepath)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        try:
+            with open(filepath, "rb") as fh:
+                raw_bytes = fh.read()
+        except OSError:
+            return None
+        patched: Optional[bytes] = None
+        if b"Studio" in raw_bytes:
+            updated = _js_brand_fallback_re.sub(rb'\1Session & Converter\1', raw_bytes)
+            updated = _js_brand_empty_re.sub(rb'\1\1', updated)
+            if updated != raw_bytes:
+                patched = updated
+        _dist_patch_cache[filepath] = (st.st_mtime_ns, st.st_size, patched)
+        return patched
+
     async def handle_spa_fallback(request: web.Request) -> web.Response:
         if request.path.startswith("/api/"):
             return web.json_response({"error": "Маршрут API не найден."}, status=404)
@@ -12653,19 +12686,40 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     os.path.commonpath([dist_real, candidate]) == dist_real
                     and os.path.isfile(candidate)
                 ):
+                    if candidate.endswith((".js", ".mjs")):
+                        patched_js = _get_patched_js_bytes(candidate)
+                        if patched_js is not None:
+                            return web.Response(
+                                body=patched_js,
+                                content_type="application/javascript",
+                                charset="utf-8",
+                                headers=_no_store_headers,
+                            )
                     return web.FileResponse(candidate)
             except ValueError:
                 pass
+            if rel_path.startswith("assets/"):
+                return web.Response(text="Файл не найден.", status=404)
         index_path = os.path.join(WEBAPP_DIST_DIR, "index.html")
         if os.path.isfile(index_path):
-            return web.FileResponse(
-                index_path,
-                headers={
-                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-                    "Pragma": "no-cache",
-                    "Expires": "0",
-                },
-            )
+            try:
+                with open(index_path, "rb") as fh:
+                    html_bytes = fh.read()
+                html_bytes = _html_brand_re.sub(b"Session &amp; Converter", html_bytes)
+                ver_bytes = get_webapp_build_version().encode("ascii", errors="ignore")
+                if ver_bytes:
+                    html_bytes = _html_asset_url_re.sub(
+                        lambda m: m.group(1) + m.group(2) + b"?v=" + ver_bytes + m.group(3),
+                        html_bytes,
+                    )
+                return web.Response(
+                    body=html_bytes,
+                    content_type="text/html",
+                    charset="utf-8",
+                    headers=_no_store_headers,
+                )
+            except OSError:
+                return web.FileResponse(index_path, headers=_no_store_headers)
         return web.Response(
             text="Интерфейс Mini App не собран. Выполните npm run build.",
             status=404,
@@ -13077,9 +13131,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/announcements/delete", handle_admin_announcement_delete)
     app.router.add_post("/api/webapp/admin/announcements/broadcast", handle_admin_announcement_broadcast)
 
-    assets_dir = os.path.join(WEBAPP_DIST_DIR, "assets")
-    if os.path.isdir(assets_dir):
-        app.router.add_static("/assets", assets_dir)
+    # /assets/* отдаётся через handle_spa_fallback (path traversal + очистка старых меток в dist/*.js)
     app.router.add_get("/", handle_spa_fallback)
     app.router.add_get("/{tail:.*}", handle_spa_fallback)
     return app

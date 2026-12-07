@@ -2421,7 +2421,7 @@ const SessionStudioTab: React.FC<{
                   className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs sm:text-sm inline-flex items-center justify-center gap-2 min-h-[46px]"
                 >
                   <Globe className="h-4 w-4" />
-                  Добавить свой прокси во вкладке «Прокси»
+                  Выбрать публ. или свой прокси во вкладке «Прокси»
                 </button>
 
                 <button
@@ -3376,6 +3376,7 @@ const SettingsSupportTab: React.FC<{
   const [testResult, setTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [pubProxySearch, setPubProxySearch] = useState('');
   const [pubProxyPage, setPubProxyPage] = useState(0);
+  const [pubRefreshBusy, setPubRefreshBusy] = useState(false);
 
   const [ticket, setTicket] = useState<SupportTicket | null>(null);
   const [ticketLoading, setTicketLoading] = useState(false);
@@ -3385,6 +3386,46 @@ const SettingsSupportTab: React.FC<{
 
   const fileRef = useRef<HTMLInputElement | null>(null);
   const inTelegram = isInsideTelegram();
+
+  const handleRefreshPublicProxies = useCallback(
+    async (silent = false) => {
+      if (!inTelegram) {
+        if (!silent) onNotice('Список публичных прокси актуален (превью).');
+        return;
+      }
+      setPubRefreshBusy(true);
+      try {
+        let nextProxy: ProxySummary | null = null;
+        try {
+          const res = await apiFetch<{ proxy: ProxySummary }>('/api/webapp/proxy/list');
+          if (res?.proxy) nextProxy = res.proxy;
+        } catch {
+          const boot = await apiFetch<BootstrapResponse>('/api/webapp/bootstrap');
+          if (boot?.proxy) nextProxy = boot.proxy;
+        }
+        if (nextProxy) {
+          onProxyUpdate(nextProxy);
+          if (!silent) {
+            hapticImpact('light');
+            onNotice(`Список обновлён: доступно публ. прокси — ${(nextProxy.public_proxies ?? []).length}.`);
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          hapticNotify('error');
+          onError(err instanceof Error ? err.message : 'Не удалось обновить список публичных прокси.');
+        }
+      } finally {
+        setPubRefreshBusy(false);
+      }
+    },
+    [inTelegram, onError, onNotice, onProxyUpdate]
+  );
+
+  useEffect(() => {
+    if (!allowProxySection || !inTelegram) return;
+    void handleRefreshPublicProxies(true);
+  }, [allowProxySection, inTelegram, handleRefreshPublicProxies]);
 
   const loadTicket = useCallback(async () => {
     if (!inTelegram) return;
@@ -3704,7 +3745,7 @@ const SettingsSupportTab: React.FC<{
               </div>
             ) : null}
 
-            {(proxy.public_proxies ?? []).length > 0 ? (() => {
+            {(() => {
               const allPubs = proxy.public_proxies ?? [];
               const q = pubProxySearch.trim().toLowerCase();
               const filteredPubs = q
@@ -3723,7 +3764,7 @@ const SettingsSupportTab: React.FC<{
                     return haystack.includes(q);
                   })
                 : allPubs;
-              const pageSize = 16;
+              const pageSize = 20;
               const totalPages = Math.max(1, Math.ceil(filteredPubs.length / pageSize));
               const safePage = Math.max(0, Math.min(pubProxyPage, totalPages - 1));
               const pageItems = filteredPubs.slice(safePage * pageSize, (safePage + 1) * pageSize);
@@ -3731,89 +3772,108 @@ const SettingsSupportTab: React.FC<{
               return (
                 <div className="space-y-2 border-t border-white/[0.08] pt-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-slate-200">Публичные прокси от админа</span>
-                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                      {filteredPubs.length === allPubs.length
-                        ? `${allPubs.length} шт.`
-                        : `${filteredPubs.length} из ${allPubs.length}`}
-                    </span>
-                  </div>
-
-                  {allPubs.length > 8 ? (
-                    <div className="relative">
-                      <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        placeholder="Поиск по стране, коду или IP..."
-                        value={pubProxySearch}
-                        onChange={(e) => {
-                          setPubProxySearch(e.target.value);
-                          setPubProxyPage(0);
-                        }}
-                        className="liquid-input w-full rounded-xl pl-8 pr-3 py-2 text-xs min-h-[38px]"
-                      />
-                    </div>
-                  ) : null}
-
-                  <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-0.5">
-                    {pageItems.length === 0 ? (
-                      <div className="py-4 text-center text-xs text-slate-500">По запросу прокси не найдены</div>
-                    ) : (
-                      pageItems.map((pub) => (
-                        <button
-                          key={pub.id}
-                          type="button"
-                          disabled={proxyBusy}
-                          onClick={() => handleSelectPublicProxy(pub.id)}
-                          className={`w-full rounded-xl px-3 py-2.5 text-left transition flex items-center justify-between gap-2 min-h-[44px] ${
-                            pub.selected ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-200'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="text-xs font-medium truncate">{formatProxyShortLabel(pub)}</div>
-                          </div>
-                          <span
-                            className={`text-[11px] font-mono shrink-0 px-2 py-0.5 rounded-md ${
-                              pub.selected
-                                ? 'bg-sky-400/20 text-sky-200'
-                                : 'bg-white/[0.06] text-slate-300'
-                            }`}
-                          >
-                            {pub.selected ? 'Выбран' : 'Выбрать'}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-
-                  {totalPages > 1 ? (
-                    <div className="flex items-center justify-between gap-2 pt-1">
-                      <button
-                        type="button"
-                        disabled={safePage === 0}
-                        onClick={() => setPubProxyPage(Math.max(0, safePage - 1))}
-                        className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 min-h-[32px]"
-                      >
-                        <ChevronLeft className="h-3.5 w-3.5" />
-                        Назад
-                      </button>
-                      <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                        Стр. {safePage + 1} / {totalPages}
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-medium text-slate-200 truncate">Публ. прокси от админа</span>
+                      <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
+                        {filteredPubs.length === allPubs.length
+                          ? `${allPubs.length} шт.`
+                          : `${filteredPubs.length} из ${allPubs.length}`}
                       </span>
-                      <button
-                        type="button"
-                        disabled={safePage + 1 >= totalPages}
-                        onClick={() => setPubProxyPage(Math.min(totalPages - 1, safePage + 1))}
-                        className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 min-h-[32px]"
-                      >
-                        Вперёд
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
                     </div>
-                  ) : null}
+                    <button
+                      type="button"
+                      disabled={pubRefreshBusy || proxyBusy}
+                      onClick={() => void handleRefreshPublicProxies(false)}
+                      className="liquid-btn-ghost rounded-lg px-2.5 py-1 text-[11px] inline-flex items-center gap-1.5 min-h-[30px] shrink-0"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${pubRefreshBusy ? 'animate-spin' : ''}`} />
+                      Обновить
+                    </button>
+                  </div>
+
+                  {allPubs.length === 0 ? (
+                    <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-4 text-center text-xs text-slate-400 leading-relaxed">
+                      Активных публичных прокси пока нет. Если администратор только что загрузил список, нажмите «Обновить» или добавьте свой прокси ниже.
+                    </div>
+                  ) : (
+                    <>
+                      {allPubs.length > 8 ? (
+                        <div className="relative">
+                          <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            placeholder="Поиск по стране, коду или IP..."
+                            value={pubProxySearch}
+                            onChange={(e) => {
+                              setPubProxySearch(e.target.value);
+                              setPubProxyPage(0);
+                            }}
+                            className="liquid-input w-full rounded-xl pl-8 pr-3 py-2 text-xs min-h-[38px]"
+                          />
+                        </div>
+                      ) : null}
+
+                      <div className="space-y-1.5 max-h-[280px] overflow-y-auto pr-0.5">
+                        {pageItems.length === 0 ? (
+                          <div className="py-4 text-center text-xs text-slate-500">По запросу прокси не найдены</div>
+                        ) : (
+                          pageItems.map((pub) => (
+                            <button
+                              key={pub.id}
+                              type="button"
+                              disabled={proxyBusy}
+                              onClick={() => handleSelectPublicProxy(pub.id)}
+                              className={`w-full rounded-xl px-3 py-2.5 text-left transition flex items-center justify-between gap-2 min-h-[44px] ${
+                                pub.selected ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-200'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-medium truncate">{formatProxyShortLabel(pub)}</div>
+                              </div>
+                              <span
+                                className={`text-[11px] font-mono shrink-0 px-2 py-0.5 rounded-md ${
+                                  pub.selected
+                                    ? 'bg-sky-400/20 text-sky-200'
+                                    : 'bg-white/[0.06] text-slate-300'
+                                }`}
+                              >
+                                {pub.selected ? 'Выбран' : 'Выбрать'}
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+
+                      {totalPages > 1 ? (
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={safePage === 0}
+                            onClick={() => setPubProxyPage(Math.max(0, safePage - 1))}
+                            className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 min-h-[32px]"
+                          >
+                            <ChevronLeft className="h-3.5 w-3.5" />
+                            Назад
+                          </button>
+                          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                            Стр. {safePage + 1} / {totalPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={safePage + 1 >= totalPages}
+                            onClick={() => setPubProxyPage(Math.min(totalPages - 1, safePage + 1))}
+                            className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 min-h-[32px]"
+                          >
+                            Вперёд
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               );
-            })() : null}
+            })()}
 
             <form onSubmit={handleSaveProxy} className="space-y-3 border-t border-white/[0.08] pt-3">
               <div className="space-y-1.5">
@@ -4007,7 +4067,7 @@ const AdminTab: React.FC<{
 
   const [rgbDraft, setRgbDraft] = useState<[number, number, number]>(uiSettings.clear_rgb);
   const [rgbSecondaryDraft, setRgbSecondaryDraft] = useState<[number, number, number]>(
-    uiSettings.clear_rgb_secondary ?? [168, 85, 247]
+    uiSettings.clear_rgb_secondary ?? [153, 27, 27]
   );
   const [rgbModeDraft, setRgbModeDraft] = useState<RgbMode>(uiSettings.clear_rgb_mode);
   const [rgbBusy, setRgbBusy] = useState(false);
@@ -4175,7 +4235,7 @@ const AdminTab: React.FC<{
       if (data.ui_settings) {
         onUiSettingsUpdate(data.ui_settings);
         setRgbDraft(data.ui_settings.clear_rgb);
-        setRgbSecondaryDraft(data.ui_settings.clear_rgb_secondary ?? [168, 85, 247]);
+        setRgbSecondaryDraft(data.ui_settings.clear_rgb_secondary ?? [153, 27, 27]);
         setRgbModeDraft(data.ui_settings.clear_rgb_mode);
       }
     } catch (err) {
@@ -4471,7 +4531,7 @@ const AdminTab: React.FC<{
           ? `Добавлено прокси: ${res.added_count}, пропущено строк: ${res.skipped_count}.`
           : `Добавлено публичных прокси: ${res.added_count}.`
       );
-      await loadOverview();
+      await Promise.all([loadOverview(), onAnnouncementsRefresh()]);
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось добавить публичный прокси.');
@@ -4489,10 +4549,32 @@ const AdminTab: React.FC<{
       });
       hapticImpact('light');
       onNotice(pub.enabled ? `Прокси "${pub.label}" отключён.` : `Прокси "${pub.label}" включён.`);
-      await loadOverview();
+      await Promise.all([loadOverview(), onAnnouncementsRefresh()]);
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось переключить прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
+  const handleEnableAllPublicProxies = async () => {
+    setPubProxyBusy(true);
+    try {
+      const res = await apiFetch<{ enabled_count: number; public_proxies_count: number }>(
+        '/api/webapp/admin/public-proxies/enable-all',
+        { method: 'POST' }
+      );
+      hapticNotify('success');
+      onNotice(
+        res.enabled_count > 0
+          ? `Включено прокси: ${res.enabled_count}. Всего активно: ${res.public_proxies_count}.`
+          : `Все публичные прокси уже включены (${res.public_proxies_count}).`
+      );
+      await Promise.all([loadOverview(), onAnnouncementsRefresh()]);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось включить все публичные прокси.');
     } finally {
       setPubProxyBusy(false);
     }
@@ -4559,7 +4641,7 @@ const AdminTab: React.FC<{
       });
       hapticImpact('medium');
       onNotice(`Публичный прокси "${pub.label}" удалён.`);
-      await loadOverview();
+      await Promise.all([loadOverview(), onAnnouncementsRefresh()]);
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось удалить публичный прокси.');
@@ -4580,7 +4662,7 @@ const AdminTab: React.FC<{
       setPubProxyPage(0);
       hapticNotify('success');
       onNotice(`Удалено всех публичных прокси: ${res.deleted_count}.`);
-      await loadOverview();
+      await Promise.all([loadOverview(), onAnnouncementsRefresh()]);
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось удалить все прокси.');
@@ -4812,7 +4894,7 @@ const AdminTab: React.FC<{
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
             { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
-            { id: 'proxies', label: 'Прокси', icon: Globe },
+            { id: 'proxies', label: 'Публ. прокси', icon: Globe },
             { id: 'errors', label: 'Ошибки', icon: Bug },
             { id: 'announcements', label: 'Объявл.', icon: Megaphone },
             { id: 'design', label: 'RGB-фон', icon: Palette },
@@ -5282,6 +5364,18 @@ const AdminTab: React.FC<{
 
               {(overview?.public_proxies ?? []).length > 0 ? (
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {(overview?.public_proxies ?? []).some((p) => !p.enabled) ? (
+                    <button
+                      type="button"
+                      disabled={pubProxyBusy || pubProxyBulkBusy}
+                      onClick={handleEnableAllPublicProxies}
+                      className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs text-emerald-300 border border-emerald-500/35 inline-flex items-center gap-1.5 min-h-[36px]"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      Включить все
+                    </button>
+                  ) : null}
+
                   <button
                     type="button"
                     disabled={pubProxyBusy || pubProxyBulkBusy}
@@ -6455,7 +6549,7 @@ export function App() {
   useEffect(() => {
     const [r, g, b] = uiSettings.clear_rgb ?? DEFAULT_UI_SETTINGS.clear_rgb;
     const [r2, g2, b2] =
-      uiSettings.clear_rgb_secondary ?? DEFAULT_UI_SETTINGS.clear_rgb_secondary ?? [168, 85, 247];
+      uiSettings.clear_rgb_secondary ?? DEFAULT_UI_SETTINGS.clear_rgb_secondary ?? [153, 27, 27];
     const root = document.documentElement;
     root.style.setProperty('--clear-r', String(r));
     root.style.setProperty('--clear-g', String(g));
@@ -6470,7 +6564,7 @@ export function App() {
   const userLabel =
     bootstrap?.user.full_name ||
     tgUnsafeUser?.first_name ||
-    (userId ? `ID ${userId}` : 'Obsidian Session Studio');
+    (userId ? `ID ${userId}` : 'Session & Converter');
 
   const isAllowed = !inTelegram || !bootstrap || access.status === 'owner' || access.status === 'active';
   const isOwner = Boolean(access.is_owner);
@@ -6618,9 +6712,6 @@ export function App() {
                   </div>
                   <div className="min-w-0">
                     <div className="font-display text-sm font-semibold text-white tracking-tight truncate">
-                      Crimson Studio
-                    </div>
-                    <div className="text-[11px] font-mono text-rose-200/65 truncate">
                       Session & Converter
                     </div>
                   </div>
@@ -6712,9 +6803,8 @@ export function App() {
                   </div>
                   <div>
                     <div className="font-display text-sm font-semibold text-white tracking-tight">
-                      Obsidian Studio
+                      Session & Converter
                     </div>
-                    <div className="text-[11px] font-mono text-slate-400">Session & Converter</div>
                   </div>
                 </div>
               </div>
