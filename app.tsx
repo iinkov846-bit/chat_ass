@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   ArrowRightLeft,
   Bell,
+  Bug,
   Check,
   CheckCircle2,
   CheckSquare,
@@ -44,6 +45,7 @@ import {
   Smartphone,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -312,7 +314,27 @@ interface AdminPublicProxyItem {
   scheme: string | null;
   host: string | null;
   port: number | null;
+  last_test_ok?: boolean | null;
+  last_test_detail?: string | null;
+  last_tested_at?: number | null;
   created_at?: number | null;
+}
+
+interface ErrorReportItem {
+  id: number;
+  user_id: number;
+  username: string | null;
+  full_name: string;
+  phone: string;
+  issue_type: string;
+  code_type: string | null;
+  proxy_summary: string;
+  device_info: string | null;
+  user_comment: string;
+  console_logs: string[];
+  status: 'open' | 'resolved';
+  created_at: number;
+  updated_at: number;
 }
 
 interface AdminOverviewResponse {
@@ -324,9 +346,12 @@ interface AdminOverviewResponse {
     closed_tickets: number;
     proxies_count: number;
     public_proxies_count?: number;
+    open_error_reports?: number;
+    total_error_reports?: number;
   };
   licenses: AdminLicenseItem[];
   tickets: SupportTicket[];
+  error_reports?: ErrorReportItem[];
   public_proxies?: AdminPublicProxyItem[];
   announcements?: AnnouncementItem[];
   recipients_count?: number;
@@ -945,6 +970,12 @@ const SessionStudioTab: React.FC<{
   const [sendingFooterChat, setSendingFooterChat] = useState(false);
   const [sentFooterChat, setSentFooterChat] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [lastAttemptPhone, setLastAttemptPhone] = useState('');
+  const [setupFailed, setSetupFailed] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportComment, setReportComment] = useState('');
+  const [reportBusy, setReportBusy] = useState(false);
+  const [reportSentId, setReportSentId] = useState<number | null>(null);
 
   const inTelegram = isInsideTelegram();
   const hasClearAccess = Boolean(access.is_owner || access.clear_access);
@@ -1064,6 +1095,41 @@ const SessionStudioTab: React.FC<{
     onCleaningStateChange(null);
     setDoneResult(null);
     setSentFooterChat(false);
+    setSetupFailed(false);
+    setReportOpen(false);
+    setReportComment('');
+    setReportSentId(null);
+  };
+
+  const handleSubmitErrorReport = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!inTelegram) {
+      onError('Откройте Mini App через Telegram-бота, чтобы отправить отчёт.');
+      return;
+    }
+    setReportBusy(true);
+    try {
+      const targetPhone = codeInfo?.phone || lastAttemptPhone || phone.trim();
+      const res = await apiFetch<{ ok: boolean; report_id: number }>('/api/webapp/auth/report-issue', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone: targetPhone || undefined,
+          comment: reportComment.trim(),
+          code_type: codeInfo?.codeType || undefined,
+          issue_type: stage === 'code' ? 'code_not_received' : 'send_code_failed',
+        }),
+      });
+      setReportSentId(res.report_id);
+      setReportOpen(false);
+      setReportComment('');
+      hapticNotify('success');
+      onNotice(`Отчёт #${res.report_id} отправлен администратору вместе с логами консоли.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось отправить сообщение об ошибке.');
+    } finally {
+      setReportBusy(false);
+    }
   };
 
   const runStartPhone = async (proxyAction?: 'auto_country' | 'skip_check') => {
@@ -1078,6 +1144,10 @@ const SessionStudioTab: React.FC<{
     }
 
     setBusy(true);
+    setSetupFailed(false);
+    setReportSentId(null);
+    setReportOpen(false);
+    setLastAttemptPhone(targetPhone);
     try {
       const res = await apiFetch<AuthStepResponse>('/api/webapp/auth/send-code', {
         method: 'POST',
@@ -1136,6 +1206,7 @@ const SessionStudioTab: React.FC<{
         setStage('code');
       }
     } catch (err) {
+      setSetupFailed(true);
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось отправить код.');
     } finally {
@@ -1415,6 +1486,60 @@ const SessionStudioTab: React.FC<{
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Phone className="h-4 w-4" />}
                   Отправить код подтверждения
                 </button>
+
+                {setupFailed && lastAttemptPhone ? (
+                  <div className="space-y-2 pt-1">
+                    {reportSentId !== null ? (
+                      <div className="rounded-xl px-3.5 py-2.5 text-xs bg-emerald-500/12 border border-emerald-500/30 text-emerald-200 flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                        <span>Отчёт #{reportSentId} с логами консоли отправлен в раздел «Ошибки».</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setReportOpen((prev) => !prev)}
+                        className="liquid-btn-ghost w-full rounded-xl py-2.5 px-3 text-xs text-rose-200 inline-flex items-center justify-center gap-2 min-h-[40px]"
+                      >
+                        <Bug className="h-3.5 w-3.5 text-rose-400" />
+                        {reportOpen ? 'Скрыть форму отчёта' : 'Ошибка отправки? Сообщить о проблеме'}
+                      </button>
+                    )}
+
+                    {reportOpen && reportSentId === null ? (
+                      <div className="liquid-tile rounded-xl p-3 space-y-2.5">
+                        <div className="text-[11px] text-slate-300 leading-snug">
+                          Логи консоли для <span className="font-mono text-white">{lastAttemptPhone}</span> будут автоматически отправлены администратору.
+                        </div>
+                        <textarea
+                          rows={2}
+                          placeholder="Комментарий (необязательно): например, что именно произошло..."
+                          value={reportComment}
+                          onChange={(e) => setReportComment(e.target.value)}
+                          className="liquid-input w-full rounded-xl px-3 py-2 text-xs"
+                        />
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={reportBusy}
+                            onClick={() => handleSubmitErrorReport()}
+                            className="liquid-btn-primary flex-1 rounded-xl py-2 px-3 text-xs inline-flex items-center justify-center gap-1.5 min-h-[38px]"
+                          >
+                            {reportBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                            Отправить с логами
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reportBusy}
+                            onClick={() => setReportOpen(false)}
+                            className="liquid-btn-ghost rounded-xl py-2 px-3 text-xs min-h-[38px]"
+                          >
+                            Отмена
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </form>
             ) : (
               <div className="space-y-4">
@@ -1683,6 +1808,60 @@ const SessionStudioTab: React.FC<{
                 ? 'Войти по QR-коду (без SMS)'
                 : 'Войти по QR-коду (без кода 777000 и SMS)'}
             </button>
+
+            {reportSentId !== null ? (
+              <div className="rounded-xl px-3.5 py-2.5 text-xs bg-emerald-500/12 border border-emerald-500/30 text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                <span>
+                  Отчёт #{reportSentId} отправлен администратору вместе с консольными логами по номеру{' '}
+                  <span className="font-mono">{codeInfo.phone}</span>.
+                </span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setReportOpen((prev) => !prev)}
+                disabled={busy || reportBusy}
+                className="liquid-btn-ghost w-full rounded-xl py-2.5 px-3 text-xs text-amber-200 inline-flex items-center justify-center gap-2 min-h-[42px]"
+              >
+                <Bug className="h-3.5 w-3.5 text-amber-400" />
+                {reportOpen ? 'Скрыть форму проблемы' : 'Не приходит код? Сообщить о проблеме'}
+              </button>
+            )}
+
+            {reportOpen && reportSentId === null ? (
+              <form onSubmit={handleSubmitErrorReport} className="liquid-tile rounded-xl p-3.5 space-y-2.5">
+                <div className="text-[11px] text-slate-300 leading-relaxed">
+                  Отчёт сразу попадёт в админ-панель («Ошибки и проблемы») с вашим профилем, номером{' '}
+                  <span className="font-mono text-white">{codeInfo.phone}</span> и реальными логами консоли этой попытки.
+                </div>
+                <textarea
+                  rows={2}
+                  placeholder="Дополнительный комментарий (необязательно)..."
+                  value={reportComment}
+                  onChange={(e) => setReportComment(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3 py-2 text-xs"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={reportBusy}
+                    className="liquid-btn-primary flex-1 rounded-xl py-2 px-3 text-xs inline-flex items-center justify-center gap-1.5 min-h-[40px]"
+                  >
+                    {reportBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    Отправить отчёт с логами
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reportBusy}
+                    onClick={() => setReportOpen(false)}
+                    className="liquid-btn-ghost rounded-xl py-2 px-3 text-xs min-h-[40px]"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </form>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -2885,7 +3064,7 @@ const SettingsSupportTab: React.FC<{
 // TAB 4: ADMIN PANEL (OWNER_ID ONLY)
 // ============================================================================
 
-type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'announcements' | 'design' | 'database';
+type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'errors' | 'announcements' | 'design' | 'database';
 
 const RGB_PRESETS: { label: string; rgb: [number, number, number] }[] = [
   { label: 'Неон Cyan', rgb: [56, 189, 248] },
@@ -2933,7 +3112,18 @@ const AdminTab: React.FC<{
   const [pubProxyPage, setPubProxyPage] = useState(0);
   const [confirmClearAllProxies, setConfirmClearAllProxies] = useState(false);
   const [pubProxyBusy, setPubProxyBusy] = useState(false);
-  const [pubProxyTest, setPubProxyTest] = useState<{ id: string; ok: boolean; detail: string } | null>(null);
+  const [pubProxyBulkBusy, setPubProxyBulkBusy] = useState(false);
+  const [pubProxyTestMap, setPubProxyTestMap] = useState<Record<string, { ok: boolean; detail: string }>>({});
+  const [pubProxyBulkSummary, setPubProxyBulkSummary] = useState<{
+    total: number;
+    ok_count: number;
+    fail_count: number;
+  } | null>(null);
+
+  const [errorFilter, setErrorFilter] = useState<'open' | 'resolved' | 'all'>('open');
+  const [errorSearch, setErrorSearch] = useState('');
+  const [errorBusy, setErrorBusy] = useState(false);
+  const [copiedReportId, setCopiedReportId] = useState<number | null>(null);
 
   const [annTitle, setAnnTitle] = useState('');
   const [annBody, setAnnBody] = useState('');
@@ -2954,6 +3144,17 @@ const AdminTab: React.FC<{
     try {
       const data = await apiFetch<AdminOverviewResponse>('/api/webapp/admin/overview');
       setOverview(data);
+      if (data.public_proxies) {
+        setPubProxyTestMap((prev) => {
+          const next = { ...prev };
+          for (const pub of data.public_proxies ?? []) {
+            if (typeof pub.last_test_ok === 'boolean' && pub.last_test_detail) {
+              next[pub.id] = { ok: pub.last_test_ok, detail: pub.last_test_detail };
+            }
+          }
+          return next;
+        });
+      }
       if (data.ui_settings) {
         onUiSettingsUpdate(data.ui_settings);
         setRgbDraft(data.ui_settings.clear_rgb);
@@ -3243,7 +3444,7 @@ const AdminTab: React.FC<{
       });
       setPubProxyLabel('');
       setPubProxyRaw('');
-      setPubProxyTest(null);
+      setPubProxyBulkSummary(null);
       hapticNotify('success');
       onNotice(
         res.skipped_count > 0
@@ -3279,19 +3480,48 @@ const AdminTab: React.FC<{
 
   const handleTestPublicProxy = async (pub: AdminPublicProxyItem) => {
     setPubProxyBusy(true);
-    setPubProxyTest(null);
     try {
       const res = await apiFetch<{ ok: boolean; detail: string }>('/api/webapp/admin/public-proxies/test', {
         method: 'POST',
         body: JSON.stringify({ id: pub.id }),
       });
-      setPubProxyTest({ id: pub.id, ok: res.ok, detail: res.detail });
+      setPubProxyTestMap((prev) => ({
+        ...prev,
+        [pub.id]: { ok: res.ok, detail: res.detail },
+      }));
       hapticNotify(res.ok ? 'success' : 'error');
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось проверить прокси.');
     } finally {
       setPubProxyBusy(false);
+    }
+  };
+
+  const handleTestAllPublicProxies = async () => {
+    setPubProxyBulkBusy(true);
+    setPubProxyBulkSummary(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        summary: { total: number; ok_count: number; fail_count: number };
+        results: Record<string, { ok: boolean; detail: string }>;
+        public_proxies?: AdminPublicProxyItem[];
+      }>('/api/webapp/admin/public-proxies/test-all', {
+        method: 'POST',
+      });
+      setPubProxyBulkSummary(res.summary);
+      setPubProxyTestMap((prev) => ({ ...prev, ...res.results }));
+      hapticNotify(res.summary.ok_count > 0 ? 'success' : 'warning');
+      onNotice(
+        `Проверка завершена: работает ${res.summary.ok_count} из ${res.summary.total} (ошибок: ${res.summary.fail_count}).`
+      );
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось проверить все прокси.');
+    } finally {
+      setPubProxyBulkBusy(false);
     }
   };
 
@@ -3302,7 +3532,11 @@ const AdminTab: React.FC<{
         method: 'POST',
         body: JSON.stringify({ id: pub.id }),
       });
-      if (pubProxyTest?.id === pub.id) setPubProxyTest(null);
+      setPubProxyTestMap((prev) => {
+        const next = { ...prev };
+        delete next[pub.id];
+        return next;
+      });
       hapticImpact('medium');
       onNotice(`Публичный прокси "${pub.label}" удалён.`);
       await loadOverview();
@@ -3321,7 +3555,8 @@ const AdminTab: React.FC<{
         method: 'POST',
       });
       setConfirmClearAllProxies(false);
-      setPubProxyTest(null);
+      setPubProxyTestMap({});
+      setPubProxyBulkSummary(null);
       setPubProxyPage(0);
       hapticNotify('success');
       onNotice(`Удалено всех публичных прокси: ${res.deleted_count}.`);
@@ -3331,6 +3566,63 @@ const AdminTab: React.FC<{
       onError(err instanceof Error ? err.message : 'Не удалось удалить все прокси.');
     } finally {
       setPubProxyBusy(false);
+    }
+  };
+
+  const handleSetErrorReportStatus = async (reportId: number, status: 'open' | 'resolved') => {
+    setErrorBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/error-reports/status', {
+        method: 'POST',
+        body: JSON.stringify({ id: reportId, status }),
+      });
+      hapticImpact('light');
+      onNotice(status === 'resolved' ? `Ошибка #${reportId} отмечена как решённая.` : `Ошибка #${reportId} переоткрыта.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось обновить статус ошибки.');
+    } finally {
+      setErrorBusy(false);
+    }
+  };
+
+  const handleDeleteErrorReport = async (reportId?: number, clearResolved = false) => {
+    setErrorBusy(true);
+    try {
+      await apiFetch('/api/webapp/admin/error-reports/delete', {
+        method: 'POST',
+        body: JSON.stringify(clearResolved ? { clear_resolved: true } : { id: reportId }),
+      });
+      hapticImpact('medium');
+      onNotice(clearResolved ? 'Решённые ошибки удалены.' : `Запись об ошибке #${reportId} удалена.`);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить запись об ошибке.');
+    } finally {
+      setErrorBusy(false);
+    }
+  };
+
+  const handleCopyReportLogs = async (rep: ErrorReportItem) => {
+    try {
+      const payload = [
+        `# Report #${rep.id} | ${rep.full_name}${rep.username ? ` (@${rep.username})` : ''} [${rep.user_id}]`,
+        `Phone: ${rep.phone} | CodeType: ${rep.code_type || '-'} | Proxy: ${rep.proxy_summary}`,
+        rep.device_info ? `Device: ${rep.device_info}` : '',
+        rep.user_comment ? `Comment: ${rep.user_comment}` : '',
+        '--- CONSOLE LOGS ---',
+        ...rep.console_logs,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await navigator.clipboard.writeText(payload);
+      setCopiedReportId(rep.id);
+      hapticImpact('light');
+      window.setTimeout(() => setCopiedReportId((prev) => (prev === rep.id ? null : prev)), 1800);
+    } catch {
+      onError('Не удалось скопировать логи в буфер обмена.');
     }
   };
 
@@ -3495,12 +3787,13 @@ const AdminTab: React.FC<{
         </div>
       </div>
 
-      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-4 sm:grid-cols-7 gap-1.5">
         {(
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
             { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
             { id: 'proxies', label: 'Прокси', icon: Globe },
+            { id: 'errors', label: 'Ошибки', icon: Bug },
             { id: 'announcements', label: 'Объявл.', icon: Megaphone },
             { id: 'design', label: 'RGB-фон', icon: Palette },
             { id: 'database', label: 'БД', icon: Database },
@@ -3508,6 +3801,7 @@ const AdminTab: React.FC<{
         ).map((s) => {
           const Icon = s.icon;
           const active = section === s.id;
+          const openErrorsCount = s.id === 'errors' ? overview?.stats.open_error_reports ?? 0 : 0;
           return (
             <button
               key={s.id}
@@ -3516,12 +3810,17 @@ const AdminTab: React.FC<{
                 hapticImpact('light');
                 setSection(s.id);
               }}
-              className={`rounded-xl py-2 px-1 text-[10px] sm:text-xs font-medium flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] ${
+              className={`relative rounded-xl py-2 px-1 text-[10px] sm:text-xs font-medium flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] ${
                 active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
               }`}
             >
               <Icon className="h-3.5 w-3.5 shrink-0" />
               <span>{s.label}</span>
+              {openErrorsCount > 0 ? (
+                <span className="px-1.5 py-0.2 rounded bg-rose-500/25 border border-rose-500/40 text-rose-200 font-mono text-[9px] tabular-nums">
+                  {openErrorsCount}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -3961,38 +4260,62 @@ const AdminTab: React.FC<{
               </div>
 
               {(overview?.public_proxies ?? []).length > 0 ? (
-                confirmClearAllProxies ? (
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={pubProxyBusy}
-                      onClick={handleDeleteAllPublicProxies}
-                      className="rounded-xl px-3 py-1.5 text-xs font-medium bg-rose-500/20 border border-rose-500/45 text-rose-200 hover:bg-rose-500/30 min-h-[36px]"
-                    >
-                      Подтвердить удаление ({(overview?.public_proxies ?? []).length})
-                    </button>
-                    <button
-                      type="button"
-                      disabled={pubProxyBusy}
-                      onClick={() => setConfirmClearAllProxies(false)}
-                      className="liquid-btn-ghost rounded-xl px-2.5 py-1.5 text-xs min-h-[36px]"
-                    >
-                      Отмена
-                    </button>
-                  </div>
-                ) : (
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={pubProxyBusy}
-                    onClick={() => setConfirmClearAllProxies(true)}
-                    className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs text-rose-300 inline-flex items-center gap-1.5 min-h-[36px]"
+                    disabled={pubProxyBusy || pubProxyBulkBusy}
+                    onClick={handleTestAllPublicProxies}
+                    className="liquid-btn-primary rounded-xl px-3 py-1.5 text-xs inline-flex items-center gap-1.5 min-h-[36px]"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Удалить все
+                    {pubProxyBulkBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Activity className="h-3.5 w-3.5" />
+                    )}
+                    Проверить все
                   </button>
-                )
+
+                  {confirmClearAllProxies ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={pubProxyBusy || pubProxyBulkBusy}
+                        onClick={handleDeleteAllPublicProxies}
+                        className="rounded-xl px-3 py-1.5 text-xs font-medium bg-rose-500/20 border border-rose-500/45 text-rose-200 hover:bg-rose-500/30 min-h-[36px]"
+                      >
+                        Подтвердить удаление ({(overview?.public_proxies ?? []).length})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pubProxyBusy || pubProxyBulkBusy}
+                        onClick={() => setConfirmClearAllProxies(false)}
+                        className="liquid-btn-ghost rounded-xl px-2.5 py-1.5 text-xs min-h-[36px]"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={pubProxyBusy || pubProxyBulkBusy}
+                      onClick={() => setConfirmClearAllProxies(true)}
+                      className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs text-rose-300 inline-flex items-center gap-1.5 min-h-[36px]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Удалить все
+                    </button>
+                  )}
+                </div>
               ) : null}
             </div>
+
+            {pubProxyBulkSummary ? (
+              <div className="rounded-xl px-3.5 py-2 text-xs font-mono bg-sky-500/10 border border-sky-500/30 text-sky-100 flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span>Проверено: {pubProxyBulkSummary.total}</span>
+                <span className="text-emerald-300">Работают: {pubProxyBulkSummary.ok_count}</span>
+                <span className="text-rose-300">Ошибка: {pubProxyBulkSummary.fail_count}</span>
+              </div>
+            ) : null}
 
             {(overview?.public_proxies ?? []).length > 8 ? (
               <div className="relative">
@@ -4034,69 +4357,76 @@ const AdminTab: React.FC<{
                     {pageItems.length === 0 ? (
                       <div className="py-8 text-center text-xs text-slate-500">Ничего не найдено</div>
                     ) : (
-                      pageItems.map((pub) => (
-                        <div key={pub.id} className="liquid-tile rounded-xl p-3 space-y-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className={`h-2 w-2 rounded-full shrink-0 ${
-                                    pub.enabled ? 'bg-emerald-400' : 'bg-slate-500'
-                                  }`}
-                                />
-                                <span className="text-xs font-semibold text-white truncate">{pub.label}</span>
-                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
-                                  {pub.enabled ? 'Вкл' : 'Пауза'}
-                                </span>
+                      pageItems.map((pub) => {
+                        const testRes =
+                          pubProxyTestMap[pub.id] ??
+                          (typeof pub.last_test_ok === 'boolean' && pub.last_test_detail
+                            ? { ok: pub.last_test_ok, detail: pub.last_test_detail }
+                            : null);
+                        return (
+                          <div key={pub.id} className="liquid-tile rounded-xl p-3 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`h-2 w-2 rounded-full shrink-0 ${
+                                      pub.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+                                    }`}
+                                  />
+                                  <span className="text-xs font-semibold text-white truncate">{pub.label}</span>
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
+                                    {pub.enabled ? 'Вкл' : 'Пауза'}
+                                  </span>
+                                </div>
+                                <div className="font-mono text-[11px] text-slate-400 mt-0.5 break-all">
+                                  {pub.masked_url}
+                                </div>
                               </div>
-                              <div className="font-mono text-[11px] text-slate-400 mt-0.5 break-all">
-                                {pub.masked_url}
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={pubProxyBusy || pubProxyBulkBusy}
+                                  onClick={() => handleTestPublicProxy(pub)}
+                                  className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                                >
+                                  <Activity className="h-3 w-3 text-sky-400" />
+                                  Тест
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={pubProxyBusy || pubProxyBulkBusy}
+                                  onClick={() => handleTogglePublicProxy(pub)}
+                                  className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                                >
+                                  <Power className={`h-3 w-3 ${pub.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
+                                  {pub.enabled ? 'Пауза' : 'Вкл.'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={pubProxyBusy || pubProxyBulkBusy}
+                                  onClick={() => handleDeletePublicProxy(pub)}
+                                  className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={pubProxyBusy}
-                                onClick={() => handleTestPublicProxy(pub)}
-                                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                            {testRes ? (
+                              <div
+                                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono border ${
+                                  testRes.ok
+                                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                                }`}
                               >
-                                <Activity className="h-3 w-3 text-sky-400" />
-                                Тест
-                              </button>
-                              <button
-                                type="button"
-                                disabled={pubProxyBusy}
-                                onClick={() => handleTogglePublicProxy(pub)}
-                                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
-                              >
-                                <Power className={`h-3 w-3 ${pub.enabled ? 'text-emerald-400' : 'text-amber-400'}`} />
-                                {pub.enabled ? 'Пауза' : 'Вкл.'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={pubProxyBusy}
-                                onClick={() => handleDeletePublicProxy(pub)}
-                                className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            </div>
+                                {testRes.detail}
+                              </div>
+                            ) : null}
                           </div>
-
-                          {pubProxyTest?.id === pub.id ? (
-                            <div
-                              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-mono border ${
-                                pubProxyTest.ok
-                                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                                  : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-                              }`}
-                            >
-                              {pubProxyTest.detail}
-                            </div>
-                          ) : null}
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
 
@@ -4348,6 +4678,198 @@ const AdminTab: React.FC<{
           </div>
         </div>
       ) : null}
+
+      {section === 'errors' ? (() => {
+        const allReports = overview?.error_reports ?? [];
+        const eq = errorSearch.trim().toLowerCase();
+        const filteredReports = allReports.filter((rep) => {
+          if (errorFilter !== 'all' && rep.status !== errorFilter) return false;
+          if (!eq) return true;
+          return (
+            rep.full_name.toLowerCase().includes(eq) ||
+            (rep.username ?? '').toLowerCase().includes(eq) ||
+            String(rep.user_id).includes(eq) ||
+            rep.phone.toLowerCase().includes(eq) ||
+            rep.user_comment.toLowerCase().includes(eq) ||
+            rep.console_logs.some((line) => line.toLowerCase().includes(eq))
+          );
+        });
+        const resolvedCount = allReports.filter((r) => r.status === 'resolved').length;
+
+        return (
+          <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-3">
+              <div>
+                <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                  <Bug className="h-4 w-4 text-rose-400" />
+                  Ошибки и проблемы ({allReports.length})
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Обращения пользователей с привязанными логами консоли по номеру и попытке входа
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['open', 'resolved', 'all'] as const).map((flt) => (
+                  <button
+                    key={flt}
+                    type="button"
+                    onClick={() => setErrorFilter(flt)}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-medium min-h-[34px] ${
+                      errorFilter === flt ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                    }`}
+                  >
+                    {flt === 'open' ? 'Открытые' : flt === 'resolved' ? 'Решённые' : 'Все'}
+                  </button>
+                ))}
+                {resolvedCount > 0 ? (
+                  <button
+                    type="button"
+                    disabled={errorBusy}
+                    onClick={() => handleDeleteErrorReport(undefined, true)}
+                    className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Очистить решённые ({resolvedCount})
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                placeholder="Поиск по пользователю, @username, номеру или тексту логов..."
+                value={errorSearch}
+                onChange={(e) => setErrorSearch(e.target.value)}
+                className="liquid-input w-full rounded-xl pl-8 pr-3 py-2 text-xs min-h-[40px]"
+              />
+            </div>
+
+            {filteredReports.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500">
+                {allReports.length === 0
+                  ? 'Сообщений об ошибках пока нет.'
+                  : 'По выбранному фильтру записей не найдено.'}
+              </div>
+            ) : (
+              <div className="space-y-3 max-h-[680px] overflow-y-auto pr-0.5">
+                {filteredReports.map((rep) => (
+                  <div key={rep.id} className="liquid-tile rounded-xl p-3.5 sm:p-4 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-white">#{rep.id}</span>
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                              rep.status === 'resolved'
+                                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                : 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+                            }`}
+                          >
+                            {rep.status === 'resolved' ? 'Решена' : 'Открыта'}
+                          </span>
+                          <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white/[0.06] text-sky-300">
+                            {rep.issue_type === 'send_code_failed' ? 'Ошибка отправки кода' : 'Не пришёл код'}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-400">
+                            {formatDateTimeRu(rep.created_at)}
+                          </span>
+                        </div>
+
+                        <div className="text-xs text-slate-200 flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span>
+                            Отправил: <span className="font-semibold text-white">{rep.full_name}</span>{' '}
+                            {rep.username ? <span className="font-mono text-sky-300">@{rep.username}</span> : null}{' '}
+                            <span className="font-mono text-slate-400">({rep.user_id})</span>
+                          </span>
+                          <span>
+                            Номер: <span className="font-mono text-white">{rep.phone}</span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={errorBusy}
+                          onClick={() =>
+                            handleSetErrorReportStatus(rep.id, rep.status === 'resolved' ? 'open' : 'resolved')
+                          }
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] inline-flex items-center gap-1 min-h-[34px]"
+                        >
+                          <CheckCircle2
+                            className={`h-3.5 w-3.5 ${
+                              rep.status === 'resolved' ? 'text-amber-300' : 'text-emerald-400'
+                            }`}
+                          />
+                          {rep.status === 'resolved' ? 'Открыть снова' : 'Отметить решённой'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={errorBusy}
+                          onClick={() => handleDeleteErrorReport(rep.id, false)}
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-[11px] text-rose-300 inline-flex items-center gap-1 min-h-[34px]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono text-slate-300">
+                      <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-2.5 py-1.5 truncate">
+                        Тип кода: {rep.code_type || '—'}
+                      </div>
+                      <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-2.5 py-1.5 truncate">
+                        Прокси: {rep.proxy_summary || 'Прямое подключение'}
+                      </div>
+                      <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-2.5 py-1.5 truncate">
+                        Устройство: {rep.device_info || '—'}
+                      </div>
+                    </div>
+
+                    {rep.user_comment ? (
+                      <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-xs text-amber-100 whitespace-pre-wrap break-words">
+                        Комментарий: {rep.user_comment}
+                      </div>
+                    ) : null}
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono text-slate-400 inline-flex items-center gap-1.5">
+                          <Terminal className="h-3.5 w-3.5 text-sky-400" />
+                          Логи консоли ({rep.console_logs.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyReportLogs(rep)}
+                          className="liquid-btn-ghost rounded-lg px-2.5 py-1 text-[11px] inline-flex items-center gap-1 min-h-[30px]"
+                        >
+                          {copiedReportId === rep.id ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              Скопировано
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Копировать логи
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-slate-200 bg-black/50 border border-white/[0.08] rounded-xl p-3">
+                        {rep.console_logs.join('\n')}
+                      </pre>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })() : null}
 
       {section === 'design' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

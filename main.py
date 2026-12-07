@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import calendar
+import contextvars
 import hashlib
 import hmac
 import html
@@ -98,6 +99,7 @@ PUBLIC_PROXIES_FILE = os.path.join(DATA_DIR, "public_proxies.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 ANNOUNCEMENTS_FILE = os.path.join(DATA_DIR, "announcements.json")
 KNOWN_USERS_FILE = os.path.join(DATA_DIR, "known_users.json")
+ERROR_REPORTS_FILE = os.path.join(DATA_DIR, "error_reports.json")
 ADMIN_PUB_PROXIES_PER_PAGE = 10
 USER_PUB_PROXIES_PER_PAGE = 8
 ADMIN_ANNOUNCEMENTS_PER_PAGE = 6
@@ -157,6 +159,7 @@ user_proxies_db: Dict[str, Dict[str, Any]] = {}
 public_proxies_db: List[Dict[str, Any]] = []
 announcements_db: List[Dict[str, Any]] = []
 known_users_db: Dict[str, Dict[str, Any]] = {}
+error_reports_db: Dict[str, Any] = {"next_id": 1, "reports": []}
 DEFAULT_UI_SETTINGS: Dict[str, Any] = {
     "clear_rgb": [56, 189, 248],
     "clear_rgb_mode": "custom",
@@ -176,8 +179,66 @@ webapp_auth_locks: Dict[int, asyncio.Lock] = {}
 webapp_convert_jobs: Dict[str, Dict[str, Any]] = {}
 webapp_clear_jobs: Dict[int, Dict[str, Any]] = {}
 webapp_downloads: Dict[str, Dict[str, Any]] = {}
+webapp_auth_logs: Dict[int, Dict[str, Any]] = {}
 auth_send_cooldowns: Dict[str, float] = {}
 AUTH_SEND_COOLDOWN_SEC = 10
+
+_CURRENT_AUTH_LOG_BUFFER: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
+    "auth_log_buffer", default=None
+)
+
+
+def _redact_sensitive_log_text(text: str) -> str:
+    return re.sub(
+        r"((?:socks[45]|https?)://[^:\s/@]+:)([^@\s]+)(@)",
+        r"\1***\3",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def append_auth_log_line(buf: Optional[List[str]], line: str) -> None:
+    if buf is None:
+        return
+    clean = _redact_sensitive_log_text(str(line or "").strip())
+    if not clean:
+        return
+    if len(clean) > 800:
+        clean = clean[:800] + "..."
+    if not buf or buf[-1] != clean:
+        buf.append(clean)
+        if len(buf) > 150:
+            del buf[:-150]
+
+
+class AuthLogCaptureHandler(logging.Handler):
+    """Перехватывает консольные логи конкретного входа/номера для отчётов об ошибках."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self._fmt = logging.Formatter("%(asctime)s - [%(levelname)s] - %(name)s - %(message)s")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            formatted = self._fmt.format(record)
+        except Exception:
+            formatted = str(record.getMessage())
+
+        buf = _CURRENT_AUTH_LOG_BUFFER.get()
+        if buf is not None:
+            append_auth_log_line(buf, formatted)
+            return
+
+        msg_text = str(record.getMessage() or "")
+        for _uid, meta in list(webapp_auth_logs.items()):
+            ph = str(meta.get("phone") or "").strip()
+            if ph and ph in msg_text:
+                append_auth_log_line(meta.get("logs"), formatted)
+
+
+_auth_log_capture_handler = AuthLogCaptureHandler()
+if not any(isinstance(h, AuthLogCaptureHandler) for h in logging.getLogger().handlers):
+    logging.getLogger().addHandler(_auth_log_capture_handler)
 
 
 def get_webapp_auth_lock(user_id: int) -> asyncio.Lock:
@@ -1188,6 +1249,8 @@ def create_database_zip() -> Tuple[str, int, int, int]:
             zf.writestr("announcements.json", json.dumps(announcements_db, ensure_ascii=False, indent=2))
         if known_users_db:
             zf.writestr("known_users.json", json.dumps(known_users_db, ensure_ascii=False, indent=2))
+        if error_reports_db.get("reports"):
+            zf.writestr("error_reports.json", json.dumps(error_reports_db, ensure_ascii=False, indent=2))
         zf.writestr("settings.json", json.dumps(ui_settings_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
@@ -1196,10 +1259,10 @@ def create_database_zip() -> Tuple[str, int, int, int]:
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
     Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json,
-    announcements.json, known_users.json, settings.json) из загруженного .zip архива
+    announcements.json, known_users.json, error_reports.json, settings.json) из загруженного .zip архива
     и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
@@ -1208,6 +1271,7 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         public_proxies_member: Optional[str] = None
         announcements_member: Optional[str] = None
         known_users_member: Optional[str] = None
+        error_reports_member: Optional[str] = None
         settings_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
@@ -1228,6 +1292,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 announcements_member = info.filename
             elif base_name == "known_users.json" and known_users_member is None:
                 known_users_member = info.filename
+            elif base_name == "error_reports.json" and error_reports_member is None:
+                error_reports_member = info.filename
             elif base_name == "settings.json" and settings_member is None:
                 settings_member = info.filename
 
@@ -1253,6 +1319,9 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         known_users_raw: Optional[bytes] = None
         if known_users_member and zf.getinfo(known_users_member).file_size <= 10 * 1024 * 1024:
             known_users_raw = zf.read(known_users_member)
+        error_reports_raw: Optional[bytes] = None
+        if error_reports_member and zf.getinfo(error_reports_member).file_size <= 20 * 1024 * 1024:
+            error_reports_raw = zf.read(error_reports_member)
         settings_raw: Optional[bytes] = None
         if settings_member and zf.getinfo(settings_member).file_size <= 1 * 1024 * 1024:
             settings_raw = zf.read(settings_member)
@@ -1320,6 +1389,15 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                             pub_entry["country_code"] = item["country_code"].strip().upper()
                         if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
                             pub_entry["external_ip"] = item["external_ip"].strip()
+                        if isinstance(item.get("last_test_ok"), bool):
+                            pub_entry["last_test_ok"] = item["last_test_ok"]
+                        if isinstance(item.get("last_test_detail"), str):
+                            pub_entry["last_test_detail"] = item["last_test_detail"][:300]
+                        if item.get("last_tested_at") is not None:
+                            try:
+                                pub_entry["last_tested_at"] = float(item["last_tested_at"])
+                            except (TypeError, ValueError):
+                                pass
                         cleaned_pub.append(pub_entry)
                 public_proxies_db = cleaned_pub
                 save_public_proxies_db()
@@ -1358,6 +1436,18 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         except Exception as e:
             logger.warning(f"Не удалось восстановить known_users.json из архива: {e}")
 
+    if error_reports_raw is not None:
+        try:
+            parsed_er = json.loads(error_reports_raw.decode("utf-8"))
+            if isinstance(parsed_er, dict) and isinstance(parsed_er.get("reports"), list):
+                error_reports_db = {
+                    "next_id": max(1, int(parsed_er.get("next_id") or 1)),
+                    "reports": parsed_er["reports"][-500:],
+                }
+                save_error_reports_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить error_reports.json из архива: {e}")
+
     if settings_raw is not None:
         try:
             parsed_settings = json.loads(settings_raw.decode("utf-8"))
@@ -1370,6 +1460,88 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
     expired_count = len(licenses_db) - active_count
     return len(licenses_db), active_count, expired_count
+
+
+# --- ХРАНЕНИЕ ОТЧЁТОВ ОБ ОШИБКАХ И ПРОБЛЕМАХ ВХОДА ---
+
+
+def save_error_reports_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{ERROR_REPORTS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(error_reports_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, ERROR_REPORTS_FILE)
+
+
+def load_error_reports_db() -> None:
+    global error_reports_db
+    if not os.path.exists(ERROR_REPORTS_FILE):
+        error_reports_db = {"next_id": 1, "reports": []}
+        return
+    try:
+        with open(ERROR_REPORTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("reports"), list):
+            error_reports_db = {
+                "next_id": max(1, int(data.get("next_id") or 1)),
+                "reports": data["reports"][-500:],
+            }
+        else:
+            error_reports_db = {"next_id": 1, "reports": []}
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {ERROR_REPORTS_FILE}: {e}")
+        error_reports_db = {"next_id": 1, "reports": []}
+
+
+def find_error_report_by_id(report_id: int) -> Optional[Dict[str, Any]]:
+    for r in error_reports_db.get("reports", []):
+        if int(r.get("id", 0)) == report_id:
+            return r
+    return None
+
+
+def create_error_report(
+    user_id: int,
+    username: Optional[str],
+    full_name: str,
+    phone: str,
+    user_comment: str = "",
+    issue_type: str = "code_not_received",
+    code_type: Optional[str] = None,
+    proxy_summary: Optional[str] = None,
+    device_info: Optional[str] = None,
+    console_logs: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    rid = int(error_reports_db.get("next_id") or 1)
+    error_reports_db["next_id"] = rid + 1
+    now = time.time()
+    cleaned_logs = [
+        _redact_sensitive_log_text(str(line))[:800]
+        for line in (console_logs or [])
+        if str(line).strip()
+    ][-150:]
+    report = {
+        "id": rid,
+        "status": "open",
+        "user_id": int(user_id),
+        "username": username.lstrip("@").lower() if username else None,
+        "full_name": (full_name or "Пользователь").strip()[:80],
+        "phone": (phone or "").strip()[:32] or "Не указан",
+        "issue_type": (issue_type or "code_not_received").strip()[:40],
+        "code_type": (code_type or "").strip()[:80] or None,
+        "proxy_summary": (proxy_summary or "").strip()[:160] or None,
+        "device_info": (device_info or "").strip()[:160] or None,
+        "user_comment": (user_comment or "").strip()[:1500],
+        "console_logs": cleaned_logs,
+        "created_at": now,
+        "updated_at": now,
+    }
+    reports = error_reports_db.setdefault("reports", [])
+    reports.append(report)
+    if len(reports) > 500:
+        del reports[:-500]
+    save_error_reports_db()
+    return report
 
 
 # --- ХРАНЕНИЕ И ЛОГИКА ТИКЕТОВ ПОДДЕРЖКИ ---
@@ -1970,6 +2142,13 @@ def get_code_keyboard(has_next_type: bool, is_sms_already: bool = False) -> Inli
     rows.append(
         [
             InlineKeyboardButton(
+                text="⚠️ Сообщить о проблеме (не пришёл код)", callback_data="report_code_issue"
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
                 text="❌ Отменить и начать заново", callback_data="cancel_action"
             )
         ]
@@ -2098,6 +2277,15 @@ def load_public_proxies_db() -> None:
                         pub_entry["country_code"] = item["country_code"].strip().upper()
                     if isinstance(item.get("external_ip"), str) and item["external_ip"].strip():
                         pub_entry["external_ip"] = item["external_ip"].strip()
+                    if isinstance(item.get("last_test_ok"), bool):
+                        pub_entry["last_test_ok"] = item["last_test_ok"]
+                    if isinstance(item.get("last_test_detail"), str):
+                        pub_entry["last_test_detail"] = item["last_test_detail"][:300]
+                    if item.get("last_tested_at") is not None:
+                        try:
+                            pub_entry["last_tested_at"] = float(item["last_tested_at"])
+                        except (TypeError, ValueError):
+                            pass
                     cleaned.append(pub_entry)
             public_proxies_db = cleaned
         else:
@@ -3411,7 +3599,80 @@ COUNTRY_LOCALES: Dict[str, Tuple[str, str]] = {
     "US": ("en", "en-US"),
     "SG": ("en", "en-SG"),
     "IN": ("en", "en-IN"),
+    "PK": ("en", "en-PK"),
+    "BD": ("en", "en-BD"),
+    "PH": ("en", "en-PH"),
+    "NG": ("en", "en-NG"),
+    "ZA": ("en", "en-ZA"),
+    "KE": ("en", "en-KE"),
+    "VN": ("vi", "vi-VN"),
+    "TH": ("th", "th-TH"),
+    "MY": ("ms", "ms-MY"),
+    "RO": ("ro", "ro-RO"),
+    "CZ": ("cs", "cs-CZ"),
+    "SK": ("sk", "sk-SK"),
+    "HU": ("hu", "hu-HU"),
+    "GR": ("el", "el-GR"),
+    "SE": ("sv", "sv-SE"),
+    "NO": ("nb", "nb-NO"),
+    "FI": ("fi", "fi-FI"),
+    "DK": ("da", "da-DK"),
+    "RS": ("sr", "sr-RS"),
+    "HR": ("hr", "hr-HR"),
+    "BG": ("bg", "bg-BG"),
 }
+
+REALISTIC_DESKTOP_FINGERPRINTS: Tuple[Tuple[str, str, str], ...] = (
+    ("Desktop", "Windows 11", "5.12.3 x64"),
+    ("ASUS ROG Strix G16", "Windows 11", "5.12.3 x64"),
+    ("Lenovo ThinkPad X1 Carbon", "Windows 11", "5.12.3 x64"),
+    ("Dell XPS 15 9530", "Windows 11", "5.12.3 x64"),
+    ("HP Pavilion 15", "Windows 11", "5.12.3 x64"),
+    ("Acer Aspire 5", "Windows 10", "5.12.3 x64"),
+    ("MSI Modern 14", "Windows 11", "5.12.3 x64"),
+    ("MacBook Pro", "macOS 14.6", "5.12.3"),
+    ("MacBook Air", "macOS 15.1", "5.12.3"),
+)
+
+_DEFAULT_FP_MARKERS = ("pc 64bit", "linux", "unknown", "telethon", "python", "1.0")
+
+
+def select_realistic_desktop_fingerprint(seed_key: Optional[str] = None) -> Tuple[str, str, str]:
+    """Подбирает согласованный реалистичный отпечаток реального устройства Desktop (модель, ОС, версия)."""
+    if seed_key:
+        digest = hashlib.sha256(seed_key.encode("utf-8")).digest()
+        idx = int.from_bytes(digest[:4], "big") % len(REALISTIC_DESKTOP_FINGERPRINTS)
+        return REALISTIC_DESKTOP_FINGERPRINTS[idx]
+    return secrets.choice(REALISTIC_DESKTOP_FINGERPRINTS)
+
+
+def ensure_realistic_api_fingerprint(api_params: Any, phone: Optional[str] = None) -> Any:
+    """Гарантирует отсутствие библиотечных заглушек (PC 64bit / Linux kernel) в параметрах устройства."""
+    dev = str(getattr(api_params, "device_model", "") or "").strip()
+    sys_ver = str(getattr(api_params, "system_version", "") or "").strip()
+    app_ver = str(getattr(api_params, "app_version", "") or "").strip()
+    lang_code = str(getattr(api_params, "lang_code", "") or "").strip()
+    sys_lang = str(getattr(api_params, "system_lang_code", "") or "").strip()
+
+    default_dev, default_os, default_app = select_realistic_desktop_fingerprint(phone)
+    if not dev or any(m in dev.lower() for m in _DEFAULT_FP_MARKERS):
+        dev = default_dev
+    if not sys_ver or any(m in sys_ver.lower() for m in _DEFAULT_FP_MARKERS):
+        sys_ver = default_os
+    if not app_ver or any(m in app_ver.lower() for m in ("telethon", "unknown", "1.0")):
+        app_ver = default_app
+
+    if not lang_code or not sys_lang:
+        inferred_lang, inferred_sys = infer_desktop_locale_for_phone(phone)
+        lang_code = lang_code or inferred_lang
+        sys_lang = sys_lang or inferred_sys
+
+    api_params.device_model = dev
+    api_params.system_version = sys_ver
+    api_params.app_version = app_ver
+    api_params.lang_code = lang_code
+    api_params.system_lang_code = sys_lang
+    return api_params
 
 
 def infer_desktop_locale_for_phone(phone: Optional[str] = None) -> Tuple[str, str]:
@@ -3444,8 +3705,8 @@ def check_auth_send_cooldown(user_id: int, phone: str) -> int:
 
 def create_api_profile(_profile_name: str = "desktop", phone: Optional[str] = None) -> Tuple[str, Any]:
     """
-    Создаёт единый стабильный профиль Telegram Desktop (официальный API 2040) с актуальной версией и локалью страны.
-    Смена профилей (Android/iOS/macOS) отключена, чтобы не вызывать блокировки за смену устройства.
+    Создаёт единый стабильный профиль Telegram Desktop с актуальным реалистичным отпечатком устройства
+    и естественной локалью страны, не затрагивая текущую логику работы с api_id/api_hash.
     """
     api_obj = API.TelegramDesktop.Generate()
     if os.getenv("TELEGRAM_FORCE_CUSTOM_API", "").strip() == "1":
@@ -3463,12 +3724,30 @@ def create_api_profile(_profile_name: str = "desktop", phone: Optional[str] = No
     if not getattr(api_obj, "api_hash", None):
         api_obj.api_hash = OFFICIAL_DESKTOP_API_HASH
 
+    dev_model, sys_ver, app_ver = select_realistic_desktop_fingerprint(phone)
     lang_code, sys_lang = infer_desktop_locale_for_phone(phone)
-    api_obj.app_version = "5.12.3 x64"
+    api_obj.device_model = dev_model
+    api_obj.system_version = sys_ver
+    api_obj.app_version = app_ver
     api_obj.lang_pack = "tdesktop"
     api_obj.lang_code = lang_code
     api_obj.system_lang_code = sys_lang
     return "desktop", api_obj
+
+
+def _sync_client_init_fingerprint(client: TelegramClient, api_params: Any) -> TelegramClient:
+    """Явно синхронизирует поля InitConnectionRequest с реалистичным профилем устройства."""
+    init_req = getattr(client, "_init_request", None)
+    if init_req is not None:
+        try:
+            init_req.device_model = str(api_params.device_model)
+            init_req.system_version = str(api_params.system_version)
+            init_req.app_version = str(api_params.app_version)
+            init_req.lang_code = str(api_params.lang_code)
+            init_req.system_lang_code = str(api_params.system_lang_code)
+        except Exception:
+            pass
+    return client
 
 
 def build_telethon_client(
@@ -3477,7 +3756,8 @@ def build_telethon_client(
     proxy_cfg: Optional[Dict[str, Any]] = None,
     timeout: float = 15.0,
 ) -> TelegramClient:
-    """Создаёт Telethon/opentele клиент с отключённым фоновым поллингом обновлений и стабильными таймаутами."""
+    """Создаёт Telethon/opentele клиент с явным пользовательским отпечатком устройства и отключённым фоновым поллингом."""
+    ensure_realistic_api_fingerprint(api_params)
     kwargs: Dict[str, Any] = {
         "api": api_params,
         "proxy": proxy_cfg,
@@ -3488,11 +3768,31 @@ def build_telethon_client(
         "flood_sleep_threshold": 0,
         "receive_updates": False,
     }
+    client: Optional[TelegramClient] = None
     try:
-        return TelegramClient(session_path, **kwargs)
+        client = TelegramClient(session_path, **kwargs)
     except TypeError:
         kwargs.pop("receive_updates", None)
-        return TelegramClient(session_path, **kwargs)
+        try:
+            client = TelegramClient(session_path, **kwargs)
+        except TypeError:
+            client = TelegramClient(
+                session_path,
+                int(getattr(api_params, "api_id", OFFICIAL_DESKTOP_API_ID)),
+                str(getattr(api_params, "api_hash", OFFICIAL_DESKTOP_API_HASH)),
+                device_model=str(api_params.device_model),
+                system_version=str(api_params.system_version),
+                app_version=str(api_params.app_version),
+                lang_code=str(api_params.lang_code),
+                system_lang_code=str(api_params.system_lang_code),
+                proxy=proxy_cfg,
+                connection_retries=2,
+                retry_delay=1,
+                request_retries=2,
+                timeout=timeout,
+                flood_sleep_threshold=0,
+            )
+    return _sync_client_init_fingerprint(client, api_params)
 
 
 async def send_telegram_code(client: TelegramClient, phone: str, _api_params: Any = None) -> Any:
@@ -5977,15 +6277,11 @@ async def convert_session_pair_to_tdata(
     session_base = os.path.splitext(session_path)[0]
     base_name = os.path.basename(session_base)
 
-    client = TelegramClient(
+    client = build_telethon_client(
         session_base,
-        api=api_params,
-        proxy=get_telethon_proxy(user_id),
-        connection_retries=2,
-        retry_delay=1,
-        request_retries=1,
-        timeout=10,
-        flood_sleep_threshold=0,
+        api_params,
+        proxy_cfg=get_telethon_proxy(user_id),
+        timeout=10.0,
     )
     try:
         async def _convert_online() -> Tuple[str, str]:
@@ -6082,15 +6378,11 @@ async def convert_session_pair_to_strings(
     if not telethon_str or not pyrogram_str:
         client: Optional[TelegramClient] = None
         try:
-            client = TelegramClient(
+            client = build_telethon_client(
                 session_base,
-                api=api_params,
-                proxy=get_telethon_proxy(user_id),
-                connection_retries=1,
-                retry_delay=1,
-                request_retries=1,
-                timeout=8,
-                flood_sleep_threshold=0,
+                api_params,
+                proxy_cfg=get_telethon_proxy(user_id),
+                timeout=8.0,
             )
 
             async def _fetch() -> None:
@@ -7231,9 +7523,28 @@ async def start_bot_phone_auth(
 
     proxy_cfg = get_telethon_proxy(user_id)
     profile_name, api_params = create_api_profile("desktop", phone=phone)
-    client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg)
+    attempt_logs: List[str] = []
+    device_summary = f"{api_params.device_model} / {api_params.system_version} / {api_params.app_version} ({api_params.lang_code}/{api_params.system_lang_code})"
+    proxy_summary = format_proxy_geo_display(
+        resolve_user_proxy_config(user_id)[0],
+        resolve_user_proxy_config(user_id)[3] or get_user_proxy_record(user_id),
+    )["display_label"] if proxy_cfg else "Прямое подключение"
+    webapp_auth_logs[user_id] = {
+        "phone": phone,
+        "code_type": None,
+        "proxy_summary": proxy_summary,
+        "device_info": device_summary,
+        "logs": attempt_logs,
+        "started_at": time.time(),
+    }
 
+    client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg)
+    log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
     try:
+        logger.info(
+            f"Bot auth init {phone}: device={api_params.device_model}, system={api_params.system_version}, "
+            f"app={api_params.app_version}, lang={api_params.lang_code}/{api_params.system_lang_code}, proxy={'yes' if proxy_cfg else 'none'}"
+        )
         await client.connect()
         sent_code = await send_telegram_code(client, phone, api_params)
 
@@ -7247,6 +7558,7 @@ async def start_bot_phone_auth(
             "api_profile": profile_name,
             "session_path": session_path,
             "phone_code_hash": sent_code.phone_code_hash,
+            "logs": attempt_logs,
             "qr_login": None,
             "qr_msg": None,
             "qr_task": None,
@@ -7256,6 +7568,7 @@ async def start_bot_phone_auth(
         text, has_next, is_sms = format_sent_code_info(
             sent_code, phone, profile_name, has_proxy=proxy_cfg is not None
         )
+        webapp_auth_logs[user_id]["code_type"] = type(getattr(sent_code, "type", None)).__name__
         await wait_msg.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
 
     except PhoneNumberInvalidError:
@@ -7267,6 +7580,7 @@ async def start_bot_phone_auth(
             reply_markup=get_phone_keyboard(),
         )
     except FloodWaitError as e:
+        logger.warning(f"Bot FloodWaitError for {phone}: wait {e.seconds}s")
         await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
         await state.set_state(AuthStates.waiting_for_phone)
@@ -7275,7 +7589,7 @@ async def start_bot_phone_auth(
             reply_markup=get_phone_keyboard(),
         )
     except Exception as e:
-        logger.error(f"Ошибка при отправке кода для {user_id}: {e}")
+        logger.error(f"Ошибка при отправке кода для {user_id} ({phone}): {e}")
         await safe_disconnect_client(client)
         shutil.rmtree(temp_dir, ignore_errors=True)
         await state.set_state(AuthStates.waiting_for_phone)
@@ -7283,6 +7597,8 @@ async def start_bot_phone_auth(
             f"❌ Ошибка при запросе кода: <code>{html.escape(str(e))}</code>",
             reply_markup=get_phone_keyboard(),
         )
+    finally:
+        _CURRENT_AUTH_LOG_BUFFER.reset(log_token)
 
 
 @router.message(AuthStates.waiting_for_phone)
@@ -7421,10 +7737,13 @@ async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
     phone: str = session_data["phone"]
     phone_code_hash: str = session_data["phone_code_hash"]
 
+    attempt_logs = session_data.get("logs")
+    log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
     try:
         sent_code = await client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash))
         session_data["phone_code_hash"] = sent_code.phone_code_hash
     except FloodWaitError as e:
+        logger.warning(f"ResendCodeRequest FloodWait for {phone}: {e.seconds}s")
         await callback.answer(f"⏳ Подождите {e.seconds} сек.", show_alert=True)
         return
     except Exception as e:
@@ -7440,6 +7759,8 @@ async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
             show_alert=True,
         )
         return
+    finally:
+        _CURRENT_AUTH_LOG_BUFFER.reset(log_token)
 
     text, has_next, is_sms = format_sent_code_info(
         sent_code,
@@ -7447,12 +7768,56 @@ async def process_resend_sms(callback: CallbackQuery, state: FSMContext):
         "desktop",
         has_proxy=get_telethon_proxy(user_id) is not None,
     )
+    if user_id in webapp_auth_logs:
+        webapp_auth_logs[user_id]["code_type"] = type(getattr(sent_code, "type", None)).__name__
     try:
         await callback.message.edit_text(text, reply_markup=get_code_keyboard(has_next, is_sms))
     except Exception as edit_err:
         if "message is not modified" not in str(edit_err).lower():
             logger.warning(f"Resend edit_text error for {phone}: {edit_err}")
     await callback.answer("📲 Запрос на повторную отправку кода отправлен!")
+
+
+@router.callback_query(StateFilter("*"), F.data == "report_code_issue")
+async def process_bot_report_code_issue(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user:
+        return
+    uid = callback.from_user.id
+    uname = callback.from_user.username
+    full_name = callback.from_user.full_name or "Пользователь"
+    sess = active_sessions.get(uid) or webapp_auth_sessions.get(uid)
+    meta = webapp_auth_logs.get(uid) or {}
+    phone = str((sess or {}).get("phone") or meta.get("phone") or "Не указан")
+    logs = list((sess or {}).get("logs") or meta.get("logs") or [])
+    report = create_error_report(
+        user_id=uid,
+        username=uname,
+        full_name=full_name,
+        phone=phone,
+        user_comment="Пользователь сообщил из бота: не приходит код подтверждения",
+        issue_type="code_not_received",
+        code_type=meta.get("code_type"),
+        proxy_summary=meta.get("proxy_summary"),
+        device_info=meta.get("device_info"),
+        console_logs=logs,
+    )
+    try:
+        uname_str = f"@{uname}" if uname else "без username"
+        await callback.bot.send_message(
+            chat_id=OWNER_ID,
+            text=(
+                f"🚨 <b>Новая жалоба #{report['id']} (не пришёл код)</b>\n"
+                f"👤 {html.escape(full_name)} ({html.escape(uname_str)}) · <code>{uid}</code>\n"
+                f"📱 Номер: <code>{html.escape(phone)}</code>\n"
+                f"🪵 Логов: {len(logs)} строк — откройте «Админ → Ошибки» в Mini App."
+            ),
+        )
+    except Exception:
+        pass
+    await callback.answer(
+        f"✅ Отчёт #{report['id']} отправлен администратору! Также используйте вход по QR-коду.",
+        show_alert=True,
+    )
 
 
 @router.callback_query(AuthStates.waiting_for_code, F.data == "switch_api_send_code")
@@ -7602,7 +7967,7 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
     session_path = os.path.join(temp_dir, "qr_temp")
-    _, api_params = create_api_profile("desktop")
+    _, api_params = create_api_profile("desktop", phone=str(user_id))
     client = build_telethon_client(session_path, api_params, proxy_cfg=get_telethon_proxy(user_id))
 
     try:
@@ -8969,6 +9334,9 @@ def serialize_public_proxies_for_admin() -> List[Dict[str, Any]]:
                 "scheme": pdict.get("proxy_type") if pdict else None,
                 "host": pdict.get("addr") if pdict else None,
                 "port": pdict.get("port") if pdict else None,
+                "last_test_ok": pub.get("last_test_ok") if isinstance(pub.get("last_test_ok"), bool) else None,
+                "last_test_detail": pub.get("last_test_detail"),
+                "last_tested_at": pub.get("last_tested_at"),
                 "created_at": pub.get("created_at"),
             }
         )
@@ -9732,9 +10100,36 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             proxy_cfg = get_telethon_proxy(uid)
             profile_name, api_params = create_api_profile("desktop", phone=phone)
-            client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg)
+            attempt_logs: List[str] = []
+            proxy_summary = (
+                format_proxy_geo_display(
+                    resolve_user_proxy_config(uid)[0],
+                    resolve_user_proxy_config(uid)[3] or get_user_proxy_record(uid),
+                )["display_label"]
+                if proxy_cfg
+                else "Прямое подключение"
+            )
+            device_summary = (
+                f"{api_params.device_model} / {api_params.system_version} / {api_params.app_version} "
+                f"({api_params.lang_code}/{api_params.system_lang_code})"
+            )
+            webapp_auth_logs[uid] = {
+                "phone": phone,
+                "code_type": None,
+                "proxy_summary": proxy_summary,
+                "device_info": device_summary,
+                "logs": attempt_logs,
+                "started_at": time.time(),
+            }
 
+            client = build_telethon_client(session_path, api_params, proxy_cfg=proxy_cfg)
+            log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
             try:
+                logger.info(
+                    f"WebApp auth init {phone}: device={api_params.device_model}, "
+                    f"system={api_params.system_version}, app={api_params.app_version}, "
+                    f"lang={api_params.lang_code}/{api_params.system_lang_code}, proxy={'yes' if proxy_cfg else 'none'}"
+                )
                 await asyncio.wait_for(client.connect(), timeout=15.0)
                 sent_code = await asyncio.wait_for(
                     send_telegram_code(client, phone, api_params), timeout=15.0
@@ -9750,6 +10145,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "api_profile": profile_name,
                     "session_path": session_path,
                     "phone_code_hash": sent_code.phone_code_hash,
+                    "logs": attempt_logs,
                     "qr_login": None,
                     "qr_task": None,
                     "qr_state": "idle",
@@ -9761,6 +10157,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
                     sent_code, has_proxy=has_proxy, phone=phone
                 )
+                webapp_auth_logs[uid]["code_type"] = code_type_label
                 return web.json_response(
                     {
                         "stage": "code",
@@ -9775,10 +10172,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     }
                 )
             except PhoneNumberInvalidError:
+                logger.warning(f"WebApp send_code invalid phone {phone}")
                 await safe_disconnect_client(client)
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 return web.json_response({"error": "Неверный номер телефона."}, status=400)
             except FloodWaitError as e:
+                logger.warning(f"WebApp send_code FloodWaitError for {phone}: {e.seconds}s")
                 await safe_disconnect_client(client)
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 return web.json_response(
@@ -9790,6 +10189,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 await safe_disconnect_client(client)
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 return web.json_response({"error": f"Ошибка отправки кода: {e}"}, status=500)
+            finally:
+                _CURRENT_AUTH_LOG_BUFFER.reset(log_token)
 
     async def handle_auth_resend_code(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
@@ -9804,7 +10205,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             phone_code_hash: str = session_data["phone_code_hash"]
             profile_name = session_data.get("api_profile", "desktop")
             has_proxy = get_telethon_proxy(uid) is not None
+            attempt_logs = session_data.get("logs")
+            if attempt_logs is None and uid in webapp_auth_logs:
+                attempt_logs = webapp_auth_logs[uid].get("logs")
+            log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
             try:
+                logger.info(f"WebApp ResendCodeRequest for {phone}")
                 sent_code = await asyncio.wait_for(
                     client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash)),
                     timeout=15.0,
@@ -9816,6 +10222,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 code_type_label, delivery_note, has_next, is_sms = describe_sent_code(
                     sent_code, has_proxy=has_proxy, phone=phone
                 )
+                if uid in webapp_auth_logs:
+                    webapp_auth_logs[uid]["code_type"] = code_type_label
                 return web.json_response(
                     {
                         "stage": "code",
@@ -9828,6 +10236,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     }
                 )
             except FloodWaitError as e:
+                logger.warning(f"WebApp ResendCodeRequest FloodWaitError for {phone}: {e.seconds}s")
                 return web.json_response({"error": f"Подождите {e.seconds} сек."}, status=429)
             except Exception as e:
                 logger.warning(f"WebApp ResendCodeRequest error for {phone}: {e}")
@@ -9842,6 +10251,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                         status=400,
                     )
                 return web.json_response({"error": f"Не удалось переотправить код: {e}"}, status=400)
+            finally:
+                _CURRENT_AUTH_LOG_BUFFER.reset(log_token)
 
     async def handle_auth_switch_api(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=True)
@@ -9950,7 +10361,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
             os.makedirs(temp_dir, exist_ok=True)
             session_path = os.path.join(temp_dir, f"qr_{uid}")
-            profile_name, api_params = create_api_profile("desktop")
+            profile_name, api_params = create_api_profile("desktop", phone=str(uid))
             client = build_telethon_client(session_path, api_params, proxy_cfg=get_telethon_proxy(uid))
 
             try:
@@ -10668,6 +11079,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         all_tickets = list(reversed(tickets_db.get("tickets", [])))
         open_t = sum(1 for t in all_tickets if t.get("status") == "open")
         closed_t = len(all_tickets) - open_t
+        all_reports = list(reversed(error_reports_db.get("reports", [])))
+        open_rep = sum(1 for r in all_reports if r.get("status") == "open")
         return web.json_response(
             {
                 "stats": {
@@ -10678,9 +11091,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "closed_tickets": closed_t,
                     "proxies_count": len(user_proxies_db),
                     "public_proxies_count": len(get_active_public_proxies()),
+                    "open_error_reports": open_rep,
+                    "total_error_reports": len(all_reports),
                 },
                 "licenses": licenses_out,
                 "tickets": all_tickets,
+                "error_reports": all_reports,
                 "public_proxies": serialize_public_proxies_for_admin(),
                 "announcements": serialize_all_announcements(),
                 "recipients_count": len(get_broadcast_recipient_ids()),
@@ -10985,6 +11401,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if not p_dict:
             return web.json_response({"error": "Некорректная конфигурация прокси."}, status=400)
         ok, detail = await test_proxy_connection(p_dict)
+        clean_detail = re.sub(r"<[^>]+>", "", detail)
+        pub["last_test_ok"] = ok
+        pub["last_test_detail"] = clean_detail[:300]
+        pub["last_tested_at"] = time.time()
         if ok:
             ext_ip = extract_tested_ip_from_detail(detail)
             if ext_ip:
@@ -10992,8 +11412,161 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 cc = await lookup_ip_country_code(ext_ip)
                 if cc:
                     pub["country_code"] = cc
-                save_public_proxies_db()
-        return web.json_response({"ok": ok, "detail": re.sub(r"<[^>]+>", "", detail)})
+        save_public_proxies_db()
+        return web.json_response({"ok": ok, "detail": clean_detail})
+
+    async def handle_admin_public_proxies_test_all(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        proxies_snapshot = list(public_proxies_db)
+        sem = asyncio.Semaphore(12)
+        results_map: Dict[str, Dict[str, Any]] = {}
+        ips_to_geo: List[str] = []
+        now_ts = time.time()
+
+        async def _probe(pub: Dict[str, Any]) -> None:
+            pid = str(pub.get("id") or "")
+            raw_url = str(pub.get("url") or "")
+            _, p_dict = parse_proxy_string(raw_url)
+            if not p_dict:
+                pub["last_test_ok"] = False
+                pub["last_test_detail"] = "Некорректная конфигурация прокси."
+                pub["last_tested_at"] = now_ts
+                results_map[pid] = {"ok": False, "detail": pub["last_test_detail"]}
+                return
+            async with sem:
+                ok, detail = await test_proxy_connection(p_dict, timeout=6.0)
+            clean_detail = re.sub(r"<[^>]+>", "", detail)
+            pub["last_test_ok"] = ok
+            pub["last_test_detail"] = clean_detail[:300]
+            pub["last_tested_at"] = now_ts
+            results_map[pid] = {"ok": ok, "detail": clean_detail}
+            if ok:
+                ext_ip = extract_tested_ip_from_detail(detail)
+                if ext_ip:
+                    pub["external_ip"] = ext_ip
+                    ips_to_geo.append(ext_ip)
+
+        if proxies_snapshot:
+            await asyncio.gather(*(_probe(p) for p in proxies_snapshot))
+            if ips_to_geo:
+                await batch_lookup_ips_geo(ips_to_geo, timeout_sec=2.5)
+                for p in proxies_snapshot:
+                    ext_ip = str(p.get("external_ip") or "").strip()
+                    if ext_ip and ext_ip in ip_country_cache:
+                        p["country_code"] = ip_country_cache[ext_ip]
+            save_public_proxies_db()
+
+        ok_count = sum(1 for r in results_map.values() if r.get("ok"))
+        fail_count = len(results_map) - ok_count
+        return web.json_response(
+            {
+                "ok": True,
+                "summary": {
+                    "total": len(results_map),
+                    "ok_count": ok_count,
+                    "fail_count": fail_count,
+                },
+                "results": results_map,
+                "public_proxies": serialize_public_proxies_for_admin(),
+            }
+        )
+
+    async def handle_auth_report_issue(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        full_name = str(user.get("full_name") or "Пользователь")
+        body = await read_json_body(request)
+
+        sess = webapp_auth_sessions.get(uid)
+        meta = webapp_auth_logs.get(uid) or {}
+        req_phone = normalize_phone(str(body.get("phone") or "")) if body.get("phone") else None
+        phone = str((sess or {}).get("phone") or meta.get("phone") or req_phone or "Не указан")
+        comment = str(body.get("comment") or "").strip()[:1500]
+        issue_type = str(body.get("issue_type") or "code_not_received").strip()[:40]
+        logs = list((sess or {}).get("logs") or meta.get("logs") or [])
+        if not logs:
+            logs = [f"Логи консоли для {phone} не были зафиксированы перед отправкой."]
+
+        code_type = str(body.get("code_type") or meta.get("code_type") or "").strip()[:80] or None
+        proxy_summary = meta.get("proxy_summary")
+        if not proxy_summary:
+            p_url, _pdict, _pmode, pub_e, _en = resolve_user_proxy_config(uid)
+            proxy_summary = (
+                format_proxy_geo_display(p_url, pub_e or get_user_proxy_record(uid))["display_label"]
+                if p_url
+                else "Прямое подключение"
+            )
+        device_info = meta.get("device_info")
+        if not device_info and sess and sess.get("api"):
+            ap = sess["api"]
+            device_info = f"{ap.device_model} / {ap.system_version} / {ap.app_version} ({ap.lang_code}/{ap.system_lang_code})"
+
+        report = create_error_report(
+            user_id=uid,
+            username=uname,
+            full_name=full_name,
+            phone=phone,
+            user_comment=comment,
+            issue_type=issue_type,
+            code_type=code_type,
+            proxy_summary=proxy_summary,
+            device_info=device_info,
+            console_logs=logs,
+        )
+        try:
+            uname_str = f"@{uname}" if uname else "без username"
+            await bot.send_message(
+                chat_id=OWNER_ID,
+                text=(
+                    f"🚨 <b>Новая ошибка входа #{report['id']} (Mini App)</b>\n"
+                    f"👤 {html.escape(full_name)} ({html.escape(uname_str)}) · <code>{uid}</code>\n"
+                    f"📱 Номер: <code>{html.escape(phone)}</code>\n"
+                    f"🪵 Логов консоли: {len(report['console_logs'])} строк — смотрите в «Админ → Ошибки»."
+                ),
+            )
+        except Exception as e:
+            logger.warning(f"Не удалось уведомить владельца об ошибке #{report['id']}: {e}")
+
+        return web.json_response({"ok": True, "report_id": report["id"]})
+
+    async def handle_admin_error_report_status(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        try:
+            rid = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            rid = 0
+        new_status = str(body.get("status") or "resolved").strip().lower()
+        if new_status not in ("open", "resolved"):
+            new_status = "resolved"
+        report = find_error_report_by_id(rid)
+        if not report:
+            return web.json_response({"error": "Запись об ошибке не найдена."}, status=404)
+        report["status"] = new_status
+        report["updated_at"] = time.time()
+        save_error_reports_db()
+        return web.json_response({"ok": True, "report": report})
+
+    async def handle_admin_error_report_delete(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        reports = error_reports_db.setdefault("reports", [])
+        if body.get("clear_resolved"):
+            before = len(reports)
+            error_reports_db["reports"] = [r for r in reports if r.get("status") != "resolved"]
+            save_error_reports_db()
+            return web.json_response({"ok": True, "deleted": before - len(error_reports_db["reports"])})
+        try:
+            rid = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            rid = 0
+        report = find_error_report_by_id(rid)
+        if not report:
+            return web.json_response({"error": "Запись об ошибке не найдена."}, status=404)
+        reports[:] = [r for r in reports if int(r.get("id", 0)) != rid]
+        save_error_reports_db()
+        return web.json_response({"ok": True})
 
     async def handle_admin_public_proxy_delete(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
@@ -11096,6 +11669,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/auth/resend-code", handle_auth_resend_code)
     app.router.add_post("/api/webapp/auth/switch-api", handle_auth_switch_api)
     app.router.add_post("/api/webapp/auth/sign-in", handle_auth_sign_in)
+    app.router.add_post("/api/webapp/auth/report-issue", handle_auth_report_issue)
     app.router.add_get("/api/webapp/auth/clear-status", handle_auth_clear_status)
     app.router.add_post("/api/webapp/auth/qr/start", handle_auth_qr_start)
     app.router.add_get("/api/webapp/auth/qr/status", handle_auth_qr_status)
@@ -11125,9 +11699,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/tickets/reply", handle_admin_ticket_reply)
     app.router.add_post("/api/webapp/admin/tickets/close", handle_admin_ticket_close)
     app.router.add_post("/api/webapp/admin/tickets/reopen", handle_admin_ticket_reopen)
+    app.router.add_post("/api/webapp/admin/error-reports/status", handle_admin_error_report_status)
+    app.router.add_post("/api/webapp/admin/error-reports/delete", handle_admin_error_report_delete)
     app.router.add_post("/api/webapp/admin/public-proxies/add", handle_admin_public_proxy_add)
     app.router.add_post("/api/webapp/admin/public-proxies/toggle", handle_admin_public_proxy_toggle)
     app.router.add_post("/api/webapp/admin/public-proxies/test", handle_admin_public_proxy_test)
+    app.router.add_post("/api/webapp/admin/public-proxies/test-all", handle_admin_public_proxies_test_all)
     app.router.add_post("/api/webapp/admin/public-proxies/delete", handle_admin_public_proxy_delete)
     app.router.add_post("/api/webapp/admin/public-proxies/delete-all", handle_admin_public_proxies_delete_all)
     app.router.add_post("/api/webapp/admin/announcements/create", handle_admin_announcement_create)
@@ -11218,6 +11795,7 @@ async def main():
     load_public_proxies_db()
     load_announcements_db()
     load_known_users_db()
+    load_error_reports_db()
     load_ui_settings_db()
 
     asyncio.create_task(enrich_proxies_country_metadata(timeout_sec=4.0))
