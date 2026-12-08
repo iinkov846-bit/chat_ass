@@ -43,7 +43,19 @@ from aiogram.types import (
 )
 
 from opentele.api import API, UseCurrentSession
+try:
+    from opentele.api import CreateNewSession
+except ImportError:
+    CreateNewSession = None  # type: ignore[assignment]
 from opentele.td import TDesktop
+try:
+    from opentele.td import Account as TDesktopAccount, AuthKey as TDesktopAuthKey, AuthKeyType as TDesktopAuthKeyType
+    from opentele.td.configs import DcId as TDesktopDcId
+except ImportError:
+    TDesktopAccount = None  # type: ignore[assignment]
+    TDesktopAuthKey = None  # type: ignore[assignment]
+    TDesktopAuthKeyType = None  # type: ignore[assignment]
+    TDesktopDcId = None  # type: ignore[assignment]
 from opentele.tl import TelegramClient
 from telethon import errors as telethon_errors
 from telethon.errors import (
@@ -94,6 +106,18 @@ try:
     from telethon.tl.functions.contacts import ResetSavedRequest
 except ImportError:
     ResetSavedRequest = None  # type: ignore[assignment]
+try:
+    from telethon.errors import UserMigrateError
+except ImportError:
+    UserMigrateError = None  # type: ignore[assignment]
+try:
+    from telethon.tl.functions.updates import GetStateRequest
+except ImportError:
+    GetStateRequest = None  # type: ignore[assignment]
+try:
+    from telethon.tl.functions.account import UpdateStatusRequest
+except ImportError:
+    UpdateStatusRequest = None  # type: ignore[assignment]
 
 # Настройка логирования
 logging.basicConfig(
@@ -4279,19 +4303,43 @@ def check_auth_send_cooldown(user_id: int, phone: str) -> int:
     return 0
 
 
-def create_api_profile(_profile_name: str = "desktop", phone: Optional[str] = None) -> Tuple[str, Any]:
+def enforce_official_desktop_api(api_params: Any) -> Any:
+    """Фиксирует официальную пару Telegram Desktop (2040 / b18441a1ff607e10a989891a5462e627) и lang_pack='tdesktop'."""
+    api_params.api_id = OFFICIAL_DESKTOP_API_ID
+    api_params.api_hash = OFFICIAL_DESKTOP_API_HASH
+    api_params.lang_pack = "tdesktop"
+    return api_params
+
+
+def create_api_profile(
+    _profile_name: str = "desktop",
+    phone: Optional[str] = None,
+    force_official_desktop: bool = False,
+) -> Tuple[str, Any]:
     """
     Создаёт единый стабильный профиль Telegram Desktop с актуальным реалистичным отпечатком устройства
-    и естественной локалью страны, не затрагивая текущую логику работы с api_id/api_hash.
+    и естественной локалью страны. Для TData принудительно использует официальную пару 2040 / b18441a1...
     """
     api_obj = API.TelegramDesktop.Generate()
+    api_obj.api_id = OFFICIAL_DESKTOP_API_ID
+    api_obj.api_hash = OFFICIAL_DESKTOP_API_HASH
+
     if os.getenv("TELEGRAM_FORCE_CUSTOM_API", "").strip() == "1":
         env_api_id = (os.getenv("TELEGRAM_API_ID") or os.getenv("API_ID") or "").strip()
         env_api_hash = (os.getenv("TELEGRAM_API_HASH") or os.getenv("API_HASH") or "").strip()
         if env_api_id and env_api_hash:
             try:
-                api_obj.api_id = int(env_api_id)
-                api_obj.api_hash = env_api_hash
+                parsed_id = int(env_api_id)
+                if force_official_desktop and (
+                    parsed_id != OFFICIAL_DESKTOP_API_ID or env_api_hash != OFFICIAL_DESKTOP_API_HASH
+                ):
+                    logger.warning(
+                        f"TELEGRAM_FORCE_CUSTOM_API=1 (api_id={parsed_id}) проигнорирован для TData: "
+                        f"используется официальный Telegram Desktop ({OFFICIAL_DESKTOP_API_ID})."
+                    )
+                else:
+                    api_obj.api_id = parsed_id
+                    api_obj.api_hash = env_api_hash
             except ValueError:
                 pass
 
@@ -4311,13 +4359,78 @@ def create_api_profile(_profile_name: str = "desktop", phone: Optional[str] = No
     return "desktop", api_obj
 
 
+def _flush_client_session_quiet(client: Any) -> None:
+    """Безопасно сбрасывает текущий dc_id / server_address / auth_key Telethon-сессии на диск."""
+    try:
+        sess = getattr(client, "session", None)
+        if sess is not None and hasattr(sess, "save"):
+            sess.save()
+    except Exception:
+        pass
+
+
+def format_proxy_for_session_json(proxy_cfg: Optional[Dict[str, Any]]) -> Optional[List[Any]]:
+    """
+    Конвертирует словарь прокси Telethon в стандартный 6-элементный формат для .json
+    ([proto_code, host, port, rdns, username, password]: socks4=1, socks5=2, http=3).
+    """
+    if not isinstance(proxy_cfg, dict):
+        return None
+    addr = str(proxy_cfg.get("addr") or "").strip()
+    try:
+        port = int(proxy_cfg.get("port") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not addr or port <= 0:
+        return None
+    raw_type = str(proxy_cfg.get("proxy_type") or "socks5").strip().lower()
+    if "socks4" in raw_type or raw_type == "1":
+        proto_code = 1
+    elif "http" in raw_type or raw_type == "3":
+        proto_code = 3
+    else:
+        proto_code = 2
+    rdns = bool(proxy_cfg.get("rdns", True))
+    username = proxy_cfg.get("username")
+    password = proxy_cfg.get("password")
+    return [
+        proto_code,
+        addr,
+        port,
+        rdns,
+        str(username) if username is not None else "",
+        str(password) if password is not None else "",
+    ]
+
+
 def _sync_client_init_fingerprint(
     client: TelegramClient, api_params: Any, phone: Optional[str] = None
 ) -> TelegramClient:
-    """Явно синхронизирует все поля InitConnectionRequest (включая lang_pack='tdesktop' и tz_offset)."""
+    """Явно синхронизирует api_id/api_hash и все поля InitConnectionRequest (включая lang_pack='tdesktop' и tz_offset)."""
+    try:
+        target_api_id = int(getattr(api_params, "api_id", None) or OFFICIAL_DESKTOP_API_ID)
+        target_api_hash = str(getattr(api_params, "api_hash", None) or OFFICIAL_DESKTOP_API_HASH)
+        if hasattr(client, "api_id") and getattr(client, "api_id", None) != target_api_id:
+            try:
+                client.api_id = target_api_id
+            except Exception:
+                pass
+        if hasattr(client, "api_hash") and getattr(client, "api_hash", None) != target_api_hash:
+            try:
+                client.api_hash = target_api_hash
+            except Exception:
+                pass
+        try:
+            setattr(client, "_api", api_params)
+        except Exception:
+            pass
+    except Exception:
+        target_api_id = OFFICIAL_DESKTOP_API_ID
+
     init_req = getattr(client, "_init_request", None)
     if init_req is not None:
         try:
+            init_req.api_id = target_api_id
             init_req.device_model = str(api_params.device_model)
             init_req.system_version = str(api_params.system_version)
             init_req.app_version = str(api_params.app_version)
@@ -4344,7 +4457,7 @@ def build_telethon_client(
     timeout: float = 15.0,
     phone: Optional[str] = None,
 ) -> TelegramClient:
-    """Создаёт Telethon/opentele клиент с полным отпечатком Telegram Desktop (lang_pack, tz_offset, device)."""
+    """Создаёт Telethon/opentele клиент с полным отпечатком Telegram Desktop (api_id, lang_pack, tz_offset, device)."""
     ensure_realistic_api_fingerprint(api_params, phone=phone)
     kwargs: Dict[str, Any] = {
         "api": api_params,
@@ -4380,7 +4493,25 @@ def build_telethon_client(
                 timeout=timeout,
                 flood_sleep_threshold=0,
             )
+            try:
+                if getattr(client, "api", None) is None:
+                    setattr(client, "api", api_params)
+            except Exception:
+                pass
     return _sync_client_init_fingerprint(client, api_params, phone=phone)
+
+
+async def _ensure_client_connected_for_auth(
+    client: TelegramClient, api_params: Any = None, phone: Optional[str] = None
+) -> None:
+    """Переподключает клиент, если прокси разорвал TCP-сокет пока пользователь вводил код/2FA."""
+    if api_params is not None:
+        _sync_client_init_fingerprint(client, api_params, phone=phone)
+    if not client.is_connected():
+        logger.info("Auth client socket dropped before sign-in; reconnecting...")
+        await asyncio.wait_for(client.connect(), timeout=15.0)
+        if api_params is not None:
+            _sync_client_init_fingerprint(client, api_params, phone=phone)
 
 
 async def _warmup_desktop_dc_handshake(
@@ -4400,6 +4531,7 @@ async def _warmup_desktop_dc_handshake(
             if isinstance(nearest_dc, int) and nearest_dc > 0 and nearest_dc != current_dc:
                 logger.info(f"Pre-auth DC align -> nearest DC {nearest_dc} (from DC {current_dc})")
                 await client._switch_dc(nearest_dc)
+                _flush_client_session_quiet(client)
                 if api_params is not None:
                     _sync_client_init_fingerprint(client, api_params, phone=phone)
     except Exception as e:
@@ -4415,6 +4547,381 @@ async def _warmup_desktop_dc_handshake(
                 await asyncio.wait_for(client(GetAppConfigRequest()), timeout=8.0)
     except Exception as e:
         logger.debug(f"GetConfig warmup skipped: {e}")
+
+
+async def _post_auth_desktop_stabilize(
+    client: TelegramClient, api_params: Any = None, phone: Optional[str] = None
+) -> None:
+    """
+    Выполняет штатные запросы Telegram Desktop сразу после auth.signIn (updates.getState,
+    help.getConfig, account.updateStatus), чтобы свежий auth_key корректно закрепился на сервере
+    до сохранения и закрытия соединения.
+    """
+    _flush_client_session_quiet(client)
+    if api_params is not None:
+        _sync_client_init_fingerprint(client, api_params, phone=phone)
+    try:
+        if GetStateRequest is not None:
+            await asyncio.wait_for(client(GetStateRequest()), timeout=8.0)
+    except Exception as e:
+        logger.debug(f"Post-auth GetState skipped: {e}")
+    try:
+        if GetConfigRequest is not None:
+            await asyncio.wait_for(client(GetConfigRequest()), timeout=8.0)
+    except Exception as e:
+        logger.debug(f"Post-auth GetConfig skipped: {e}")
+    try:
+        if UpdateStatusRequest is not None:
+            await asyncio.wait_for(client(UpdateStatusRequest(offline=False)), timeout=5.0)
+    except Exception as e:
+        logger.debug(f"Post-auth updateStatus(online) skipped: {e}")
+    await asyncio.sleep(0.8)
+    _flush_client_session_quiet(client)
+
+
+async def _send_offline_before_disconnect(client: TelegramClient) -> None:
+    """Мягко переводит клиент в offline перед штатным disconnect, как при закрытии Telegram Desktop."""
+    if UpdateStatusRequest is None:
+        return
+    try:
+        if client.is_connected():
+            await asyncio.wait_for(client(UpdateStatusRequest(offline=True)), timeout=2.5)
+    except Exception:
+        pass
+
+
+def verify_tdf_file_integrity(filepath: str) -> Tuple[bool, str]:
+    """
+    Проверяет бинарную целостность файла формата Telegram Desktop (TDF$):
+    magic 'TDF$' (4 байта) + version uint32 LE (4 байта) + payload + trailing MD5 (16 байт).
+    """
+    try:
+        with open(filepath, "rb") as fh:
+            data = fh.read()
+    except OSError as e:
+        return False, f"read error: {e}"
+    if len(data) < 24:
+        return False, f"too small ({len(data)} bytes)"
+    magic = data[:4]
+    if magic != b"TDF$":
+        return False, f"bad magic {magic!r}"
+    version_bytes = data[4:8]
+    payload = data[8:-16]
+    stored_md5 = data[-16:]
+    calc_md5 = hashlib.md5(
+        payload + struct.pack("<I", len(payload)) + version_bytes + b"TDF$"
+    ).digest()
+    if calc_md5 != stored_md5:
+        return False, "MD5 checksum mismatch"
+    return True, "ok"
+
+
+def _collect_tdata_files(tdata_dir: str) -> List[Tuple[str, int]]:
+    """Возвращает отсортированный список (rel_posix_path, size_bytes) всех файлов внутри tdata_dir."""
+    result: List[Tuple[str, int]] = []
+    if not os.path.isdir(tdata_dir):
+        return result
+    for root_d, dirs, files in os.walk(tdata_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ("__MACOSX",))
+        for fn in sorted(files):
+            if fn in (".DS_Store", "Thumbs.db") or fn.endswith((".tmp", ".bak")):
+                continue
+            full = os.path.join(root_d, fn)
+            if not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, tdata_dir).replace(os.sep, "/")
+            result.append((rel, os.path.getsize(full)))
+    return result
+
+
+def verify_saved_tdata_dir(
+    tdata_dir: str,
+    expected_dc_id: int,
+    expected_user_id: int,
+    expected_auth_key: bytes,
+) -> Dict[str, Any]:
+    """
+    Выполняет полную локальную проверку сохранённой папки tdata:
+    наличие key_datas и каталога аккаунта, TDF$ MD5-чексуммы и round-trip загрузку через TDesktop(),
+    сверяя MainDcId, 64-bit UserId и 256-байтовый auth_key побайтово.
+    """
+    files = _collect_tdata_files(tdata_dir)
+    if not files:
+        return {"ok": False, "reason": "папка tdata пуста", "files": files}
+
+    rel_names_lower = {rel.lower(): rel for rel, _ in files}
+    if "key_datas" not in rel_names_lower and "key_data" not in rel_names_lower:
+        return {"ok": False, "reason": "отсутствует key_datas", "files": files}
+
+    for rel, size in files:
+        if size <= 0:
+            return {"ok": False, "reason": f"пустой файл {rel}", "files": files}
+        full = os.path.join(tdata_dir, rel.replace("/", os.sep))
+        base = os.path.basename(rel).lower()
+        if base in ("usertag",):
+            continue
+        tdf_ok, tdf_reason = verify_tdf_file_integrity(full)
+        if not tdf_ok:
+            return {"ok": False, "reason": f"повреждён TDF$ файл {rel}: {tdf_reason}", "files": files}
+
+    try:
+        check_td = TDesktop(tdata_dir)
+        if not check_td.isLoaded() or not getattr(check_td, "accounts", None):
+            return {"ok": False, "reason": "TDesktop.isLoaded() == False", "files": files}
+        main_acc = getattr(check_td, "mainAccount", None) or check_td.accounts[0]
+        got_dc = int(getattr(main_acc, "MainDcId", 0) or 0)
+        got_uid = int(getattr(main_acc, "UserId", 0) or 0)
+        got_key_obj = getattr(main_acc, "authKey", None)
+        got_key = bytes(getattr(got_key_obj, "key", b"") or b"") if got_key_obj is not None else b""
+
+        if got_dc != int(expected_dc_id):
+            return {
+                "ok": False,
+                "reason": f"DC mismatch: в tdata DC {got_dc}, ожидался DC {expected_dc_id}",
+                "files": files,
+                "dc_id": got_dc,
+                "user_id": got_uid,
+            }
+        if expected_user_id > 0 and got_uid != int(expected_user_id):
+            return {
+                "ok": False,
+                "reason": f"UserId mismatch: в tdata {got_uid}, ожидался {expected_user_id}",
+                "files": files,
+                "dc_id": got_dc,
+                "user_id": got_uid,
+            }
+        if len(got_key) != 256 or got_key != bytes(expected_auth_key):
+            return {
+                "ok": False,
+                "reason": f"auth_key mismatch (len={len(got_key)})",
+                "files": files,
+                "dc_id": got_dc,
+                "user_id": got_uid,
+            }
+        return {
+            "ok": True,
+            "reason": "ok",
+            "files": files,
+            "dc_id": got_dc,
+            "user_id": got_uid,
+        }
+    except Exception as e:
+        return {"ok": False, "reason": f"ошибка чтения TDesktop: {e}", "files": files}
+
+
+def _build_tdata_manual_fallback(
+    tdata_dir: str,
+    dc_id: int,
+    user_id: int,
+    auth_key_bytes: bytes,
+    api_params: Any,
+) -> bool:
+    """
+    Резервная прямая сборка tdata из актуальных (dc_id, user_id, auth_key_bytes),
+    если client.ToTDesktop() перенёс устаревший DC или пустой UserId после миграции дата-центра.
+    """
+    if not (TDesktopAccount and TDesktopAuthKey and TDesktopAuthKeyType and TDesktopDcId):
+        return False
+    if os.path.exists(tdata_dir):
+        shutil.rmtree(tdata_dir, ignore_errors=True)
+    td = TDesktop()
+    gen_local_key = getattr(td, "_TDesktop__generateLocalKey", None)
+    if callable(gen_local_key):
+        gen_local_key()
+    dc_obj = TDesktopDcId(int(dc_id))
+    auth_key_obj = TDesktopAuthKey(bytes(auth_key_bytes), TDesktopAuthKeyType.ReadFromFile, dc_obj)
+    account = TDesktopAccount(owner=td, api=api_params)
+    account._setMtpAuthorizationCustom(dc_obj, int(user_id), [auth_key_obj])
+    td._addSingleAccount(account)
+    td.SaveTData(tdata_dir)
+    return True
+
+
+def build_tdata_zip(tdata_dir: str, zip_path: str) -> Tuple[str, List[str]]:
+    """
+    Упаковывает папку tdata в ZIP строго с корневой директорией tdata/ (без лишней вложенности
+    и временных файлов) и проверяет целостность архива через testzip().
+    """
+    files = _collect_tdata_files(tdata_dir)
+    if not files:
+        raise ValueError("Не удалось создать архив: папка tdata пуста.")
+    if os.path.exists(zip_path):
+        os.remove(zip_path)
+
+    written: List[str] = []
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, _size in files:
+            full = os.path.join(tdata_dir, rel.replace("/", os.sep))
+            arcname = f"tdata/{rel.lstrip('/')}"
+            zf.write(full, arcname=arcname)
+            written.append(arcname)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"Повреждённый файл внутри ZIP-архива tdata: {bad}")
+        names_lower = {n.lower() for n in zf.namelist()}
+        if "tdata/key_datas" not in names_lower and "tdata/key_data" not in names_lower:
+            raise ValueError("В архиве tdata отсутствует tdata/key_datas.")
+    return zip_path, written
+
+
+def build_all_formats_zip(source_dir: str, zip_path: str) -> str:
+    """Упаковывает полный комплект (tdata/, .session, .json, _strings.txt) без служебных файлов SQLite."""
+    if os.path.exists(zip_path):
+        os.remove(zip_path)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root_d, dirs, files in os.walk(source_dir):
+            dirs[:] = sorted(d for d in dirs if d not in ("__MACOSX",))
+            for fn in sorted(files):
+                low = fn.lower()
+                if (
+                    fn in (".DS_Store", "Thumbs.db")
+                    or low.endswith((".session-journal", ".session-wal", ".session-shm", ".tmp", ".bak", ".zip"))
+                ):
+                    continue
+                full = os.path.join(root_d, fn)
+                if not os.path.isfile(full):
+                    continue
+                arcname = os.path.relpath(full, source_dir).replace(os.sep, "/")
+                zf.write(full, arcname=arcname)
+    return zip_path
+
+
+async def export_verified_tdata_from_client(
+    client: TelegramClient,
+    tdata_dir: str,
+    *,
+    api_params: Any,
+    me: Any = None,
+    two_fa: Optional[str] = None,
+    allow_create_new_for_non_desktop: bool = False,
+    timeout: float = 20.0,
+) -> Dict[str, Any]:
+    """
+    Экспортирует авторизованную Telethon-сессию в tdata с сохранением актуального dc_id и auth_key,
+    проверяет TDF$ MD5-чексуммы и round-trip чтение через TDesktop().
+    При расхождении DC/UserId/auth_key автоматически применяет прямую сборку через Account.
+    """
+    _flush_client_session_quiet(client)
+
+    sess = getattr(client, "session", None)
+    dc_id = int(getattr(sess, "dc_id", 0) or 0)
+    server_addr = str(getattr(sess, "server_address", "") or "")
+    server_port = int(getattr(sess, "port", 443) or 443)
+    auth_key_obj = getattr(sess, "auth_key", None)
+    auth_key_bytes = bytes(getattr(auth_key_obj, "key", b"") or b"") if auth_key_obj is not None else b""
+
+    if dc_id not in (1, 2, 3, 4, 5):
+        raise ValueError(f"Некорректный DC ID активной сессии ({dc_id}) перед экспортом TData.")
+    if len(auth_key_bytes) != 256:
+        raise ValueError(
+            f"Ключ авторизации (auth_key) отсутствует или повреждён (len={len(auth_key_bytes)})."
+        )
+
+    if me is None:
+        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+    user_id = int(getattr(me, "id", 0) or 0)
+    if user_id <= 0:
+        raise ValueError("Сессия не авторизована: Telegram не вернул user_id профиля.")
+
+    cur_api_id = int(getattr(api_params, "api_id", None) or getattr(client, "api_id", None) or OFFICIAL_DESKTOP_API_ID)
+    cur_api_hash = str(getattr(api_params, "api_hash", None) or getattr(client, "api_hash", None) or OFFICIAL_DESKTOP_API_HASH)
+    used_mode = "UseCurrentSession"
+
+    if os.path.exists(tdata_dir):
+        shutil.rmtree(tdata_dir, ignore_errors=True)
+
+    # Если конвертируется внешняя .session с НЕ-2040 api_id, сначала пробуем CreateNewSession под Desktop 2040
+    created_new_ok = False
+    if (
+        allow_create_new_for_non_desktop
+        and CreateNewSession is not None
+        and (cur_api_id != OFFICIAL_DESKTOP_API_ID or cur_api_hash != OFFICIAL_DESKTOP_API_HASH)
+    ):
+        logger.warning(
+            f"Конвертация .session с non-Desktop api_id={cur_api_id}: "
+            f"пробую CreateNewSession под официальный Desktop {OFFICIAL_DESKTOP_API_ID}."
+        )
+        _, desktop_api = create_api_profile("desktop", phone=getattr(me, "phone", None), force_official_desktop=True)
+        try:
+            tdesk_new: TDesktop = await asyncio.wait_for(
+                client.ToTDesktop(flag=CreateNewSession, api=desktop_api, password=two_fa),
+                timeout=max(timeout, 25.0),
+            )
+            tdesk_new.SaveTData(tdata_dir)
+            files_new = _collect_tdata_files(tdata_dir)
+            check_new = TDesktop(tdata_dir)
+            if files_new and check_new.isLoaded() and getattr(check_new, "accounts", None):
+                new_acc = getattr(check_new, "mainAccount", None) or check_new.accounts[0]
+                new_dc = int(getattr(new_acc, "MainDcId", 0) or 0)
+                new_key = bytes(getattr(getattr(new_acc, "authKey", None), "key", b"") or b"")
+                if new_dc in (1, 2, 3, 4, 5) and len(new_key) == 256:
+                    dc_id = new_dc
+                    auth_key_bytes = new_key
+                    cur_api_id = OFFICIAL_DESKTOP_API_ID
+                    used_mode = "CreateNewSession"
+                    created_new_ok = True
+        except Exception as cn_err:
+            logger.warning(
+                f"CreateNewSession не удался ({cn_err}); откат на UseCurrentSession (api_id={cur_api_id})."
+            )
+            if os.path.exists(tdata_dir):
+                shutil.rmtree(tdata_dir, ignore_errors=True)
+
+    if not created_new_ok:
+        if cur_api_id != OFFICIAL_DESKTOP_API_ID or cur_api_hash != OFFICIAL_DESKTOP_API_HASH:
+            logger.warning(
+                f"Экспорт TData через UseCurrentSession с нестандартным api_id={cur_api_id} "
+                f"(ожидался {OFFICIAL_DESKTOP_API_ID}) — Telegram Desktop / чеккеры могут отклонить такую сессию."
+            )
+        try:
+            tdesk: TDesktop = await asyncio.wait_for(
+                client.ToTDesktop(flag=UseCurrentSession, api=api_params),
+                timeout=timeout,
+            )
+        except TypeError:
+            tdesk = await asyncio.wait_for(
+                client.ToTDesktop(flag=UseCurrentSession),
+                timeout=timeout,
+            )
+        tdesk.SaveTData(tdata_dir)
+
+    check = verify_saved_tdata_dir(tdata_dir, dc_id, user_id, auth_key_bytes)
+    if not check["ok"] and not created_new_ok:
+        logger.warning(
+            f"TData verification failed after client.ToTDesktop ({check['reason']}); "
+            f"rebuilding directly from DC {dc_id}, user_id={user_id}..."
+        )
+        rebuilt = False
+        try:
+            rebuilt = _build_tdata_manual_fallback(tdata_dir, dc_id, user_id, auth_key_bytes, api_params)
+        except Exception as fb_err:
+            logger.warning(f"Manual TData fallback failed: {fb_err}")
+        if rebuilt:
+            used_mode = "ManualFallback"
+            check = verify_saved_tdata_dir(tdata_dir, dc_id, user_id, auth_key_bytes)
+
+    if not check["ok"]:
+        raise ValueError(f"Сгенерированная TData не прошла проверку целостности: {check['reason']}")
+
+    key_fp = hashlib.sha256(auth_key_bytes).hexdigest()[:8]
+    files_summary = ", ".join(f"{rel}:{sz}B" for rel, sz in check["files"])
+    logger.info(
+        f"TData verified [{used_mode}]: user_id={user_id}, dc_id={dc_id} ({server_addr}:{server_port}), "
+        f"api_id={cur_api_id}, key_fp={key_fp}, files=[{files_summary}]"
+    )
+    return {
+        "dc_id": dc_id,
+        "server_address": server_addr,
+        "port": server_port,
+        "user_id": user_id,
+        "api_id": cur_api_id,
+        "key_fp": key_fp,
+        "mode": used_mode,
+        "files": check["files"],
+        "verified": True,
+    }
 
 
 async def _invoke_send_code(client: TelegramClient, phone: str, api_params: Any = None) -> Any:
@@ -4453,6 +4960,7 @@ async def send_telegram_code(client: TelegramClient, phone: str, api_params: Any
         except (PhoneMigrateError, NetworkMigrateError) as migrate_err:
             logger.info(f"DC migration -> DC {migrate_err.new_dc} for {phone}")
             await client._switch_dc(migrate_err.new_dc)
+            _flush_client_session_quiet(client)
             await _warmup_desktop_dc_handshake(client, api_params=api_params, phone=phone, switch_nearest=False)
             await asyncio.sleep(0.35)
     return await _invoke_send_code(client, phone, api_params=api_params)
@@ -6112,6 +6620,8 @@ async def safe_disconnect_client(
     try:
         if not hasattr(client, "is_connected") or client.is_connected():
             await asyncio.wait_for(client.disconnect(), timeout=3.0)
+            if save_session:
+                await asyncio.sleep(0.15)
     except Exception:
         pass
     try:
@@ -6942,6 +7452,7 @@ async def convert_session_pair_to_tdata(
             if not await client.is_user_authorized():
                 raise ValueError("Сессия не авторизована или аннулирована Telegram.")
 
+            me = None
             try:
                 me = await client.get_me()
                 if me and getattr(me, "phone", None):
@@ -6953,22 +7464,35 @@ async def convert_session_pair_to_tdata(
             os.makedirs(out_dir, exist_ok=True)
             tdata_dir = os.path.join(out_dir, "tdata")
 
-            tdesk: TDesktop = await client.ToTDesktop(flag=UseCurrentSession)
-            tdesk.SaveTData(tdata_dir)
+            two_fa_val = (
+                str(json_data.get("twoFA") or json_data.get("twofa") or "").strip() or None
+                if isinstance(json_data, dict)
+                else None
+            )
+            await export_verified_tdata_from_client(
+                client,
+                tdata_dir,
+                api_params=api_params,
+                me=me,
+                two_fa=two_fa_val,
+                allow_create_new_for_non_desktop=True,
+                timeout=25.0,
+            )
             return out_dir, base_name
 
         try:
-            out_dir, base_name = await asyncio.wait_for(_convert_online(), timeout=25.0)
+            out_dir, base_name = await asyncio.wait_for(_convert_online(), timeout=35.0)
         except asyncio.TimeoutError:
             raise ValueError(
-                "Превышено время ожидания ответа от серверов Telegram (25 сек). "
+                "Превышено время ожидания ответа от серверов Telegram (35 сек). "
                 "Проверьте актуальность сессии или настройки прокси."
             )
     finally:
         await safe_disconnect_client(client, save_session=False)
 
-    archive_base = os.path.join(work_dir, f"{base_name}_tdata")
-    zip_path = shutil.make_archive(archive_base, "zip", root_dir=out_dir, base_dir="tdata")
+    zip_path = os.path.join(work_dir, f"{base_name}_tdata.zip")
+    tdata_dir_final = os.path.join(out_dir, "tdata")
+    zip_path, _entries = build_tdata_zip(tdata_dir_final, zip_path)
     return zip_path, base_name
 
 
@@ -8174,7 +8698,9 @@ async def start_bot_phone_auth(
     session_path = os.path.join(temp_dir, clean_phone)
 
     proxy_cfg = get_telethon_proxy(user_id)
-    profile_name, api_params = create_api_profile("desktop", phone=phone)
+    profile_name, api_params = create_api_profile(
+        "desktop", phone=phone, force_official_desktop=(chosen_format in ("tdata", "both"))
+    )
     attempt_logs: List[str] = []
     device_summary = f"{api_params.device_model} / {api_params.system_version} / {api_params.app_version} ({api_params.lang_code}/{api_params.system_lang_code})"
     proxy_summary = format_proxy_geo_display(
@@ -8208,6 +8734,7 @@ async def start_bot_phone_auth(
             "2fa": None,
             "api": api_params,
             "api_profile": profile_name,
+            "proxy_cfg": proxy_cfg,
             "session_path": session_path,
             "phone_code_hash": sent_code.phone_code_hash,
             "logs": attempt_logs,
@@ -8619,11 +9146,15 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
     temp_dir = f"/tmp/td_{user_id}_{int(time.time())}"
     os.makedirs(temp_dir, exist_ok=True)
     session_path = os.path.join(temp_dir, "qr_temp")
-    _, api_params = create_api_profile("desktop", phone=str(user_id))
-    client = build_telethon_client(session_path, api_params, proxy_cfg=get_telethon_proxy(user_id))
+    qr_proxy_cfg = get_telethon_proxy(user_id)
+    _, api_params = create_api_profile(
+        "desktop", phone=str(user_id), force_official_desktop=(chosen_format in ("tdata", "both"))
+    )
+    client = build_telethon_client(session_path, api_params, proxy_cfg=qr_proxy_cfg)
 
     try:
         await client.connect()
+        await _warmup_desktop_dc_handshake(client, api_params=api_params, switch_nearest=True)
         qr_login = await client.qr_login()
         png_bytes = generate_qr_png_bytes(qr_login.url)
 
@@ -8647,6 +9178,7 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
             "2fa": None,
             "api": api_params,
             "api_profile": "desktop",
+            "proxy_cfg": qr_proxy_cfg,
             "session_path": session_path,
             "qr_login": qr_login,
             "qr_msg": qr_msg,
@@ -8790,7 +9322,15 @@ async def process_code(message: Message, state: FSMContext):
     wait_msg = await message.answer("⏳ Проверяю код...")
 
     try:
-        await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+        await _ensure_client_connected_for_auth(client, session_data.get("api"), phone=phone)
+        if not (session_data.get("authorized") and await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)):
+            await asyncio.wait_for(
+                client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash),
+                timeout=15.0,
+            )
+            _flush_client_session_quiet(client)
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+                raise ValueError("Сессия не подтверждена Telegram (возможно, номер не зарегистрирован).")
         session_data["authorized"] = True
         await generate_and_send_files(message, state, wait_msg)
 
@@ -8856,7 +9396,12 @@ async def process_password(message: Message, state: FSMContext):
     wait_msg = await message.answer("⏳ Проверяю пароль...")
 
     try:
-        await client.sign_in(password=password)
+        await _ensure_client_connected_for_auth(client, session_data.get("api"), phone=session_data.get("phone"))
+        if not (session_data.get("authorized") and await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)):
+            await asyncio.wait_for(client.sign_in(password=password), timeout=15.0)
+            _flush_client_session_quiet(client)
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+                raise ValueError("Сессия не подтверждена Telegram после проверки 2FA.")
         session_data["2fa"] = password
         session_data["authorized"] = True
         await generate_and_send_files(message, state, wait_msg)
@@ -8904,8 +9449,14 @@ async def generate_and_send_files(
     await status_msg.edit_text("✅ Авторизация успешна!\n⚙️ Подготавливаю файлы...")
 
     try:
+        _flush_client_session_quiet(client)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+            raise ValueError("Сессия не авторизована Telegram.")
         me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+        if not me or not getattr(me, "id", None):
+            raise ValueError("Не удалось получить профиль аккаунта после входа.")
         raw_phone = session_data.get("phone") or (getattr(me, "phone", None) if me else None)
+        await _post_auth_desktop_stabilize(client, api_params=api_params, phone=raw_phone)
         clean_phone = (
             str(raw_phone).replace("+", "")
             if raw_phone
@@ -8949,12 +9500,15 @@ async def generate_and_send_files(
                 "lang_pack": "tdesktop",
                 "system_lang_pack": api_params.system_lang_code,
                 "lang_code": api_params.lang_code,
+                "tz_offset": infer_tz_offset_for_phone(raw_phone),
+                "dc_id": int(getattr(getattr(client, "session", None), "dc_id", 0) or 0) or None,
+                "ipv6": False,
                 "twoFA": two_fa_password,
                 "user_id": me.id,
                 "first_name": me.first_name,
                 "last_name": me.last_name,
                 "username": me.username,
-                "proxy": None,
+                "proxy": format_proxy_for_session_json(session_data.get("proxy_cfg")),
             }
 
             json_path = os.path.join(temp_dir, f"{clean_phone}.json")
@@ -8963,11 +9517,16 @@ async def generate_and_send_files(
 
         if chosen_format in ("tdata", "both"):
             tdata_path = os.path.join(temp_dir, "tdata")
-            tdesk: TDesktop = await asyncio.wait_for(
-                client.ToTDesktop(flag=UseCurrentSession), timeout=20.0
+            await export_verified_tdata_from_client(
+                client,
+                tdata_path,
+                api_params=api_params,
+                me=me,
+                two_fa=two_fa_password,
+                timeout=20.0,
             )
-            tdesk.SaveTData(tdata_path)
 
+        await _send_offline_before_disconnect(client)
         await safe_disconnect_client(client, save_session=True)
 
         session_base = session_data.get("session_path") or os.path.join(temp_dir, clean_phone)
@@ -8997,10 +9556,8 @@ async def generate_and_send_files(
         next_hint = "\n\nЧтобы создать еще один, нажмите кнопку ниже:" if still_active else ""
 
         if chosen_format == "tdata":
-            archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
-            zip_path = shutil.make_archive(
-                archive_base, "zip", root_dir=temp_dir, base_dir="tdata"
-            )
+            zip_path = os.path.join(temp_dir, f"{clean_phone}_tdata.zip")
+            zip_path, _entries = build_tdata_zip(os.path.join(temp_dir, "tdata"), zip_path)
             await message.answer_document(
                 document=FSInputFile(zip_path, filename=f"{clean_phone}_tdata.zip"),
                 caption=(
@@ -9045,8 +9602,8 @@ async def generate_and_send_files(
             )
 
         elif chosen_format == "both":
-            archive_base = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}")
-            zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir)
+            zip_path = os.path.join("/tmp", f"{clean_phone}_full_{int(time.time())}.zip")
+            zip_path = build_all_formats_zip(temp_dir, zip_path)
             try:
                 await message.answer_document(
                     document=FSInputFile(zip_path, filename=f"{clean_phone}_all_formats.zip"),
@@ -10158,7 +10715,6 @@ async def finalize_webapp_auth_session(
     session_data = webapp_auth_sessions.get(user_id)
     if not session_data:
         raise ValueError("Активная сессия авторизации не найдена.")
-    session_data["authorized"] = True
 
     client: TelegramClient = session_data["client"]
     temp_dir: str = session_data["temp_dir"]
@@ -10166,8 +10722,18 @@ async def finalize_webapp_auth_session(
     two_fa_password: Optional[str] = session_data.get("2fa")
     api_params = session_data.get("api") or API.TelegramDesktop
 
+    await _ensure_client_connected_for_auth(client, api_params, phone=session_data.get("phone"))
+    _flush_client_session_quiet(client)
+    if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+        raise ValueError("Сессия не авторизована Telegram. Повторите вход.")
+
     me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+    if not me or not getattr(me, "id", None):
+        raise ValueError("Не удалось получить профиль аккаунта (user_id) после входа.")
+
+    session_data["authorized"] = True
     raw_phone = session_data.get("phone") or (getattr(me, "phone", None) if me else None)
+    await _post_auth_desktop_stabilize(client, api_params=api_params, phone=raw_phone)
     clean_phone = (
         str(raw_phone).replace("+", "")
         if raw_phone
@@ -10222,23 +10788,33 @@ async def finalize_webapp_auth_session(
             "lang_pack": "tdesktop",
             "system_lang_pack": api_params.system_lang_code,
             "lang_code": api_params.lang_code,
+            "tz_offset": infer_tz_offset_for_phone(raw_phone),
+            "dc_id": int(getattr(getattr(client, "session", None), "dc_id", 0) or 0) or None,
+            "ipv6": False,
             "twoFA": two_fa_password,
             "user_id": me.id if me else None,
             "first_name": getattr(me, "first_name", None),
             "last_name": getattr(me, "last_name", None),
             "username": getattr(me, "username", None),
-            "proxy": None,
+            "proxy": format_proxy_for_session_json(session_data.get("proxy_cfg")),
         }
         with open(os.path.join(temp_dir, f"{clean_phone}.json"), "w", encoding="utf-8") as f:
             json.dump(json_data, f, ensure_ascii=False, indent=4)
 
+    tdata_meta: Optional[Dict[str, Any]] = None
     if chosen_format in ("tdata", "both"):
         tdata_path = os.path.join(temp_dir, "tdata")
-        tdesk: TDesktop = await asyncio.wait_for(
-            client.ToTDesktop(flag=UseCurrentSession), timeout=20.0
+        tdata_meta = await export_verified_tdata_from_client(
+            client,
+            tdata_path,
+            api_params=api_params,
+            me=me,
+            two_fa=two_fa_password,
+            timeout=20.0,
         )
-        tdesk.SaveTData(tdata_path)
 
+    sess_dc_id = int(getattr(getattr(client, "session", None), "dc_id", 0) or 0) or None
+    await _send_offline_before_disconnect(client)
     await safe_disconnect_client(client, save_session=True)
 
     session_base = session_data.get("session_path") or os.path.join(temp_dir, clean_phone)
@@ -10256,8 +10832,13 @@ async def finalize_webapp_auth_session(
 
     artifacts: List[Dict[str, Any]] = []
     if chosen_format == "tdata":
-        archive_base = os.path.join(temp_dir, f"{clean_phone}_tdata")
-        zip_path = shutil.make_archive(archive_base, "zip", root_dir=temp_dir, base_dir="tdata")
+        zip_path = os.path.join(temp_dir, f"{clean_phone}_tdata.zip")
+        zip_path, zip_entries = build_tdata_zip(os.path.join(temp_dir, "tdata"), zip_path)
+        logger.info(
+            f"WebApp TData ZIP ready for {display_label}: {os.path.getsize(zip_path)}B, "
+            f"dc_id={sess_dc_id}, api_id={getattr(api_params, 'api_id', OFFICIAL_DESKTOP_API_ID)}, "
+            f"proxy={'yes' if session_data.get('proxy_cfg') else 'none'}, entries={zip_entries}"
+        )
         artifacts.append(
             register_webapp_artifact(user_id, zip_path, f"{clean_phone}_tdata.zip", "tdata", work_dir=temp_dir)
         )
@@ -10272,10 +10853,15 @@ async def finalize_webapp_auth_session(
     elif chosen_format == "both":
         pack_out = os.path.join("/tmp", f"wa_full_{user_id}_{int(time.time())}")
         os.makedirs(pack_out, exist_ok=True)
-        zip_path = shutil.make_archive(
-            os.path.join(pack_out, f"{clean_phone}_all_formats"), "zip", root_dir=temp_dir
+        zip_path = build_all_formats_zip(
+            temp_dir, os.path.join(pack_out, f"{clean_phone}_all_formats.zip")
         )
         shutil.rmtree(temp_dir, ignore_errors=True)
+        logger.info(
+            f"WebApp full ZIP ready for {display_label}: {os.path.getsize(zip_path)}B, "
+            f"dc_id={sess_dc_id}, api_id={getattr(api_params, 'api_id', OFFICIAL_DESKTOP_API_ID)}, "
+            f"proxy={'yes' if session_data.get('proxy_cfg') else 'none'}"
+        )
         artifacts.append(
             register_webapp_artifact(
                 user_id, zip_path, f"{clean_phone}_all_formats.zip", "archive", work_dir=pack_out
@@ -10289,6 +10875,9 @@ async def finalize_webapp_auth_session(
         "stage": "done",
         "phone_label": display_label,
         "format": chosen_format,
+        "dc_id": sess_dc_id,
+        "api_id": int(getattr(api_params, "api_id", OFFICIAL_DESKTOP_API_ID) or OFFICIAL_DESKTOP_API_ID),
+        "tdata_verified": bool(tdata_meta and tdata_meta.get("verified")) if chosen_format in ("tdata", "both") else None,
         "artifacts": artifacts,
         "strings": strings_payload,
         "access": serialize_access_summary(user_id, username),
@@ -11298,13 +11887,17 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             clean_phone = phone.replace("+", "")
             session_path = os.path.join(temp_dir, clean_phone)
 
-            proxy_cfg = get_telethon_proxy(uid)
-            profile_name, api_params = create_api_profile("desktop", phone=phone)
+            proxy_url, proxy_cfg, _proxy_mode, proxy_pub_rec, _proxy_enabled = resolve_user_proxy_config(uid)
+            profile_name, api_params = create_api_profile(
+                "desktop",
+                phone=phone,
+                force_official_desktop=(chosen_format in ("tdata", "both")),
+            )
             attempt_logs: List[str] = []
             proxy_summary = (
                 format_proxy_geo_display(
-                    resolve_user_proxy_config(uid)[0],
-                    resolve_user_proxy_config(uid)[3] or get_user_proxy_record(uid),
+                    proxy_url,
+                    proxy_pub_rec or get_user_proxy_record(uid),
                 )["display_label"]
                 if proxy_cfg
                 else "Прямое подключение"
@@ -11326,9 +11919,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
             try:
                 logger.info(
-                    f"WebApp auth init {phone}: device={api_params.device_model}, "
-                    f"system={api_params.system_version}, app={api_params.app_version}, "
-                    f"lang={api_params.lang_code}/{api_params.system_lang_code}, proxy={'yes' if proxy_cfg else 'none'}"
+                    f"WebApp auth init {phone}: api_id={api_params.api_id}, format={chosen_format}, "
+                    f"device={api_params.device_model}, system={api_params.system_version}, "
+                    f"app={api_params.app_version}, lang={api_params.lang_code}/{api_params.system_lang_code}, "
+                    f"proxy={'yes' if proxy_cfg else 'none'}"
                 )
                 await asyncio.wait_for(client.connect(), timeout=15.0)
                 sent_code = await asyncio.wait_for(
@@ -11344,6 +11938,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "2fa": None,
                     "api": api_params,
                     "api_profile": profile_name,
+                    "proxy_cfg": proxy_cfg,
+                    "proxy_url": proxy_url,
                     "session_path": session_path,
                     "phone_code_hash": sent_code.phone_code_hash,
                     "logs": attempt_logs,
@@ -11510,51 +12106,143 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 session_data["autosetup"] = auto_cfg
 
             client: TelegramClient = session_data["client"]
-
-            if "password" in body and body.get("password") is not None:
-                pwd = str(body.get("password") or "")
-                if not pwd:
-                    return web.json_response({"error": "Введите облачный пароль."}, status=400)
-                try:
-                    await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
-                    session_data["2fa"] = pwd
-                    session_data["authorized"] = True
-                    return await complete_webapp_login_response(uid, uname, session_data)
-                except PasswordHashInvalidError:
-                    logger.warning(f"WebApp sign-in 2FA invalid for {uid}")
-                    return web.json_response({"error": "Неверный облачный пароль 2FA."}, status=400)
-                except Exception as e:
-                    logger.warning(f"WebApp sign-in 2FA error for {uid}: {e}")
-                    return web.json_response({"error": f"Ошибка проверки пароля: {e}"}, status=400)
-
-            code_val = extract_code(str(body.get("code") or ""))
-            if not code_val:
-                logger.warning(f"WebApp sign-in rejected for {uid}: empty/invalid code input")
-                return web.json_response({"error": "Введите корректный числовой код."}, status=400)
-
+            api_params = session_data.get("api")
+            attempt_logs = session_data.get("logs")
+            if attempt_logs is None and uid in webapp_auth_logs:
+                attempt_logs = webapp_auth_logs[uid].get("logs")
+            log_token = _CURRENT_AUTH_LOG_BUFFER.set(attempt_logs)
+            migrate_errors: Tuple[Any, ...] = tuple(
+                err for err in (PhoneMigrateError, NetworkMigrateError, UserMigrateError) if err is not None
+            )
             try:
-                await asyncio.wait_for(
-                    client.sign_in(
-                        phone=session_data["phone"],
-                        code=code_val,
-                        phone_code_hash=session_data["phone_code_hash"],
-                    ),
-                    timeout=15.0,
-                )
-                session_data["authorized"] = True
-                return await complete_webapp_login_response(uid, uname, session_data)
-            except SessionPasswordNeededError:
-                hint = await fetch_telegram_2fa_hint(client)
-                return web.json_response({"stage": "password", "hint": hint})
-            except PhoneCodeInvalidError:
-                logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeInvalidError")
-                return web.json_response({"error": "Неверный код подтверждения."}, status=400)
-            except PhoneCodeExpiredError:
-                logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeExpiredError")
-                return web.json_response({"error": "Срок действия кода истёк. Начните заново."}, status=400)
-            except Exception as e:
-                logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): {e}")
-                return web.json_response({"error": f"Ошибка авторизации: {e}"}, status=400)
+                if "password" in body and body.get("password") is not None:
+                    pwd = str(body.get("password") or "")
+                    if not pwd:
+                        return web.json_response({"error": "Введите облачный пароль."}, status=400)
+                    try:
+                        await _ensure_client_connected_for_auth(client, api_params, phone=session_data.get("phone"))
+                        already_auth = bool(
+                            session_data.get("authorized")
+                            and await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)
+                        )
+                        if not already_auth:
+                            try:
+                                await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
+                            except migrate_errors as mig_err:
+                                new_dc = getattr(mig_err, "new_dc", None)
+                                if isinstance(new_dc, int) and new_dc > 0:
+                                    logger.info(f"WebApp 2FA DC migrate -> DC {new_dc} for {uid}")
+                                    await client._switch_dc(new_dc)
+                                    _flush_client_session_quiet(client)
+                                    if api_params is not None:
+                                        _sync_client_init_fingerprint(client, api_params, phone=session_data.get("phone"))
+                                    await asyncio.wait_for(client.sign_in(password=pwd), timeout=15.0)
+                                else:
+                                    raise
+                            _flush_client_session_quiet(client)
+                            if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+                                logger.warning(f"WebApp sign-in 2FA not authorized after sign_in for {uid}")
+                                return web.json_response(
+                                    {"error": "Telegram не подтвердил сессию после ввода 2FA. Попробуйте снова."},
+                                    status=400,
+                                )
+                        session_data["2fa"] = pwd
+                        session_data["authorized"] = True
+                        logger.info(
+                            f"WebApp sign-in 2FA OK for {uid} ({session_data.get('phone') or 'QR'}): "
+                            f"dc_id={getattr(getattr(client, 'session', None), 'dc_id', None)}"
+                        )
+                        return await complete_webapp_login_response(uid, uname, session_data)
+                    except PasswordHashInvalidError:
+                        logger.warning(f"WebApp sign-in 2FA invalid for {uid}")
+                        return web.json_response({"error": "Неверный облачный пароль 2FA."}, status=400)
+                    except FloodWaitError as e:
+                        logger.warning(f"WebApp sign-in 2FA FloodWaitError for {uid}: {e.seconds}s")
+                        return web.json_response(
+                            {"error": f"Слишком много попыток 2FA. Подождите {e.seconds} сек."},
+                            status=429,
+                        )
+                    except Exception as e:
+                        logger.warning(f"WebApp sign-in 2FA error for {uid}: {type(e).__name__}: {e}")
+                        return web.json_response({"error": f"Ошибка проверки пароля: {e}"}, status=400)
+
+                code_val = extract_code(str(body.get("code") or ""))
+                if not code_val:
+                    logger.warning(f"WebApp sign-in rejected for {uid}: empty/invalid code input")
+                    return web.json_response({"error": "Введите корректный числовой код."}, status=400)
+
+                try:
+                    await _ensure_client_connected_for_auth(client, api_params, phone=session_data.get("phone"))
+                    already_auth = bool(
+                        session_data.get("authorized")
+                        and await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)
+                    )
+                    if not already_auth:
+                        auth_res = await asyncio.wait_for(
+                            client.sign_in(
+                                phone=session_data["phone"],
+                                code=code_val,
+                                phone_code_hash=session_data["phone_code_hash"],
+                            ),
+                            timeout=15.0,
+                        )
+                        _flush_client_session_quiet(client)
+                        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+                            res_type = type(auth_res).__name__
+                            logger.warning(
+                                f"WebApp sign-in returned unauthorized result ({res_type}) "
+                                f"for {uid} ({session_data.get('phone')})"
+                            )
+                            return web.json_response(
+                                {"error": "Telegram не подтвердил вход (возможно, аккаунт не зарегистрирован или требуется регистрация)."},
+                                status=400,
+                            )
+                    session_data["authorized"] = True
+                    logger.info(
+                        f"WebApp sign-in OK for {uid} ({session_data.get('phone')}): "
+                        f"dc_id={getattr(getattr(client, 'session', None), 'dc_id', None)}, "
+                        f"api_id={getattr(api_params, 'api_id', OFFICIAL_DESKTOP_API_ID)}"
+                    )
+                    return await complete_webapp_login_response(uid, uname, session_data)
+                except SessionPasswordNeededError:
+                    logger.info(f"WebApp sign-in requires 2FA for {uid} ({session_data.get('phone')})")
+                    hint = await fetch_telegram_2fa_hint(client)
+                    return web.json_response({"stage": "password", "requires_2fa": True, "hint": hint})
+                except PhoneCodeInvalidError:
+                    logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeInvalidError")
+                    return web.json_response({"error": "Неверный код подтверждения."}, status=400)
+                except PhoneCodeExpiredError:
+                    logger.warning(f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): PhoneCodeExpiredError")
+                    return web.json_response({"error": "Срок действия кода истёк. Начните заново."}, status=400)
+                except FloodWaitError as e:
+                    logger.warning(f"WebApp sign-in FloodWaitError for {uid}: {e.seconds}s")
+                    return web.json_response(
+                        {"error": f"Слишком много попыток входа. Подождите {e.seconds} сек."},
+                        status=429,
+                    )
+                except migrate_errors as mig_err:
+                    new_dc = getattr(mig_err, "new_dc", None)
+                    logger.warning(
+                        f"WebApp sign-in DC migrate ({type(mig_err).__name__} -> DC {new_dc}) "
+                        f"for {uid} ({session_data.get('phone')})"
+                    )
+                    if isinstance(new_dc, int) and new_dc > 0:
+                        try:
+                            await client._switch_dc(new_dc)
+                            _flush_client_session_quiet(client)
+                        except Exception:
+                            pass
+                    return web.json_response(
+                        {"error": f"Аккаунт перенесён на DC {new_dc}. Запросите код заново — клиент переподключится к нужному DC."},
+                        status=409,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"WebApp sign-in failed for {uid} ({session_data.get('phone')}): {type(e).__name__}: {e}"
+                    )
+                    return web.json_response({"error": f"Ошибка авторизации: {e}"}, status=400)
+            finally:
+                _CURRENT_AUTH_LOG_BUFFER.reset(log_token)
 
     async def handle_auth_clear_status(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
@@ -11584,11 +12272,17 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             temp_dir = f"/tmp/wa_qr_{uid}_{int(time.time())}"
             os.makedirs(temp_dir, exist_ok=True)
             session_path = os.path.join(temp_dir, f"qr_{uid}")
-            profile_name, api_params = create_api_profile("desktop", phone=str(uid))
-            client = build_telethon_client(session_path, api_params, proxy_cfg=get_telethon_proxy(uid))
+            qr_proxy_url, qr_proxy_cfg, _qmode, _qpub, _qen = resolve_user_proxy_config(uid)
+            profile_name, api_params = create_api_profile(
+                "desktop",
+                phone=str(uid),
+                force_official_desktop=(chosen_format in ("tdata", "both")),
+            )
+            client = build_telethon_client(session_path, api_params, proxy_cfg=qr_proxy_cfg)
 
             try:
                 await asyncio.wait_for(client.connect(), timeout=15.0)
+                await _warmup_desktop_dc_handshake(client, api_params=api_params, switch_nearest=True)
                 qr_login = await asyncio.wait_for(client.qr_login(), timeout=15.0)
                 png_bytes = generate_qr_png_bytes(qr_login.url)
                 qr_image = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
@@ -11603,6 +12297,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "2fa": None,
                     "api": api_params,
                     "api_profile": profile_name,
+                    "proxy_cfg": qr_proxy_cfg,
+                    "proxy_url": qr_proxy_url,
                     "session_path": session_path,
                     "phone_code_hash": None,
                     "qr_login": qr_login,
