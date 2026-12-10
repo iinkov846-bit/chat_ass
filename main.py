@@ -147,7 +147,7 @@ ADMIN_ANNOUNCEMENTS_PER_PAGE = 6
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 WEBAPP_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
-DEFAULT_WEBAPP_DOMAIN = "worker-production-1348d7c7.up.railway.app"
+DEFAULT_WEBAPP_DOMAIN = "chatass-production.up.railway.app"
 
 if not BOT_TOKEN or not OWNER_ID:
     logger.critical("Не заданы переменные окружения BOT_TOKEN или OWNER_ID!")
