@@ -46,6 +46,7 @@ import {
   Smartphone,
   Sparkles,
   Square,
+  Star,
   Terminal,
   Trash2,
   Upload,
@@ -218,6 +219,29 @@ interface AnnouncementItem {
   last_sent_fail?: number;
 }
 
+interface StarsOffer {
+  enabled: boolean;
+  stars_price: number;
+  conversions_count: number;
+  updated_at?: number | null;
+}
+
+interface StarsStats {
+  payments_count: number;
+  total_stars: number;
+  total_conversions: number;
+}
+
+interface StarsPaymentItem {
+  charge_id: string;
+  user_id: number;
+  username?: string | null;
+  stars_paid: number;
+  conversions_granted: number;
+  payload?: string;
+  created_at: number;
+}
+
 interface BootstrapResponse {
   user: UserProfile;
   access: AccessSummary;
@@ -227,6 +251,7 @@ interface BootstrapResponse {
   announcements?: AnnouncementItem[];
   admin_contact: string;
   open_ticket_id: number | null;
+  stars_offer?: StarsOffer;
 }
 
 interface GeneratedArtifact {
@@ -403,6 +428,9 @@ interface AdminOverviewResponse {
   announcements?: AnnouncementItem[];
   recipients_count?: number;
   ui_settings?: UiSettings;
+  stars_settings?: StarsOffer;
+  stars_stats?: StarsStats;
+  stars_payments?: StarsPaymentItem[];
 }
 
 function rgbToHex(rgb: [number, number, number]): string {
@@ -451,6 +479,11 @@ interface TelegramWebAppInstance {
   expand: () => void;
   setHeaderColor?: (color: string) => void;
   setBackgroundColor?: (color: string) => void;
+  openInvoice?: (
+    url: string,
+    callback?: (status: 'paid' | 'cancelled' | 'failed' | 'pending') => void
+  ) => void;
+  openTelegramLink?: (url: string) => void;
   HapticFeedback?: TelegramWebAppHaptic;
 }
 
@@ -4034,7 +4067,15 @@ const SettingsSupportTab: React.FC<{
 // TAB 4: ADMIN PANEL (OWNER_ID ONLY)
 // ============================================================================
 
-type AdminSection = 'licenses' | 'tickets' | 'proxies' | 'errors' | 'announcements' | 'design' | 'database';
+type AdminSection =
+  | 'licenses'
+  | 'stars'
+  | 'tickets'
+  | 'proxies'
+  | 'errors'
+  | 'announcements'
+  | 'design'
+  | 'database';
 
 const RGB_PRESETS: { label: string; rgb: [number, number, number]; rgb2: [number, number, number] }[] = [
   { label: 'Неон Cyan → Фиолет', rgb: [56, 189, 248], rgb2: [168, 85, 247] },
@@ -4047,10 +4088,18 @@ const RGB_PRESETS: { label: string; rgb: [number, number, number]; rgb2: [number
 const AdminTab: React.FC<{
   uiSettings: UiSettings;
   onUiSettingsUpdate: (settings: UiSettings) => void;
+  onStarsOfferUpdate?: (offer: StarsOffer) => void;
   onAnnouncementsRefresh: () => Promise<void> | void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
-}> = ({ uiSettings, onUiSettingsUpdate, onAnnouncementsRefresh, onNotice, onError }) => {
+}> = ({
+  uiSettings,
+  onUiSettingsUpdate,
+  onStarsOfferUpdate,
+  onAnnouncementsRefresh,
+  onNotice,
+  onError,
+}) => {
   const [section, setSection] = useState<AdminSection>('licenses');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -4064,6 +4113,11 @@ const AdminTab: React.FC<{
   const [clearTarget, setClearTarget] = useState('');
   const [clearDuration, setClearDuration] = useState('');
   const [licenseBusy, setLicenseBusy] = useState(false);
+
+  const [starsEnabledDraft, setStarsEnabledDraft] = useState(true);
+  const [starsPriceDraft, setStarsPriceDraft] = useState('50');
+  const [starsCountDraft, setStarsCountDraft] = useState('5');
+  const [starsBusy, setStarsBusy] = useState(false);
 
   const [rgbDraft, setRgbDraft] = useState<[number, number, number]>(uiSettings.clear_rgb);
   const [rgbSecondaryDraft, setRgbSecondaryDraft] = useState<[number, number, number]>(
@@ -4214,6 +4268,35 @@ const AdminTab: React.FC<{
         announcements: [],
         recipients_count: 24,
         ui_settings: uiSettings,
+        stars_settings: {
+          enabled: true,
+          stars_price: 50,
+          conversions_count: 5,
+          updated_at: Date.now() / 1000,
+        },
+        stars_stats: {
+          payments_count: 2,
+          total_stars: 100,
+          total_conversions: 10,
+        },
+        stars_payments: [
+          {
+            charge_id: 'demo_chg_9918',
+            user_id: 518290441,
+            username: 'session_ops',
+            stars_paid: 50,
+            conversions_granted: 5,
+            created_at: Date.now() / 1000 - 3600,
+          },
+          {
+            charge_id: 'demo_chg_8842',
+            user_id: 941120554,
+            username: null,
+            stars_paid: 50,
+            conversions_granted: 5,
+            created_at: Date.now() / 1000 - 18400,
+          },
+        ],
       });
       return;
     }
@@ -4238,12 +4321,18 @@ const AdminTab: React.FC<{
         setRgbSecondaryDraft(data.ui_settings.clear_rgb_secondary ?? [153, 27, 27]);
         setRgbModeDraft(data.ui_settings.clear_rgb_mode);
       }
+      if (data.stars_settings) {
+        onStarsOfferUpdate?.(data.stars_settings);
+        setStarsEnabledDraft(Boolean(data.stars_settings.enabled));
+        setStarsPriceDraft(String(data.stars_settings.stars_price));
+        setStarsCountDraft(String(data.stars_settings.conversions_count));
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Не удалось загрузить админ-панель.');
     } finally {
       setLoading(false);
     }
-  }, [inTelegram, onError, onUiSettingsUpdate, uiSettings]);
+  }, [inTelegram, onError, onStarsOfferUpdate, onUiSettingsUpdate, uiSettings]);
 
   useEffect(() => {
     void loadOverview();
@@ -4828,6 +4917,64 @@ const AdminTab: React.FC<{
     }
   };
 
+  const handleSaveStarsSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedPrice = Number.parseInt(starsPriceDraft.trim(), 10);
+    const parsedCount = Number.parseInt(starsCountDraft.trim(), 10);
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 1 || parsedPrice > 100000) {
+      onError('Цена в звёздах должна быть целым числом от 1 до 100000.');
+      return;
+    }
+    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 100000) {
+      onError('Количество конвертаций должно быть целым числом от 1 до 100000.');
+      return;
+    }
+
+    if (!inTelegram) {
+      const nextOffer: StarsOffer = {
+        enabled: starsEnabledDraft,
+        stars_price: parsedPrice,
+        conversions_count: parsedCount,
+        updated_at: Date.now() / 1000,
+      };
+      setOverview((prev) => (prev ? { ...prev, stars_settings: nextOffer } : prev));
+      onStarsOfferUpdate?.(nextOffer);
+      hapticNotify('success');
+      onNotice(`Preview: ${parsedCount} конв. за ${parsedPrice} ⭐ (${starsEnabledDraft ? 'включено' : 'выключено'}).`);
+      return;
+    }
+
+    setStarsBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        stars_settings: StarsOffer;
+        stars_stats?: StarsStats;
+      }>('/api/webapp/admin/stars/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: starsEnabledDraft,
+          stars_price: parsedPrice,
+          conversions_count: parsedCount,
+        }),
+      });
+      onStarsOfferUpdate?.(res.stars_settings);
+      setStarsEnabledDraft(Boolean(res.stars_settings.enabled));
+      setStarsPriceDraft(String(res.stars_settings.stars_price));
+      setStarsCountDraft(String(res.stars_settings.conversions_count));
+      hapticNotify('success');
+      onNotice(
+        `Настройки Stars сохранены: ${res.stars_settings.conversions_count} конв. за ${res.stars_settings.stars_price} ⭐.`
+      );
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось сохранить настройки Stars.');
+    } finally {
+      setStarsBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4837,7 +4984,7 @@ const AdminTab: React.FC<{
             Панель владельца
           </h2>
           <p className="text-xs sm:text-sm text-slate-400">
-            Управление лицензиями, квотами, тикетами поддержки и резервными копиями БД
+            Управление лицензиями, оплатой Stars, тикетами поддержки и резервными копиями БД
           </p>
         </div>
 
@@ -4889,10 +5036,11 @@ const AdminTab: React.FC<{
         </div>
       </div>
 
-      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-4 sm:grid-cols-8 gap-1.5">
         {(
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
+            { id: 'stars', label: 'Stars ⭐', icon: Star },
             { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
             { id: 'proxies', label: 'Публ. прокси', icon: Globe },
             { id: 'errors', label: 'Ошибки', icon: Bug },
@@ -6309,6 +6457,182 @@ const AdminTab: React.FC<{
           </div>
         </div>
       ) : null}
+
+      {section === 'stars' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form onSubmit={handleSaveStarsSettings} className="lg:col-span-5 liquid-glass rounded-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-1">
+                <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                  <Star className="h-4 w-4 text-amber-400" />
+                  Оплата за Telegram Stars
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Предложение покупки конвертаций для пользователей без лицензии. Доступно только владельцу.
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-mono shrink-0">
+                OWNER_ID
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                hapticImpact('light');
+                setStarsEnabledDraft((v) => !v);
+              }}
+              className={`w-full rounded-xl p-3.5 flex items-center justify-between gap-3 text-left transition ${
+                starsEnabledDraft ? 'liquid-tile-active' : 'liquid-tile'
+              }`}
+            >
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-white">Приём оплаты в Stars (XTR)</div>
+                <div className="text-[11px] text-slate-400">
+                  {starsEnabledDraft
+                    ? 'Включено: кнопка покупки видна в боте и Mini App'
+                    : 'Выключено: покупка временно скрыта от пользователей'}
+                </div>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold shrink-0 ${
+                  starsEnabledDraft
+                    ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-300'
+                    : 'bg-slate-700/50 border border-white/10 text-slate-400'
+                }`}
+              >
+                {starsEnabledDraft ? 'ВКЛ' : 'ВЫКЛ'}
+              </span>
+            </button>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block space-y-1.5">
+                <span className="text-[11px] font-medium text-slate-300">Цена пакета (в ⭐)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={100000}
+                  inputMode="numeric"
+                  value={starsPriceDraft}
+                  onChange={(e) => setStarsPriceDraft(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white min-h-[44px]"
+                  placeholder="50"
+                />
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-[11px] font-medium text-slate-300">Кол-во конвертаций (шт.)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={100000}
+                  inputMode="numeric"
+                  value={starsCountDraft}
+                  onChange={(e) => setStarsCountDraft(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white min-h-[44px]"
+                  placeholder="5"
+                />
+              </label>
+            </div>
+
+            {(() => {
+              const p = Math.max(1, Number.parseInt(starsPriceDraft || '0', 10) || 0);
+              const c = Math.max(1, Number.parseInt(starsCountDraft || '0', 10) || 0);
+              const perOne = c > 0 ? (p / c).toFixed(1) : '—';
+              return (
+                <div className="liquid-tile rounded-xl p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>Кнопка для пользователя:</span>
+                    <span className="font-mono text-amber-300">≈ {perOne} ⭐ / 1 конв.</span>
+                  </div>
+                  <div className="text-xs font-semibold text-white font-mono">
+                    ⭐ Купить {c} конв. за {p} ⭐
+                  </div>
+                </div>
+              );
+            })()}
+
+            <button
+              type="submit"
+              disabled={starsBusy}
+              className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 min-h-[44px]"
+            >
+              {starsBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+              Сохранить настройки Stars
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 space-y-4">
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="liquid-glass rounded-2xl p-3.5">
+                <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Оплат</div>
+                <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
+                  {overview?.stars_stats?.payments_count ?? 0}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">Успешных</div>
+              </div>
+              <div className="liquid-glass rounded-2xl p-3.5">
+                <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Собрано</div>
+                <div className="font-display text-xl font-semibold text-amber-300 mt-1 tabular-nums">
+                  {overview?.stars_stats?.total_stars ?? 0} ⭐
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">Telegram Stars</div>
+              </div>
+              <div className="liquid-glass rounded-2xl p-3.5">
+                <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Выдано</div>
+                <div className="font-display text-xl font-semibold text-emerald-300 mt-1 tabular-nums">
+                  {overview?.stars_stats?.total_conversions ?? 0}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">Конвертаций</div>
+              </div>
+            </div>
+
+            <div className="liquid-glass rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-base font-semibold text-white">История оплат Stars</h3>
+                <span className="text-[11px] font-mono text-slate-400">
+                  Последние {overview?.stars_payments?.length ?? 0}
+                </span>
+              </div>
+
+              {!overview?.stars_payments?.length ? (
+                <div className="liquid-tile rounded-xl p-4 text-xs text-slate-400 text-center">
+                  Покупок за Telegram Stars пока не было.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                  {overview.stars_payments.map((pay) => (
+                    <div
+                      key={pay.charge_id}
+                      className="liquid-tile rounded-xl p-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-semibold text-white truncate">
+                          {pay.username ? `@${pay.username}` : `ID ${pay.user_id}`}
+                          <span className="ml-2 text-[11px] font-mono text-slate-400">
+                            #{pay.user_id}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate">
+                          {formatDateTimeRu(pay.created_at)} · {pay.charge_id.slice(0, 14)}
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0 space-y-0.5">
+                        <div className="text-xs font-mono font-semibold text-amber-300 tabular-nums">
+                          {pay.stars_paid} ⭐
+                        </div>
+                        <div className="text-[11px] font-mono text-emerald-300 tabular-nums">
+                          +{pay.conversions_granted} конв.
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 };
@@ -6367,6 +6691,13 @@ const DEFAULT_USER_AUTOSETTINGS: UserAutosettings = {
   selected_set_password_id: null,
   selected_disable_password_id: null,
   saved_2fa_passwords: [],
+  updated_at: null,
+};
+
+const DEFAULT_STARS_OFFER: StarsOffer = {
+  enabled: true,
+  stars_price: 50,
+  conversions_count: 5,
   updated_at: null,
 };
 
@@ -6492,6 +6823,7 @@ const PREVIEW_INITIAL_BOOTSTRAP: BootstrapResponse = {
   announcements: [],
   admin_contact: '@admin',
   open_ticket_id: null,
+  stars_offer: DEFAULT_STARS_OFFER,
 };
 
 export function App() {
@@ -6500,6 +6832,8 @@ export function App() {
     isInsideTelegram() ? null : PREVIEW_INITIAL_BOOTSTRAP
   );
   const [loading, setLoading] = useState(false);
+  const [starsBusy, setStarsBusy] = useState(false);
+  const [previewLocked, setPreviewLocked] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
   const [dismissedAnnouncements, setDismissedAnnouncements] = useState<Record<string, number>>(() =>
     readDismissedAnnouncements()
@@ -6566,9 +6900,12 @@ export function App() {
     tgUnsafeUser?.first_name ||
     (userId ? `ID ${userId}` : 'Session & Converter');
 
-  const isAllowed = !inTelegram || !bootstrap || access.status === 'owner' || access.status === 'active';
+  const isAllowed = inTelegram
+    ? !bootstrap || access.status === 'owner' || access.status === 'active'
+    : !previewLocked;
   const isOwner = Boolean(access.is_owner);
   const isCrimsonMenu = true;
+  const starsOffer = bootstrap?.stars_offer ?? DEFAULT_STARS_OFFER;
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -6596,6 +6933,80 @@ export function App() {
   const handleAutosettingsUpdate = useCallback((nextAutosettings: UserAutosettings) => {
     setBootstrap((prev) => (prev ? { ...prev, autosettings: nextAutosettings } : prev));
   }, []);
+
+  const handleStarsOfferUpdate = useCallback((nextOffer: StarsOffer) => {
+    setBootstrap((prev) => (prev ? { ...prev, stars_offer: nextOffer } : prev));
+  }, []);
+
+  const handleBuyStars = useCallback(async () => {
+    if (!starsOffer.enabled) {
+      showError('Покупка конвертаций за Telegram Stars временно отключена.');
+      return;
+    }
+
+    if (!inTelegram) {
+      hapticNotify('success');
+      showNotice(
+        `Preview: откроется счёт Telegram Stars на ${starsOffer.stars_price} ⭐ за +${starsOffer.conversions_count} конв.`
+      );
+      return;
+    }
+
+    setStarsBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        invoice_url: string;
+        stars_offer?: StarsOffer;
+      }>('/api/webapp/stars/create-invoice', {
+        method: 'POST',
+      });
+      if (res.stars_offer) {
+        handleStarsOfferUpdate(res.stars_offer);
+      }
+      const tg = getTelegramWebApp();
+      if (tg?.openInvoice) {
+        tg.openInvoice(res.invoice_url, async (status) => {
+          if (status === 'paid') {
+            hapticNotify('success');
+            showNotice('Оплата Stars прошла успешно! Обновляем доступ...');
+            for (const delayMs of [400, 1200, 2200]) {
+              await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+              try {
+                const fresh = await apiFetch<BootstrapResponse>('/api/webapp/bootstrap');
+                setBootstrap(fresh);
+                if (fresh.access.status === 'active' || fresh.access.status === 'owner') {
+                  showNotice(
+                    `Начислено +${res.stars_offer?.conversions_count ?? starsOffer.conversions_count} конв.! Доступ активирован.`
+                  );
+                  return;
+                }
+              } catch {
+                // Retry polling
+              }
+            }
+            await loadBootstrap();
+          } else if (status === 'cancelled') {
+            showNotice('Оплата Stars отменена.');
+          } else if (status === 'failed') {
+            hapticNotify('error');
+            showError('Не удалось провести оплату Stars. Попробуйте ещё раз.');
+          } else if (status === 'pending') {
+            showNotice('Платёж обрабатывается Telegram. Нажмите «Обновить» через пару секунд.');
+          }
+        });
+      } else if (tg?.openTelegramLink) {
+        tg.openTelegramLink(res.invoice_url);
+      } else {
+        window.location.href = res.invoice_url;
+      }
+    } catch (err) {
+      hapticNotify('error');
+      showError(err instanceof Error ? err.message : 'Не удалось открыть оплату Telegram Stars.');
+    } finally {
+      setStarsBusy(false);
+    }
+  }, [handleStarsOfferUpdate, inTelegram, loadBootstrap, showError, showNotice, starsOffer]);
 
   const handleDismissAnnouncement = useCallback((ann: AnnouncementItem) => {
     hapticImpact('light');
@@ -6939,6 +7350,14 @@ export function App() {
                   >
                     Демо очистки
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setPreviewLocked((v) => !v)}
+                    className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs whitespace-nowrap min-h-[34px]"
+                  >
+                    {previewLocked ? 'Вернуть доступ' : 'Экран без лицензии'}
+                  </button>
                 </div>
               </div>
             ) : null}
@@ -7056,6 +7475,51 @@ export function App() {
                   ) : null}
                 </div>
 
+                {starsOffer.enabled ? (
+                  <div className="liquid-glass rounded-2xl p-5 space-y-4 border border-amber-500/25">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                          <Star className="h-4 w-4 text-amber-400" />
+                          Купить конвертации за Telegram Stars
+                        </h3>
+                        <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                          Мгновенное пополнение квоты без ограничения по сроку. После оплаты доступ откроется автоматически.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="liquid-tile rounded-xl p-3">
+                        <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Пакет</div>
+                        <div className="font-display text-lg font-semibold text-emerald-300 mt-0.5 tabular-nums">
+                          +{starsOffer.conversions_count} конв.
+                        </div>
+                      </div>
+                      <div className="liquid-tile rounded-xl p-3">
+                        <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Стоимость</div>
+                        <div className="font-display text-lg font-semibold text-amber-300 mt-0.5 tabular-nums">
+                          {starsOffer.stars_price} ⭐
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleBuyStars}
+                      disabled={starsBusy}
+                      className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[46px]"
+                    >
+                      {starsBusy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Star className="h-4 w-4 text-amber-300" />
+                      )}
+                      Купить {starsOffer.conversions_count} конв. за {starsOffer.stars_price} ⭐
+                    </button>
+                  </div>
+                ) : null}
+
                 <SettingsSupportTab
                   proxy={proxy}
                   allowProxySection={false}
@@ -7107,6 +7571,7 @@ export function App() {
                   <AdminTab
                     uiSettings={uiSettings}
                     onUiSettingsUpdate={handleUiSettingsUpdate}
+                    onStarsOfferUpdate={handleStarsOfferUpdate}
                     onAnnouncementsRefresh={loadBootstrap}
                     onNotice={showNotice}
                     onError={showError}

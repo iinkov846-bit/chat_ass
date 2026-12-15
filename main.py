@@ -37,8 +37,10 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    LabeledPrice,
     MenuButtonWebApp,
     Message,
+    PreCheckoutQuery,
     WebAppInfo,
 )
 
@@ -141,6 +143,8 @@ ANNOUNCEMENTS_FILE = os.path.join(DATA_DIR, "announcements.json")
 KNOWN_USERS_FILE = os.path.join(DATA_DIR, "known_users.json")
 ERROR_REPORTS_FILE = os.path.join(DATA_DIR, "error_reports.json")
 USER_AUTOSETTINGS_FILE = os.path.join(DATA_DIR, "user_autosettings.json")
+STARS_SETTINGS_FILE = os.path.join(DATA_DIR, "stars_settings.json")
+STARS_PAYMENTS_FILE = os.path.join(DATA_DIR, "stars_payments.json")
 ADMIN_PUB_PROXIES_PER_PAGE = 10
 USER_PUB_PROXIES_PER_PAGE = 8
 ADMIN_ANNOUNCEMENTS_PER_PAGE = 6
@@ -234,6 +238,14 @@ ui_settings_db: Dict[str, Any] = {
     "clear_rgb_mode": "gradient",
     "updated_at": 0.0,
 }
+DEFAULT_STARS_SETTINGS: Dict[str, Any] = {
+    "enabled": True,
+    "stars_price": 50,
+    "conversions_count": 5,
+    "updated_at": 0.0,
+}
+stars_settings_db: Dict[str, Any] = dict(DEFAULT_STARS_SETTINGS)
+stars_payments_db: List[Dict[str, Any]] = []
 
 # Временное хранилище активных клиентов Telethon:
 active_sessions: Dict[int, Dict[str, Any]] = {}
@@ -347,6 +359,8 @@ class AdminStates(StatesGroup):
     waiting_lic_del_target = State()
     waiting_for_public_proxy = State()
     waiting_for_announcement = State()
+    waiting_stars_price = State()
+    waiting_stars_conversions = State()
 
 
 class SupportStates(StatesGroup):
@@ -539,6 +553,172 @@ def load_ui_settings_db() -> None:
     except Exception as e:
         logger.error(f"Ошибка загрузки {SETTINGS_FILE}: {e}")
         ui_settings_db = normalize_ui_settings(DEFAULT_UI_SETTINGS)
+
+
+def format_conversions_word(count: int) -> str:
+    n = abs(int(count)) % 100
+    n1 = n % 10
+    if 11 <= n <= 19:
+        return "конвертаций"
+    if n1 == 1:
+        return "конвертацию"
+    if 2 <= n1 <= 4:
+        return "конвертации"
+    return "конвертаций"
+
+
+def normalize_stars_settings(raw: Any) -> Dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    enabled = bool(data.get("enabled", True))
+    try:
+        stars_price = int(data.get("stars_price") or DEFAULT_STARS_SETTINGS["stars_price"])
+    except (TypeError, ValueError):
+        stars_price = int(DEFAULT_STARS_SETTINGS["stars_price"])
+    stars_price = max(1, min(100000, stars_price))
+
+    try:
+        conversions_count = int(data.get("conversions_count") or DEFAULT_STARS_SETTINGS["conversions_count"])
+    except (TypeError, ValueError):
+        conversions_count = int(DEFAULT_STARS_SETTINGS["conversions_count"])
+    conversions_count = max(1, min(100000, conversions_count))
+
+    try:
+        updated_at = float(data.get("updated_at") or 0.0)
+    except (TypeError, ValueError):
+        updated_at = 0.0
+
+    return {
+        "enabled": enabled,
+        "stars_price": stars_price,
+        "conversions_count": conversions_count,
+        "updated_at": updated_at,
+    }
+
+
+def save_stars_settings_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{STARS_SETTINGS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(stars_settings_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, STARS_SETTINGS_FILE)
+
+
+def load_stars_settings_db() -> None:
+    global stars_settings_db
+    if not os.path.exists(STARS_SETTINGS_FILE):
+        stars_settings_db = normalize_stars_settings(DEFAULT_STARS_SETTINGS)
+        return
+    try:
+        with open(STARS_SETTINGS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        stars_settings_db = normalize_stars_settings(raw)
+        logger.info(
+            "Загружены настройки Stars-оплаты: "
+            f"enabled={stars_settings_db['enabled']}, "
+            f"price={stars_settings_db['stars_price']} XTR, "
+            f"conversions={stars_settings_db['conversions_count']}"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {STARS_SETTINGS_FILE}: {e}")
+        stars_settings_db = normalize_stars_settings(DEFAULT_STARS_SETTINGS)
+
+
+def save_stars_payments_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{STARS_PAYMENTS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(stars_payments_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, STARS_PAYMENTS_FILE)
+
+
+def load_stars_payments_db() -> None:
+    global stars_payments_db
+    if not os.path.exists(STARS_PAYMENTS_FILE):
+        stars_payments_db = []
+        return
+    try:
+        with open(STARS_PAYMENTS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, list):
+            cleaned: List[Dict[str, Any]] = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                charge_id = str(item.get("charge_id") or "").strip()
+                if not charge_id:
+                    continue
+                try:
+                    uid = int(item.get("user_id") or 0)
+                except (TypeError, ValueError):
+                    uid = 0
+                if uid <= 0:
+                    continue
+                cleaned.append(
+                    {
+                        "charge_id": charge_id,
+                        "user_id": uid,
+                        "username": str(item.get("username") or "").lstrip("@") or None,
+                        "stars_paid": max(1, int(item.get("stars_paid") or 1)),
+                        "conversions_granted": max(1, int(item.get("conversions_granted") or 1)),
+                        "payload": str(item.get("payload") or ""),
+                        "created_at": float(item.get("created_at") or time.time()),
+                    }
+                )
+            stars_payments_db = cleaned[-2000:]
+        else:
+            stars_payments_db = []
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {STARS_PAYMENTS_FILE}: {e}")
+        stars_payments_db = []
+
+
+def has_stars_payment_charge(charge_id: str) -> bool:
+    cid = str(charge_id or "").strip()
+    if not cid:
+        return False
+    return any(str(p.get("charge_id") or "") == cid for p in stars_payments_db)
+
+
+def record_stars_payment(
+    charge_id: str,
+    user_id: int,
+    username: Optional[str],
+    stars_paid: int,
+    conversions_granted: int,
+    payload: str,
+) -> Dict[str, Any]:
+    entry = {
+        "charge_id": str(charge_id).strip(),
+        "user_id": int(user_id),
+        "username": str(username).lstrip("@") if username else None,
+        "stars_paid": max(1, int(stars_paid)),
+        "conversions_granted": max(1, int(conversions_granted)),
+        "payload": str(payload or ""),
+        "created_at": time.time(),
+    }
+    stars_payments_db.append(entry)
+    if len(stars_payments_db) > 2000:
+        stars_payments_db[:] = stars_payments_db[-2000:]
+    save_stars_payments_db()
+    return entry
+
+
+def serialize_stars_offer() -> Dict[str, Any]:
+    cfg = normalize_stars_settings(stars_settings_db)
+    return {
+        "enabled": cfg["enabled"],
+        "stars_price": cfg["stars_price"],
+        "conversions_count": cfg["conversions_count"],
+        "updated_at": cfg["updated_at"],
+    }
+
+
+def get_stars_stats() -> Dict[str, Any]:
+    return {
+        "payments_count": len(stars_payments_db),
+        "total_stars": sum(int(p.get("stars_paid") or 0) for p in stars_payments_db),
+        "total_conversions": sum(int(p.get("conversions_granted") or 0) for p in stars_payments_db),
+    }
 
 
 def clamp_telegram_html_lines(lines: List[str], max_len: int = 3800) -> str:
@@ -1398,14 +1578,30 @@ def build_no_access_text(user_id: int) -> str:
     )
 
 
+def append_stars_offer_hint(text: str) -> str:
+    offer = serialize_stars_offer()
+    if not offer["enabled"]:
+        return text
+    cnt = offer["conversions_count"]
+    price = offer["stars_price"]
+    word = format_conversions_word(cnt)
+    return (
+        f"{text}\n\n"
+        f"⭐ <b>Быстрая покупка за Telegram Stars:</b>\n"
+        f"Вы можете прямо сейчас купить <b>{cnt}</b> {word} за <b>{price} ⭐</b> — нажмите кнопку ниже."
+    )
+
+
 def build_denial_text(user_id: int, status: str, record: Optional[Dict[str, Any]]) -> str:
     if status == "quota_expired" and record is not None:
-        return build_quota_expired_text(user_id, record)
-    if status == "quota_exhausted":
-        return build_quota_exhausted_text(user_id)
-    if status == "expired" and record is not None:
-        return build_expired_text(user_id, record)
-    return build_no_access_text(user_id)
+        base = build_quota_expired_text(user_id, record)
+    elif status == "quota_exhausted":
+        base = build_quota_exhausted_text(user_id)
+    elif status == "expired" and record is not None:
+        base = build_expired_text(user_id, record)
+    else:
+        base = build_no_access_text(user_id)
+    return append_stars_offer_hint(base)
 
 
 def mark_denial_notified(status: str, record: Optional[Dict[str, Any]]) -> None:
@@ -1559,6 +1755,9 @@ def create_database_zip() -> Tuple[str, int, int, int]:
         if user_autosettings_db:
             zf.writestr("user_autosettings.json", json.dumps(user_autosettings_db, ensure_ascii=False, indent=2))
         zf.writestr("settings.json", json.dumps(ui_settings_db, ensure_ascii=False, indent=2))
+        zf.writestr("stars_settings.json", json.dumps(stars_settings_db, ensure_ascii=False, indent=2))
+        if stars_payments_db:
+            zf.writestr("stars_payments.json", json.dumps(stars_payments_db, ensure_ascii=False, indent=2))
 
     return zip_path, len(records), active_count, expired_count
 
@@ -1566,10 +1765,10 @@ def create_database_zip() -> Tuple[str, int, int, int]:
 def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     """
     Извлекает licenses.json (и при наличии tickets.json, proxies.json, public_proxies.json,
-    announcements.json, known_users.json, error_reports.json, user_autosettings.json, settings.json)
-    из загруженного .zip архива и заменяет локальную базу данных.
+    announcements.json, known_users.json, error_reports.json, user_autosettings.json, settings.json,
+    stars_settings.json, stars_payments.json) из загруженного .zip архива и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db, user_autosettings_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db, user_autosettings_db, stars_settings_db, stars_payments_db
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
@@ -1581,6 +1780,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         error_reports_member: Optional[str] = None
         user_autosettings_member: Optional[str] = None
         settings_member: Optional[str] = None
+        stars_settings_member: Optional[str] = None
+        stars_payments_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -1606,6 +1807,10 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 user_autosettings_member = info.filename
             elif base_name == "settings.json" and settings_member is None:
                 settings_member = info.filename
+            elif base_name == "stars_settings.json" and stars_settings_member is None:
+                stars_settings_member = info.filename
+            elif base_name == "stars_payments.json" and stars_payments_member is None:
+                stars_payments_member = info.filename
 
         if not json_member:
             raise ValueError("Внутри .zip архива не найден файл licenses.json.")
@@ -1638,6 +1843,12 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         settings_raw: Optional[bytes] = None
         if settings_member and zf.getinfo(settings_member).file_size <= 1 * 1024 * 1024:
             settings_raw = zf.read(settings_member)
+        stars_settings_raw: Optional[bytes] = None
+        if stars_settings_member and zf.getinfo(stars_settings_member).file_size <= 1 * 1024 * 1024:
+            stars_settings_raw = zf.read(stars_settings_member)
+        stars_payments_raw: Optional[bytes] = None
+        if stars_payments_member and zf.getinfo(stars_payments_member).file_size <= 10 * 1024 * 1024:
+            stars_payments_raw = zf.read(stars_payments_member)
 
     parsed_json = json.loads(raw_bytes.decode("utf-8"))
     restored = parse_and_validate_db_data(parsed_json)
@@ -1755,6 +1966,24 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
             save_ui_settings_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить settings.json из архива: {e}")
+
+    if stars_settings_raw is not None:
+        try:
+            parsed_stars_settings = json.loads(stars_settings_raw.decode("utf-8"))
+            stars_settings_db = normalize_stars_settings(parsed_stars_settings)
+            save_stars_settings_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить stars_settings.json из архива: {e}")
+
+    if stars_payments_raw is not None:
+        try:
+            parsed_stars_payments = json.loads(stars_payments_raw.decode("utf-8"))
+            if isinstance(parsed_stars_payments, list):
+                with open(STARS_PAYMENTS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(parsed_stars_payments, f, ensure_ascii=False, indent=2)
+                load_stars_payments_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить stars_payments.json из архива: {e}")
 
     now = time.time()
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
@@ -2116,11 +2345,19 @@ def get_admin_panel_keyboard() -> InlineKeyboardMarkup:
     open_cnt = sum(1 for t in tickets_db.get("tickets", []) if t.get("status") == "open")
     pub_cnt = len(public_proxies_db)
     ann_cnt = sum(1 for a in announcements_db if a.get("active", True))
+    offer = serialize_stars_offer()
+    stars_state = "⭐" if offer["enabled"] else "⏸"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text=f"🎫 Тикеты поддержки ({open_cnt})", callback_data="admin_tickets_open"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{stars_state} Оплата Stars ({offer['stars_price']}⭐ → {offer['conversions_count']} шт.)",
+                    callback_data="admin_stars",
                 )
             ],
             [
@@ -2227,13 +2464,78 @@ def get_admin_back_keyboard(back_cb: str = "admin_panel", back_text: str = "🛠
 
 
 def get_support_only_keyboard() -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    offer = serialize_stars_offer()
+    if offer["enabled"]:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"⭐ Купить {offer['conversions_count']} конв. за {offer['stars_price']} ⭐",
+                    callback_data="buy_stars_conversions",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="💬 Поддержка", callback_data="open_support"
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_stars_text() -> str:
+    offer = serialize_stars_offer()
+    stats = get_stars_stats()
+    status_str = "🟢 Включена" if offer["enabled"] else "🔴 Выключена"
+    word = format_conversions_word(offer["conversions_count"])
+    return (
+        "⭐ <b>Настройка оплаты за Telegram Stars</b>\n\n"
+        f"• Статус покупки: <b>{status_str}</b>\n"
+        f"• Цена: <b>{offer['stars_price']} ⭐</b>\n"
+        f"• Выдаётся за оплату: <b>{offer['conversions_count']}</b> {word} (бессрочно)\n\n"
+        f"📊 <b>Статистика оплат:</b>\n"
+        f"• Успешных покупок: <b>{stats['payments_count']}</b>\n"
+        f"• Получено Stars: <b>{stats['total_stars']} ⭐</b>\n"
+        f"• Выдано конвертаций: <b>{stats['total_conversions']} шт.</b>\n\n"
+        "ℹ️ <i>Пользователи без активной лицензии видят кнопку покупки Stars на экране доступа и через команду /buy.</i>"
+    )
+
+
+def get_admin_stars_keyboard() -> InlineKeyboardMarkup:
+    offer = serialize_stars_offer()
+    toggle_text = "⏸ Выключить оплату Stars" if offer["enabled"] else "▶️ Включить оплату Stars"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="💬 Поддержка", callback_data="open_support"
+                    text=f"💰 Изменить цену ({offer['stars_price']} ⭐)",
+                    callback_data="admin_stars_set_price",
                 )
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🎟 Изменить кол-во ({offer['conversions_count']} шт.)",
+                    callback_data="admin_stars_set_count",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=toggle_text,
+                    callback_data="admin_stars_toggle",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"📜 История оплат ({len(stars_payments_db)})",
+                    callback_data="admin_stars_history",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="🛠 В админ-панель", callback_data="admin_panel"),
+                InlineKeyboardButton(text="🏠 В меню", callback_data="cancel_action"),
+            ],
         ]
     )
 
@@ -5257,10 +5559,14 @@ def build_admin_panel_text() -> str:
     active_ann = sum(1 for a in announcements_db if a.get("active", True))
     total_ann = len(announcements_db)
     recipients_cnt = len(get_broadcast_recipient_ids())
+    offer = serialize_stars_offer()
+    stars_stats = get_stars_stats()
+    stars_status = "вкл." if offer["enabled"] else "выкл."
     return (
         "🛠 <b>Панель администратора</b>\n\n"
         f"👥 Лицензий: <b>{total_lic}</b> (активных: <b>{active_lic}</b>) · В базе бота: <b>{recipients_cnt}</b>\n"
         f"📊 Всего конвертаций: <b>{total_conv}</b>\n"
+        f"⭐ Оплата Stars: <b>{stars_status}</b> ({offer['stars_price']} ⭐ → {offer['conversions_count']} шт. | оплат: {stars_stats['payments_count']}, собрано: {stars_stats['total_stars']} ⭐)\n"
         f"🌐 Публичные прокси: <b>{active_pub}</b>/{total_pub} активных\n"
         f"📢 Объявления: <b>{active_ann}</b>/{total_ann} активных\n"
         f"🎫 Тикеты: <b>{open_t}</b> открытых / <b>{closed_t}</b> закрытых\n\n"
@@ -5483,6 +5789,156 @@ async def process_admin_panel(callback: CallbackQuery, state: FSMContext):
             await callback.message.edit_text(text, reply_markup=kb)
         except Exception:
             await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_stars", StateFilter("*"))
+async def process_admin_stars(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    text = build_admin_stars_text()
+    kb = get_admin_stars_keyboard()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_stars_toggle", StateFilter("*"))
+async def process_admin_stars_toggle(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    stars_settings_db["enabled"] = not bool(stars_settings_db.get("enabled", True))
+    stars_settings_db["updated_at"] = time.time()
+    save_stars_settings_db()
+    text = build_admin_stars_text()
+    kb = get_admin_stars_keyboard()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer(
+        "Оплата Stars включена" if stars_settings_db["enabled"] else "Оплата Stars выключена"
+    )
+
+
+@router.callback_query(F.data == "admin_stars_set_price", StateFilter("*"))
+async def process_admin_stars_set_price(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_stars_price)
+    offer = serialize_stars_offer()
+    kb = get_admin_back_keyboard("admin_stars", "❌ Отмена")
+    text = (
+        f"💰 <b>Цена пакета в Telegram Stars</b>\n\n"
+        f"Текущая цена: <b>{offer['stars_price']} ⭐</b>\n\n"
+        "Введите новое целое число звёзд (например: <code>50</code>):"
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_stars_price)
+async def process_admin_stars_price_input(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) < 1 or int(raw) > 100000:
+        await message.answer(
+            "⚠️ Введите корректное целое число звёзд от <code>1</code> до <code>100000</code>:",
+            reply_markup=get_admin_back_keyboard("admin_stars", "❌ Отмена"),
+        )
+        return
+    stars_settings_db["stars_price"] = int(raw)
+    stars_settings_db["updated_at"] = time.time()
+    save_stars_settings_db()
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(
+        f"✅ Новая цена установлена: <b>{stars_settings_db['stars_price']} ⭐</b>\n\n"
+        + build_admin_stars_text(),
+        reply_markup=get_admin_stars_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "admin_stars_set_count", StateFilter("*"))
+async def process_admin_stars_set_count(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.set_state(AdminStates.waiting_stars_conversions)
+    offer = serialize_stars_offer()
+    kb = get_admin_back_keyboard("admin_stars", "❌ Отмена")
+    text = (
+        f"🎟 <b>Количество конвертаций за покупку</b>\n\n"
+        f"Сейчас за <b>{offer['stars_price']} ⭐</b> выдаётся: <b>{offer['conversions_count']}</b> шт.\n\n"
+        "Введите новое количество конвертаций (целое число, например: <code>10</code>):"
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_stars_conversions)
+async def process_admin_stars_count_input(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != OWNER_ID:
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) < 1 or int(raw) > 100000:
+        await message.answer(
+            "⚠️ Введите корректное целое число конвертаций от <code>1</code> до <code>100000</code>:",
+            reply_markup=get_admin_back_keyboard("admin_stars", "❌ Отмена"),
+        )
+        return
+    stars_settings_db["conversions_count"] = int(raw)
+    stars_settings_db["updated_at"] = time.time()
+    save_stars_settings_db()
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(
+        f"✅ Новое количество конвертаций за покупку: <b>{stars_settings_db['conversions_count']} шт.</b>\n\n"
+        + build_admin_stars_text(),
+        reply_markup=get_admin_stars_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "admin_stars_history", StateFilter("*"))
+async def process_admin_stars_history(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or callback.from_user.id != OWNER_ID or not callback.message:
+        return
+    await state.clear()
+    await enter_menu_mode(state)
+    recent = list(reversed(stars_payments_db[-15:]))
+    if not recent:
+        text = "📜 <b>История оплат Telegram Stars</b>\n\nПока не было ни одной оплаты."
+    else:
+        lines = ["📜 <b>Последние оплаты Telegram Stars</b>\n"]
+        for i, p in enumerate(recent, start=1):
+            uid = p.get("user_id")
+            uname = f"@{html.escape(str(p['username']))}" if p.get("username") else "-"
+            dt_str = format_timestamp(float(p.get("created_at") or 0))
+            lines.append(
+                f"{i}. <code>{uid}</code> ({uname}) — <b>{p.get('stars_paid')} ⭐</b> "
+                f"→ +<b>{p.get('conversions_granted')}</b> конв. ({dt_str})"
+            )
+        text = clamp_telegram_html_lines(lines)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад к Stars", callback_data="admin_stars")],
+            [InlineKeyboardButton(text="🛠 В админ-панель", callback_data="admin_panel")],
+        ]
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(text, reply_markup=kb)
     await callback.answer()
 
 
@@ -6844,6 +7300,153 @@ async def cmd_start(message: Message, state: FSMContext):
         "Выберите нужный раздел:" + access_hint,
         reply_markup=get_format_keyboard(user_id),
     )
+
+
+async def send_stars_conversions_invoice(target_message: Message, user_id: int) -> None:
+    offer = serialize_stars_offer()
+    if not offer["enabled"]:
+        await target_message.answer(
+            "⏸ Покупка конвертаций за Telegram Stars временно отключена администратором.\n"
+            f"Обратитесь к {html.escape(ADMIN_CONTACT)} или в поддержку.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="💬 Поддержка", callback_data="open_support")]]
+            ),
+        )
+        return
+
+    price = int(offer["stars_price"])
+    count = int(offer["conversions_count"])
+    word = format_conversions_word(count)
+    payload = f"stars_conv:{user_id}:{price}:{count}:{secrets.token_hex(4)}"
+
+    await target_message.answer_invoice(
+        title=f"Пакет {count} конв.",
+        description=f"Пополнение лимита бота: +{count} {word} без ограничения по сроку.",
+        payload=payload,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{count} {word}", amount=price)],
+    )
+
+
+@router.message(Command("buy"), StateFilter("*"))
+async def cmd_buy_stars(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    track_known_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+    await send_stars_conversions_invoice(message, message.from_user.id)
+
+
+@router.callback_query(F.data == "buy_stars_conversions", StateFilter("*"))
+async def process_buy_stars_conversions(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    track_known_user(callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
+    await callback.answer()
+    await send_stars_conversions_invoice(callback.message, callback.from_user.id)
+
+
+@router.pre_checkout_query()
+async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    payload = str(pre_checkout_query.invoice_payload or "")
+    parts = payload.split(":")
+    valid = (
+        pre_checkout_query.currency == "XTR"
+        and len(parts) == 5
+        and parts[0] == "stars_conv"
+        and parts[1].isdigit()
+        and parts[2].isdigit()
+        and parts[3].isdigit()
+        and int(parts[2]) == int(pre_checkout_query.total_amount)
+        and int(parts[2]) >= 1
+        and int(parts[3]) >= 1
+    )
+    if not valid:
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Счёт устарел или недействителен. Запросите новый счёт на оплату.",
+        )
+        return
+    await pre_checkout_query.answer(ok=True)
+
+
+@router.message(F.successful_payment, StateFilter("*"))
+async def process_stars_successful_payment(message: Message, state: FSMContext):
+    if not message.from_user or not message.successful_payment:
+        return
+    sp = message.successful_payment
+    if sp.currency != "XTR":
+        return
+
+    payload = str(sp.invoice_payload or "")
+    parts = payload.split(":")
+    if len(parts) != 5 or parts[0] != "stars_conv" or not parts[3].isdigit():
+        return
+
+    user_id = message.from_user.id
+    username = message.from_user.username
+    track_known_user(user_id, username, message.from_user.full_name)
+
+    charge_id = str(sp.telegram_payment_charge_id or "").strip()
+    if charge_id and has_stars_payment_charge(charge_id):
+        await enter_menu_mode(state)
+        await message.answer(
+            "✅ Этот платёж уже был зачислен на ваш аккаунт.\n\nВыберите нужный раздел:",
+            reply_markup=get_format_keyboard(user_id),
+        )
+        return
+
+    count = max(1, int(parts[3]))
+    stars_paid = max(1, int(sp.total_amount))
+
+    ok, grant_msg = grant_quota_to_target(user_id, username, count, None)
+    if not ok:
+        logger.error(f"Не удалось начислить Stars-конвертации пользователю {user_id}: {grant_msg}")
+        await message.answer(
+            "⚠️ Оплата получена, но возникла ошибка при начислении. "
+            f"Обратитесь в поддержку и передайте ID транзакции: <code>{html.escape(charge_id)}</code>",
+            reply_markup=get_support_only_keyboard(),
+        )
+        return
+
+    record_stars_payment(
+        charge_id=charge_id or f"nocharge_{user_id}_{int(time.time())}",
+        user_id=user_id,
+        username=username,
+        stars_paid=stars_paid,
+        conversions_granted=count,
+        payload=payload,
+    )
+
+    rec = find_license_record(user_id=user_id, username=username)
+    total_q = int((rec or {}).get("quota_remaining") or count)
+    word = format_conversions_word(count)
+
+    await state.clear()
+    await enter_menu_mode(state)
+    await message.answer(
+        f"✅ <b>Оплата {stars_paid} ⭐ прошла успешно!</b>\n\n"
+        f"Вам начислено: +<b>{count}</b> {word}.\n"
+        f"🎟 Доступно сейчас: <b>{total_q} шт.</b> (бессрочно)\n\n"
+        "Теперь вы можете пользоваться всеми функциями бота:",
+        reply_markup=get_format_keyboard(user_id),
+    )
+
+    if user_id != OWNER_ID:
+        uname_str = f"@{html.escape(username)}" if username else "без username"
+        try:
+            await message.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(
+                    "⭐ <b>Новая оплата Telegram Stars!</b>\n\n"
+                    f"👤 Пользователь: <code>{user_id}</code> ({uname_str})\n"
+                    f"💰 Оплачено: <b>{stars_paid} ⭐</b>\n"
+                    f"🎟 Начислено конвертаций: +<b>{count}</b> шт.\n"
+                    f"🧾 Charge ID: <code>{html.escape(charge_id)}</code>"
+                ),
+            )
+        except Exception as e:
+            logger.warning(f"Не удалось уведомить владельца о Stars-оплате: {e}")
 
 
 @router.callback_query(
@@ -10475,6 +11078,7 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
     clear_expires_at = clear_rec.get("clear_expires_at") if (clear_rec and clear_active) else None
 
     denial_msg = ""
+    offer = serialize_stars_offer()
     if status not in ("owner", "active"):
         if status == "expired":
             denial_msg = f"Срок действия вашей лицензии истёк. Обратитесь к администратору ({ADMIN_CONTACT})."
@@ -10484,6 +11088,11 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
             denial_msg = f"Ваши конвертации закончились (0 шт.). Обратитесь к {ADMIN_CONTACT} для продления."
         else:
             denial_msg = f"У вас нет активного доступа. Отправьте ваш Telegram ID ({user_id}) администратору ({ADMIN_CONTACT})."
+        if offer["enabled"]:
+            denial_msg += (
+                f" Или купите {offer['conversions_count']} {format_conversions_word(offer['conversions_count'])} "
+                f"за {offer['stars_price']} ⭐."
+            )
 
     return {
         "status": status,
@@ -11700,6 +12309,43 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "announcements": serialize_active_announcements(),
                 "admin_contact": ADMIN_CONTACT,
                 "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
+                "stars_offer": serialize_stars_offer(),
+            }
+        )
+
+    async def handle_stars_create_invoice(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        offer = serialize_stars_offer()
+        if not offer["enabled"]:
+            return web.json_response(
+                {"error": "Покупка конвертаций за Telegram Stars временно отключена."},
+                status=400,
+            )
+        price = int(offer["stars_price"])
+        count = int(offer["conversions_count"])
+        word = format_conversions_word(count)
+        payload = f"stars_conv:{uid}:{price}:{count}:{secrets.token_hex(4)}"
+        try:
+            invoice_url = await bot.create_invoice_link(
+                title=f"Пакет {count} конв.",
+                description=f"Пополнение лимита бота: +{count} {word} без ограничения по сроку.",
+                payload=payload,
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=f"{count} {word}", amount=price)],
+            )
+        except Exception as e:
+            logger.error(f"Ошибка создания Stars-инвойса для {uid}: {e}")
+            return web.json_response(
+                {"error": f"Не удалось создать счёт Telegram Stars: {e}"},
+                status=500,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "invoice_url": invoice_url,
+                "stars_offer": offer,
             }
         )
 
@@ -13084,6 +13730,50 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "announcements": serialize_all_announcements(),
                 "recipients_count": len(get_broadcast_recipient_ids()),
                 "ui_settings": serialize_ui_settings(),
+                "stars_settings": serialize_stars_offer(),
+                "stars_stats": get_stars_stats(),
+                "stars_payments": list(reversed(stars_payments_db[-50:])),
+            }
+        )
+
+    async def handle_admin_stars_settings(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        current = serialize_stars_offer()
+        enabled = bool(body["enabled"]) if "enabled" in body else current["enabled"]
+
+        stars_price = current["stars_price"]
+        if "stars_price" in body:
+            try:
+                stars_price = int(body["stars_price"])
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Цена в звёздах должна быть целым числом."}, status=400)
+            if stars_price < 1 or stars_price > 100000:
+                return web.json_response({"error": "Цена в звёздах должна быть от 1 до 100000."}, status=400)
+
+        conversions_count = current["conversions_count"]
+        if "conversions_count" in body:
+            try:
+                conversions_count = int(body["conversions_count"])
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Количество конвертаций должно быть целым числом."}, status=400)
+            if conversions_count < 1 or conversions_count > 100000:
+                return web.json_response({"error": "Количество конвертаций должно быть от 1 до 100000."}, status=400)
+
+        stars_settings_db.update(
+            {
+                "enabled": enabled,
+                "stars_price": stars_price,
+                "conversions_count": conversions_count,
+                "updated_at": time.time(),
+            }
+        )
+        save_stars_settings_db()
+        return web.json_response(
+            {
+                "ok": True,
+                "stars_settings": serialize_stars_offer(),
+                "stars_stats": get_stars_stats(),
             }
         )
 
@@ -13801,6 +14491,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/webapp/support/ticket", handle_support_ticket)
     app.router.add_post("/api/webapp/support/send", handle_support_send)
     app.router.add_post("/api/webapp/support/close", handle_support_close)
+    app.router.add_post("/api/webapp/stars/create-invoice", handle_stars_create_invoice)
     app.router.add_get("/api/webapp/admin/overview", handle_admin_overview)
     app.router.add_post("/api/webapp/admin/license/add", handle_admin_license_add)
     app.router.add_post("/api/webapp/admin/license/amount", handle_admin_license_amount)
@@ -13808,6 +14499,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/license/delete", handle_admin_license_delete)
     app.router.add_post("/api/webapp/admin/license/clean", handle_admin_license_clean)
     app.router.add_post("/api/webapp/admin/settings/rgb", handle_admin_settings_rgb)
+    app.router.add_post("/api/webapp/admin/stars/settings", handle_admin_stars_settings)
     app.router.add_get("/api/webapp/admin/db/download", handle_admin_db_download)
     app.router.add_post("/api/webapp/admin/db/restore", handle_admin_db_restore)
     app.router.add_post("/api/webapp/admin/tickets/reply", handle_admin_ticket_reply)
@@ -13865,7 +14557,8 @@ async def license_expiration_watcher(bot: Bot) -> None:
                     try:
                         await bot.send_message(
                             chat_id=uid,
-                            text=build_quota_expired_text(uid, rec, burned=burned),
+                            text=append_stars_offer_hint(build_quota_expired_text(uid, rec, burned=burned)),
+                            reply_markup=get_support_only_keyboard(),
                         )
                     except (TelegramForbiddenError, TelegramBadRequest) as e:
                         logger.info(f"Не удалось отправить уведомление о сгорании конвертаций {uid}: {e}")
@@ -13884,7 +14577,8 @@ async def license_expiration_watcher(bot: Bot) -> None:
                     try:
                         await bot.send_message(
                             chat_id=uid,
-                            text=build_expired_text(uid, rec),
+                            text=append_stars_offer_hint(build_expired_text(uid, rec)),
+                            reply_markup=get_support_only_keyboard(),
                         )
                     except (TelegramForbiddenError, TelegramBadRequest) as e:
                         logger.info(f"Не удалось отправить уведомление об истечении лицензии {uid}: {e}")
@@ -13911,6 +14605,8 @@ async def main():
     load_error_reports_db()
     load_user_autosettings_db()
     load_ui_settings_db()
+    load_stars_settings_db()
+    load_stars_payments_db()
 
     asyncio.create_task(enrich_proxies_country_metadata(timeout_sec=4.0))
 
