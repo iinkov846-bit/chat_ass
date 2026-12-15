@@ -267,6 +267,9 @@ webapp_downloads: Dict[str, Dict[str, Any]] = {}
 webapp_auth_logs: Dict[int, Dict[str, Any]] = {}
 auth_send_cooldowns: Dict[str, float] = {}
 AUTH_SEND_COOLDOWN_SEC = 10
+ONLINE_TTL_SEC = 120.0
+CREATING_TDATA_TTL_SEC = 45.0
+online_users_state: Dict[int, Dict[str, Any]] = {}
 
 _CURRENT_AUTH_LOG_BUFFER: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
     "auth_log_buffer", default=None
@@ -806,6 +809,126 @@ def track_known_user(
             save_known_users_db()
         except Exception as e:
             logger.warning(f"Не удалось сохранить known_users_db: {e}")
+
+
+def touch_online_user(
+    user_id: Optional[int],
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+    *,
+    surface: str = "bot",
+    action: Optional[str] = None,
+    is_creating_tdata: bool = False,
+) -> None:
+    if not user_id or int(user_id) <= 0:
+        return
+    uid = int(user_id)
+    now = time.time()
+    clean_uname = str(username).strip().lstrip("@") if username else None
+    clean_name = str(full_name or "").strip()[:80]
+    prev = online_users_state.get(uid) or {}
+    known = known_users_db.get(str(uid)) or {}
+    entry: Dict[str, Any] = {
+        "user_id": uid,
+        "username": clean_uname or prev.get("username") or known.get("username"),
+        "full_name": clean_name or prev.get("full_name") or known.get("full_name") or "",
+        "bot_seen_at": float(prev.get("bot_seen_at") or 0.0),
+        "miniapp_seen_at": float(prev.get("miniapp_seen_at") or 0.0),
+        "tdata_seen_at": float(prev.get("tdata_seen_at") or 0.0),
+        "last_seen": now,
+        "action": action or prev.get("action") or ("в Mini App" if surface == "miniapp" else "использует бота"),
+    }
+    if surface == "miniapp":
+        entry["miniapp_seen_at"] = now
+    elif surface == "bot":
+        entry["bot_seen_at"] = now
+    if is_creating_tdata:
+        entry["tdata_seen_at"] = now
+        if action:
+            entry["action"] = action
+    online_users_state[uid] = entry
+
+
+def get_online_stats_snapshot() -> Dict[str, Any]:
+    now = time.time()
+    active_creating_uids: set[int] = set()
+    active_bot_uids: set[int] = set()
+    active_miniapp_uids: set[int] = set()
+
+    for uid in list(active_sessions.keys()):
+        if isinstance(uid, int) and uid > 0:
+            active_bot_uids.add(uid)
+            active_creating_uids.add(uid)
+    for uid in list(convert_sessions.keys()):
+        if isinstance(uid, int) and uid > 0:
+            active_bot_uids.add(uid)
+            active_creating_uids.add(uid)
+    for uid in list(webapp_auth_sessions.keys()):
+        if isinstance(uid, int) and uid > 0:
+            active_miniapp_uids.add(uid)
+            active_creating_uids.add(uid)
+    for uid, job in list(webapp_clear_jobs.items()):
+        if isinstance(uid, int) and uid > 0 and job.get("status") == "running":
+            active_miniapp_uids.add(uid)
+            active_creating_uids.add(uid)
+    for job in list(webapp_convert_jobs.values()):
+        uid = job.get("user_id")
+        if isinstance(uid, int) and uid > 0 and now - float(job.get("created_at") or 0.0) <= ONLINE_TTL_SEC:
+            active_miniapp_uids.add(uid)
+            active_creating_uids.add(uid)
+
+    all_candidate_uids = (
+        set(online_users_state.keys())
+        | active_bot_uids
+        | active_miniapp_uids
+        | active_creating_uids
+    )
+    online_users_out: List[Dict[str, Any]] = []
+    stale_uids: List[int] = []
+
+    for uid in all_candidate_uids:
+        st = online_users_state.get(uid) or {}
+        bot_seen = float(st.get("bot_seen_at") or 0.0)
+        miniapp_seen = float(st.get("miniapp_seen_at") or 0.0)
+        tdata_seen = float(st.get("tdata_seen_at") or 0.0)
+        in_bot = (now - bot_seen <= ONLINE_TTL_SEC) or (uid in active_bot_uids)
+        in_miniapp = (now - miniapp_seen <= ONLINE_TTL_SEC) or (uid in active_miniapp_uids)
+        creating_tdata = (now - tdata_seen <= CREATING_TDATA_TTL_SEC) or (uid in active_creating_uids)
+
+        if not (in_bot or in_miniapp or creating_tdata):
+            stale_uids.append(uid)
+            continue
+
+        known = known_users_db.get(str(uid)) or {}
+        last_seen = max(float(st.get("last_seen") or 0.0), bot_seen, miniapp_seen, tdata_seen) or now
+        online_users_out.append(
+            {
+                "user_id": uid,
+                "username": st.get("username") or known.get("username"),
+                "full_name": st.get("full_name") or known.get("full_name") or "",
+                "in_bot": in_bot,
+                "in_miniapp": in_miniapp,
+                "creating_tdata": creating_tdata,
+                "action": (
+                    "создаёт TData / сессию"
+                    if creating_tdata
+                    else (st.get("action") or ("в Mini App" if in_miniapp else "в боте"))
+                ),
+                "last_seen": last_seen,
+            }
+        )
+
+    for uid in stale_uids:
+        online_users_state.pop(uid, None)
+
+    online_users_out.sort(key=lambda x: x["last_seen"], reverse=True)
+    return {
+        "online_total": len(online_users_out),
+        "online_bot": sum(1 for u in online_users_out if u["in_bot"]),
+        "online_miniapp": sum(1 for u in online_users_out if u["in_miniapp"]),
+        "online_creating_tdata": sum(1 for u in online_users_out if u["creating_tdata"]),
+        "online_users": online_users_out[:30],
+    }
 
 
 def get_broadcast_recipient_ids() -> List[int]:
@@ -5359,6 +5482,31 @@ def build_all_formats_zip(source_dir: str, zip_path: str) -> str:
     return zip_path
 
 
+def build_session_pair_zip(file_paths: List[str], zip_path: str) -> str:
+    """Упаковывает .session + .json (или набор файлов) в один .zip архив без временных файлов SQLite."""
+    if os.path.exists(zip_path):
+        os.remove(zip_path)
+    used_names: set[str] = set()
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fp in file_paths:
+            if not fp or not os.path.isfile(fp):
+                continue
+            low = fp.lower()
+            if low.endswith((".session-journal", ".session-wal", ".session-shm", ".tmp", ".bak")):
+                continue
+            base = os.path.basename(fp)
+            arcname = base
+            if arcname in used_names:
+                stem, ext = os.path.splitext(base)
+                idx = 2
+                while f"{stem}_{idx}{ext}" in used_names:
+                    idx += 1
+                arcname = f"{stem}_{idx}{ext}"
+            used_names.add(arcname)
+            zf.write(fp, arcname=arcname)
+    return zip_path
+
+
 async def export_verified_tdata_from_client(
     client: TelegramClient,
     tdata_dir: str,
@@ -5843,8 +5991,11 @@ def build_admin_panel_text() -> str:
     offer = serialize_stars_offer()
     stars_stats = get_stars_stats()
     stars_status = "вкл." if offer["enabled"] else "выкл."
+    online = get_online_stats_snapshot()
     return (
         "🛠 <b>Панель администратора</b>\n\n"
+        f"🟢 Онлайн сейчас: <b>{online['online_total']}</b> "
+        f"(бот: <b>{online['online_bot']}</b> · MiniApp: <b>{online['online_miniapp']}</b> · создают TData: <b>{online['online_creating_tdata']}</b>)\n"
         f"👥 Лицензий: <b>{total_lic}</b> (активных: <b>{active_lic}</b>) · В базе бота: <b>{recipients_cnt}</b>\n"
         f"📊 Всего конвертаций: <b>{total_conv}</b>\n"
         f"⭐ Оплата Stars: <b>{stars_status}</b> ({offer['stars_price']} ⭐ → {offer['conversions_count']} шт. | оплат: {stars_stats['payments_count']}, собрано: {stars_stats['total_stars']} ⭐)\n"
@@ -8088,6 +8239,7 @@ async def process_passkey_export(callback: CallbackQuery, state: FSMContext):
     username = callback.from_user.username
     action, pk_id = callback.data.split(":", 1)
     fmt = "tdata" if action == "pk_export_tdata" else "session"
+    touch_online_user(user_id, username, surface="bot", action="создаёт TData / сессию", is_creating_tdata=True)
     await callback.answer("⏳ Вхожу по Passkey...")
     wait_msg = await callback.message.answer("⏳ Выполняю вход по Ключу доступа (Passkey) и собираю файлы...")
     try:
@@ -12087,6 +12239,7 @@ async def require_webapp_user(
     uid = int(user["id"])
     uname = user.get("username")
     track_known_user(uid, uname, user.get("full_name"))
+    touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="в Mini App")
 
     if require_owner and uid != OWNER_ID:
         raise web.HTTPForbidden(
@@ -12417,17 +12570,29 @@ class _FinishPasskeyLoginRequest(TLRequest):
 
 def _friendly_passkey_error(exc: Exception) -> str:
     msg = str(exc or "").strip()
-    upper = msg.upper()
-    if "SESSION_TOO_FRESH" in upper:
-        return (
-            "Для создания Ключа доступа (Passkey) возраст сессии должен быть больше 24 часов! "
-            "Загрузите аккаунт с помощью TData (.zip) или .session + .json."
+    rpc_msg = str(getattr(exc, "message", "") or "").strip()
+    combined_upper = f"{msg} {rpc_msg} {type(exc).__name__}".upper()
+    if any(
+        marker in combined_upper
+        for marker in (
+            "SESSION_TOO_FRESH",
+            "FRESH_RESET_AUTHORISATION",
+            "TOO NEW",
+            "TOO FRESH",
+            "RESET OTHER AUTHORISATIONS",
+            "24 HOURS",
         )
-    if "PASSKEYS_TOO_MUCH" in upper or "PASSKEY_LIMIT" in upper:
+    ):
+        return (
+            "Telegram отклонил создание Passkey: текущая сессия слишком новая (возраст авторизации меньше 24 часов). "
+            "Даже если вы только что вошли и сразу экспортировали TData или .session — сама сессия всё равно моложе 24 часов. "
+            "Загрузите отлежавшуюся сессию старше 24+ часов через TData (.zip) или .session + .json."
+        )
+    if "PASSKEYS_TOO_MUCH" in combined_upper or "PASSKEY_LIMIT" in combined_upper:
         return "На этом Telegram-аккаунте достигнут максимум сохранённых Passkey."
-    if "PASSKEY_CREDENTIAL_NOT_FOUND" in upper or "CREDENTIAL_INVALID" in upper:
+    if "PASSKEY_CREDENTIAL_NOT_FOUND" in combined_upper or "CREDENTIAL_INVALID" in combined_upper:
         return "Ключ доступа не найден или был удалён в настройках Telegram-аккаунта."
-    if "FROZEN_METHOD_INVALID" in upper or "AUTH_KEY_UNREGISTERED" in upper:
+    if "FROZEN_METHOD_INVALID" in combined_upper or "AUTH_KEY_UNREGISTERED" in combined_upper:
         return "Сессия аккаунта недействительна или заморожена Telegram."
     return msg or type(exc).__name__
 
@@ -12741,6 +12906,7 @@ async def export_artifacts_from_passkey(
     creator_uname: Optional[str],
     passkey_id: str,
     target_format: str,
+    session_pack: str = "separate",
 ) -> Dict[str, Any]:
     pk_status = get_user_passkey_status(creator_uid, creator_uname)
     if not pk_status["eligible"]:
@@ -12874,12 +13040,21 @@ async def export_artifacts_from_passkey(
             s_file = os.path.join(work_dir, f"{clean_phone}.session")
             if os.path.exists(f"{sess_base}.session") and os.path.abspath(f"{sess_base}.session") != os.path.abspath(s_file):
                 shutil.move(f"{sess_base}.session", s_file)
-            artifacts.append(
-                register_webapp_artifact(creator_uid, s_file, f"{clean_phone}.session", "session", work_dir=work_dir)
-            )
-            artifacts.append(
-                register_webapp_artifact(creator_uid, j_file, f"{clean_phone}.json", "json", work_dir=work_dir)
-            )
+            if str(session_pack or "").lower() == "zip":
+                zip_path = os.path.join(work_dir, f"{clean_phone}_session.zip")
+                build_session_pair_zip([s_file, j_file], zip_path)
+                artifacts.append(
+                    register_webapp_artifact(
+                        creator_uid, zip_path, f"{clean_phone}_session.zip", "archive", work_dir=work_dir
+                    )
+                )
+            else:
+                artifacts.append(
+                    register_webapp_artifact(creator_uid, s_file, f"{clean_phone}.session", "session", work_dir=work_dir)
+                )
+                artifacts.append(
+                    register_webapp_artifact(creator_uid, j_file, f"{clean_phone}.json", "json", work_dir=work_dir)
+                )
 
         pk_rec["sign_count"] = last_sign_count
         pk_rec["last_used_at"] = time.time()
@@ -13058,8 +13233,21 @@ async def finalize_webapp_auth_session(
     elif chosen_format == "session":
         s_file = os.path.join(temp_dir, f"{clean_phone}.session")
         j_file = os.path.join(temp_dir, f"{clean_phone}.json")
-        artifacts.append(register_webapp_artifact(user_id, s_file, f"{clean_phone}.session", "session", work_dir=temp_dir))
-        artifacts.append(register_webapp_artifact(user_id, j_file, f"{clean_phone}.json", "json", work_dir=temp_dir))
+        if str(session_data.get("session_pack") or "separate").lower() == "zip":
+            zip_path = os.path.join(temp_dir, f"{clean_phone}_session.zip")
+            build_session_pair_zip([s_file, j_file], zip_path)
+            artifacts.append(
+                register_webapp_artifact(
+                    user_id, zip_path, f"{clean_phone}_session.zip", "archive", work_dir=temp_dir
+                )
+            )
+        else:
+            artifacts.append(
+                register_webapp_artifact(user_id, s_file, f"{clean_phone}.session", "session", work_dir=temp_dir)
+            )
+            artifacts.append(
+                register_webapp_artifact(user_id, j_file, f"{clean_phone}.json", "json", work_dir=temp_dir)
+            )
     elif chosen_format == "string":
         txt_file = os.path.join(temp_dir, f"{clean_phone}_strings.txt")
         artifacts.append(register_webapp_artifact(user_id, txt_file, f"{clean_phone}_strings.txt", "strings", work_dir=temp_dir))
@@ -14126,8 +14314,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         chosen_format = str(body.get("format") or "tdata")
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
+        session_pack = "zip" if str(body.get("session_pack") or "separate").strip().lower() == "zip" else "separate"
         clear_account = bool(body.get("clear_account", False))
         auto_passkey = bool(body.get("auto_passkey", False))
+        touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="создаёт TData / сессию", is_creating_tdata=True)
         autosetup_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
         if auto_err:
             return web.json_response({"error": auto_err}, status=400)
@@ -14239,6 +14429,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "temp_dir": temp_dir,
                     "phone": phone,
                     "format": chosen_format,
+                    "session_pack": session_pack,
                     "clear_account": clear_account,
                     "auto_passkey": auto_passkey,
                     "autosetup": autosetup_cfg,
@@ -14409,6 +14600,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 session_data["clear_account"] = bool(body.get("clear_account"))
             if "auto_passkey" in body:
                 session_data["auto_passkey"] = bool(body.get("auto_passkey"))
+            if "session_pack" in body:
+                session_data["session_pack"] = (
+                    "zip" if str(body.get("session_pack") or "separate").strip().lower() == "zip" else "separate"
+                )
+            touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="создаёт TData / сессию", is_creating_tdata=True)
             if "autosetup" in body and isinstance(body.get("autosetup"), dict):
                 auto_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
                 if auto_err:
@@ -14570,8 +14766,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         chosen_format = str(body.get("format") or "tdata")
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
+        session_pack = "zip" if str(body.get("session_pack") or "separate").strip().lower() == "zip" else "separate"
         clear_account = bool(body.get("clear_account", False))
         auto_passkey = bool(body.get("auto_passkey", False))
+        touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="создаёт TData / сессию", is_creating_tdata=True)
         autosetup_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
         if auto_err:
             return web.json_response({"error": auto_err}, status=400)
@@ -14603,6 +14801,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "temp_dir": temp_dir,
                     "phone": None,
                     "format": chosen_format,
+                    "session_pack": session_pack,
                     "clear_account": clear_account,
                     "auto_passkey": auto_passkey,
                     "autosetup": autosetup_cfg,
@@ -14725,6 +14924,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
         uname = user.get("username")
+        touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="создаёт TData / сессию", is_creating_tdata=True)
 
         reader = await request.multipart()
         direction = "session_to_tdata"
@@ -14923,10 +15123,12 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=True)
         uid = int(user["id"])
         uname = user.get("username")
+        touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="конвертирует TData", is_creating_tdata=True)
         body = await read_json_body(request)
 
         job_id = str(body.get("job_id") or "")
         direction = str(body.get("direction") or "tdata_to_session")
+        session_pack = "zip" if str(body.get("session_pack") or "separate").strip().lower() == "zip" else "separate"
         raw_indices = body.get("indices") or []
 
         job = webapp_convert_jobs.get(job_id)
@@ -14995,13 +15197,22 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     s_path, j_path, label = await convert_single_tdata_account(
                         acc, idx, out_dir, user_id=uid
                     )
-                    a1 = register_webapp_artifact(
-                        uid, s_path, os.path.basename(s_path), "session", work_dir=work_dir
-                    )
-                    a2 = register_webapp_artifact(
-                        uid, j_path, os.path.basename(j_path), "json", work_dir=work_dir
-                    )
-                    results.append({"label": label, "artifacts": [a1, a2]})
+                    if session_pack == "zip":
+                        pair_stem = os.path.splitext(os.path.basename(s_path))[0]
+                        zip_path = os.path.join(out_dir, f"{pair_stem}_session.zip")
+                        build_session_pair_zip([s_path, j_path], zip_path)
+                        art_zip = register_webapp_artifact(
+                            uid, zip_path, f"{pair_stem}_session.zip", "archive", work_dir=work_dir
+                        )
+                        results.append({"label": label, "artifacts": [art_zip]})
+                    else:
+                        a1 = register_webapp_artifact(
+                            uid, s_path, os.path.basename(s_path), "session", work_dir=work_dir
+                        )
+                        a2 = register_webapp_artifact(
+                            uid, j_path, os.path.basename(j_path), "json", work_dir=work_dir
+                        )
+                        results.append({"label": label, "artifacts": [a1, a2]})
 
             _still, notice_text = record_user_conversion(uid, uname, count=len(results))
             return web.json_response(
@@ -15032,10 +15243,72 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if not os.path.exists(file_path):
             return web.json_response({"error": "Файл на диске отсутствует."}, status=404)
 
-        return web.FileResponse(
-            path=file_path,
-            headers={"Content-Disposition": f'attachment; filename="{entry["filename"]}"'},
-        )
+        safe_dl_name = re.sub(r'["\\\r\n]', "_", str(entry["filename"] or "session.bin"))
+        headers = {
+            "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-Content-Type-Options": "nosniff",
+        }
+        try:
+            fsize = os.path.getsize(file_path)
+            if fsize <= 32 * 1024 * 1024:
+                with open(file_path, "rb") as f:
+                    raw_bytes = f.read()
+                return web.Response(
+                    body=raw_bytes,
+                    content_type="application/octet-stream",
+                    headers=headers,
+                )
+        except Exception:
+            pass
+        resp = web.FileResponse(path=file_path, headers=headers)
+        resp.content_type = "application/octet-stream"
+        return resp
+
+    async def handle_download_zip(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        raw_tokens = body.get("tokens")
+        if not isinstance(raw_tokens, list) or not raw_tokens:
+            return web.json_response({"error": "Не указаны файлы для упаковки в архив."}, status=400)
+
+        cleanup_expired_webapp_artifacts()
+        paths_to_pack: List[str] = []
+        for tok in raw_tokens:
+            entry = webapp_downloads.get(str(tok))
+            if not entry or (int(entry["user_id"]) != uid and uid != OWNER_ID):
+                continue
+            fpath = entry["file_path"]
+            if fpath and os.path.isfile(fpath):
+                paths_to_pack.append(fpath)
+
+        if not paths_to_pack:
+            return web.json_response({"error": "Файлы не найдены или срок ссылок истёк."}, status=404)
+
+        raw_zip_name = str(body.get("filename") or f"sessions_{int(time.time())}.zip").strip()
+        safe_zip_name = re.sub(r"[^A-Za-z0-9_.\-+]", "_", raw_zip_name) or "sessions_pack.zip"
+        if not safe_zip_name.lower().endswith(".zip"):
+            safe_zip_name += ".zip"
+
+        tmp_zip_dir = f"/tmp/wa_dlzip_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
+        os.makedirs(tmp_zip_dir, exist_ok=True)
+        tmp_zip_path = os.path.join(tmp_zip_dir, safe_zip_name)
+        try:
+            build_session_pair_zip(paths_to_pack, tmp_zip_path)
+            with open(tmp_zip_path, "rb") as f:
+                zip_bytes = f.read()
+            return web.Response(
+                body=zip_bytes,
+                content_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{safe_zip_name}"',
+                    "Cache-Control": "no-store, no-cache, must-revalidate",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        finally:
+            shutil.rmtree(tmp_zip_dir, ignore_errors=True)
 
     async def handle_send_to_chat(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=False)
@@ -15051,13 +15324,15 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
         cleanup_expired_webapp_artifacts()
         sent = 0
-        for tok in tokens:
+        for idx, tok in enumerate(tokens):
             entry = webapp_downloads.get(tok)
             if not entry or (int(entry["user_id"]) != uid and uid != OWNER_ID):
                 continue
             fpath = entry["file_path"]
             if not os.path.exists(fpath):
                 continue
+            if idx > 0:
+                await asyncio.sleep(0.15)
             await bot.send_document(
                 chat_id=uid,
                 document=FSInputFile(fpath, filename=entry["filename"]),
@@ -15384,6 +15659,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             if isinstance(r, dict)
         ]
         open_rep = sum(1 for r in all_reports if r.get("status") == "open")
+        online = get_online_stats_snapshot()
         return web.json_response(
             {
                 "stats": {
@@ -15396,6 +15672,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "public_proxies_count": len(get_active_public_proxies()),
                     "open_error_reports": open_rep,
                     "total_error_reports": len(all_reports),
+                    "online_total": online["online_total"],
+                    "online_bot": online["online_bot"],
+                    "online_miniapp": online["online_miniapp"],
+                    "online_creating_tdata": online["online_creating_tdata"],
+                    "online_users": online["online_users"],
                 },
                 "licenses": licenses_out,
                 "tickets": all_tickets,
@@ -15617,15 +15898,17 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         uname = user.get("username")
+        touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="создаёт TData / сессию", is_creating_tdata=True)
         body = await read_json_body(request)
         pk_id = str(body.get("id") or "").strip()
         fmt = str(body.get("format") or "tdata").strip().lower()
         if fmt not in ("tdata", "session"):
             fmt = "tdata"
+        session_pack = "zip" if str(body.get("session_pack") or "separate").strip().lower() == "zip" else "separate"
         if not pk_id:
             return web.json_response({"error": "Укажите ID Ключа доступа."}, status=400)
         try:
-            res = await export_artifacts_from_passkey(uid, uname, pk_id, fmt)
+            res = await export_artifacts_from_passkey(uid, uname, pk_id, fmt, session_pack=session_pack)
             items = [serialize_passkey_item(r) for r in list_user_passkeys(uid)]
             return web.json_response(
                 {
@@ -16294,8 +16577,29 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             }
         )
 
+    async def handle_webapp_ping(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        body = await read_json_body(request)
+        creating_flag = bool(body.get("creating_tdata", False))
+        tab = str(body.get("tab") or "").strip()
+        action_label = "создаёт TData / сессию" if creating_flag else (
+            f"в Mini App ({tab})" if tab else "в Mini App"
+        )
+        touch_online_user(
+            uid,
+            uname,
+            user.get("full_name"),
+            surface="miniapp",
+            action=action_label,
+            is_creating_tdata=creating_flag,
+        )
+        return web.json_response({"ok": True})
+
     app.router.add_get("/api/webapp/health", handle_health)
     app.router.add_get("/api/webapp/bootstrap", handle_bootstrap)
+    app.router.add_post("/api/webapp/ping", handle_webapp_ping)
     app.router.add_post("/api/webapp/auth/send-code", handle_auth_send_code)
     app.router.add_post("/api/webapp/auth/resend-code", handle_auth_resend_code)
     app.router.add_post("/api/webapp/auth/switch-api", handle_auth_switch_api)
@@ -16312,6 +16616,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/convert/tdata/inspect", handle_convert_tdata_inspect)
     app.router.add_post("/api/webapp/convert/tdata/run", handle_convert_tdata_run)
     app.router.add_get("/api/webapp/download/{token}", handle_download_artifact)
+    app.router.add_post("/api/webapp/download-zip", handle_download_zip)
     app.router.add_post("/api/webapp/send-to-chat", handle_send_to_chat)
     app.router.add_get("/api/webapp/proxy/list", handle_proxy_list)
     app.router.add_post("/api/webapp/proxy/set", handle_proxy_set)
@@ -16448,6 +16753,20 @@ async def main():
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+
+    @dp.update.outer_middleware()
+    async def _online_track_middleware(handler: Any, event: Any, data: Dict[str, Any]) -> Any:
+        ev_user = data.get("event_from_user")
+        if ev_user and getattr(ev_user, "id", None) and not getattr(ev_user, "is_bot", False):
+            uname = getattr(ev_user, "username", None)
+            fname = " ".join(
+                p for p in (getattr(ev_user, "first_name", None), getattr(ev_user, "last_name", None)) if p
+            ).strip()
+            uid_int = int(ev_user.id)
+            track_known_user(uid_int, uname, fname)
+            touch_online_user(uid_int, uname, fname, surface="bot", action="использует бота")
+        return await handler(event, data)
+
     dp.include_router(router)
 
     webapp = create_webapp_aiohttp_app(bot)

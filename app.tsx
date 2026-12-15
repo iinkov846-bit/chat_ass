@@ -62,6 +62,7 @@ import './app.css';
 
 type TabId = 'studio' | 'converter' | 'passkeys' | 'settings' | 'admin';
 type OutputFormat = 'tdata' | 'session' | 'string' | 'both';
+type SessionPackMode = 'separate' | 'zip';
 type ApiProfile = 'desktop';
 type ConverterDirection =
   | 'session_to_tdata'
@@ -448,6 +449,17 @@ interface ErrorReportItem {
   updated_at: number;
 }
 
+interface OnlineUserEntry {
+  user_id: number;
+  username?: string | null;
+  full_name?: string;
+  in_bot: boolean;
+  in_miniapp: boolean;
+  creating_tdata: boolean;
+  action?: string;
+  last_seen: number;
+}
+
 interface AdminOverviewResponse {
   stats: {
     total_licenses: number;
@@ -459,6 +471,11 @@ interface AdminOverviewResponse {
     public_proxies_count?: number;
     open_error_reports?: number;
     total_error_reports?: number;
+    online_total?: number;
+    online_bot?: number;
+    online_miniapp?: number;
+    online_creating_tdata?: number;
+    online_users?: OnlineUserEntry[];
   };
   licenses: AdminLicenseItem[];
   tickets: SupportTicket[];
@@ -648,7 +665,50 @@ async function downloadAuthenticatedFile(path: string, fallbackFilename: string)
     throw new ApiError(errText, res.status);
   }
 
-  const blob = await res.blob();
+  const rawBlob = await res.blob();
+  const blob = new Blob([rawBlob], { type: 'application/octet-stream' });
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const match = /filename\*?=(?:UTF-8''|")?([^";\n]+)/i.exec(disposition);
+  const filename = match?.[1] ? decodeURIComponent(match[1].replace(/"/g, '')) : fallbackFilename;
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function downloadArtifactsZip(tokens: string[], fallbackFilename: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch('/api/webapp/download-zip', {
+      method: 'POST',
+      headers: {
+        ...buildAuthHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ tokens, filename: fallbackFilename }),
+    });
+  } catch {
+    throw new ApiError('Ошибка соединения при скачивании архива.', 0);
+  }
+
+  if (!res.ok) {
+    let errText = `Не удалось собрать архив (код ${res.status}).`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) errText = data.error;
+    } catch {
+      // Ignore non-JSON error
+    }
+    throw new ApiError(errText, res.status);
+  }
+
+  const rawBlob = await res.blob();
+  const blob = new Blob([rawBlob], { type: 'application/octet-stream' });
   const disposition = res.headers.get('Content-Disposition') ?? '';
   const match = /filename\*?=(?:UTF-8''|")?([^";\n]+)/i.exec(disposition);
   const filename = match?.[1] ? decodeURIComponent(match[1].replace(/"/g, '')) : fallbackFilename;
@@ -759,6 +819,7 @@ const ArtifactOutputs: React.FC<{
 }> = ({ title, subtitle, artifacts, strings, onNotice, onError }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [downloadingToken, setDownloadingToken] = useState<string | null>(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [sendingToken, setSendingToken] = useState<string | null>(null);
   const [sentTokens, setSentTokens] = useState<Record<string, boolean>>({});
 
@@ -783,6 +844,25 @@ const ArtifactOutputs: React.FC<{
       onError?.(err instanceof Error ? err.message : 'Не удалось скачать файл.');
     } finally {
       setDownloadingToken(null);
+    }
+  };
+
+  const handleDownloadZip = async () => {
+    if (artifacts.length === 0) return;
+    setDownloadingZip(true);
+    try {
+      const firstBase = artifacts[0]?.filename.replace(/\.[^.]+$/, '') || 'session';
+      await downloadArtifactsZip(
+        artifacts.map((a) => a.token),
+        `${firstBase}_pack.zip`
+      );
+      hapticNotify('success');
+      onNotice?.('Архив со всеми файлами скачан.');
+    } catch (err) {
+      hapticNotify('error');
+      onError?.(err instanceof Error ? err.message : 'Не удалось скачать архив.');
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
@@ -845,29 +925,46 @@ const ArtifactOutputs: React.FC<{
           {subtitle ? <p className="text-xs text-slate-400 mt-0.5 font-mono">{subtitle}</p> : null}
         </div>
         {artifacts.length > 0 ? (
-          <button
-            type="button"
-            onClick={handleSendAllToChat}
-            disabled={sendingToken !== null}
-            className={`rounded-xl px-3.5 py-2 text-xs font-medium inline-flex items-center gap-2 min-h-[40px] whitespace-nowrap ${
-              allSentToChat ? 'liquid-btn-ghost text-emerald-300' : 'liquid-tile-active text-white hover:opacity-95'
-            }`}
-          >
-            {sendingToken === '__all__' ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : allSentToChat ? (
-              <Check className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <Send className="h-3.5 w-3.5 text-sky-400" />
-            )}
-            {allSentToChat
-              ? artifacts.length > 1
-                ? 'Всё отправлено в чат'
-                : 'Отправлено в чат'
-              : artifacts.length > 1
-                ? 'Отправить всё в чат'
-                : 'Отправить в чат'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {artifacts.length > 1 ? (
+              <button
+                type="button"
+                onClick={handleDownloadZip}
+                disabled={downloadingZip}
+                className="liquid-btn-primary rounded-xl px-3.5 py-2 text-xs font-medium inline-flex items-center gap-2 min-h-[40px] whitespace-nowrap"
+              >
+                {downloadingZip ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileArchive className="h-3.5 w-3.5" />
+                )}
+                Скачать архивом (.zip)
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={handleSendAllToChat}
+              disabled={sendingToken !== null}
+              className={`rounded-xl px-3.5 py-2 text-xs font-medium inline-flex items-center gap-2 min-h-[40px] whitespace-nowrap ${
+                allSentToChat ? 'liquid-btn-ghost text-emerald-300' : 'liquid-tile-active text-white hover:opacity-95'
+              }`}
+            >
+              {sendingToken === '__all__' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : allSentToChat ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Send className="h-3.5 w-3.5 text-sky-400" />
+              )}
+              {allSentToChat
+                ? artifacts.length > 1
+                  ? 'Всё отправлено в чат'
+                  : 'Отправлено в чат'
+                : artifacts.length > 1
+                  ? 'Отправить всё в чат'
+                  : 'Отправить в чат'}
+            </button>
+          </div>
         ) : null}
       </div>
 
@@ -1061,6 +1158,7 @@ const SessionStudioTab: React.FC<{
   onError,
 }) => {
   const [format, setFormat] = useState<OutputFormat>('tdata');
+  const [sessionPack, setSessionPack] = useState<SessionPackMode>('separate');
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
   const [clearAccount, setClearAccount] = useState(false);
   const [autoPasskey, setAutoPasskey] = useState(false);
@@ -1618,6 +1716,7 @@ const SessionStudioTab: React.FC<{
         body: JSON.stringify({
           phone: targetPhone,
           format,
+          session_pack: sessionPack,
           profile,
           clear_account: clearAccount,
           auto_passkey: activeAutoPasskey,
@@ -1720,6 +1819,7 @@ const SessionStudioTab: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           code: code.trim(),
+          session_pack: sessionPack,
           clear_account: clearAccount,
           auto_passkey: activeAutoPasskey,
           autosetup: buildAutosetupPayload(),
@@ -1759,6 +1859,7 @@ const SessionStudioTab: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           password,
+          session_pack: sessionPack,
           clear_account: clearAccount,
           auto_passkey: activeAutoPasskey,
           autosetup: buildAutosetupPayload(),
@@ -1798,6 +1899,7 @@ const SessionStudioTab: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           format,
+          session_pack: sessionPack,
           clear_account: clearAccount,
           auto_passkey: activeAutoPasskey,
           autosetup: autosetupPayload,
@@ -1890,6 +1992,42 @@ const SessionStudioTab: React.FC<{
                 );
               })}
             </div>
+
+            {format === 'session' ? (
+              <div className="pt-1 border-t border-white/[0.08] space-y-2">
+                <div className="text-[11px] font-medium text-slate-300">
+                  Как выдать .session + .json
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setSessionPack('separate');
+                    }}
+                    className={`rounded-xl px-3 py-2 text-xs font-medium inline-flex items-center justify-center gap-1.5 min-h-[42px] transition ${
+                      sessionPack === 'separate' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                    }`}
+                  >
+                    <FileCode2 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                    Отдельными файлами
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setSessionPack('zip');
+                    }}
+                    className={`rounded-xl px-3 py-2 text-xs font-medium inline-flex items-center justify-center gap-1.5 min-h-[42px] transition ${
+                      sessionPack === 'zip' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                    }`}
+                  >
+                    <FileArchive className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                    Упаковать в .zip
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
@@ -2200,10 +2338,10 @@ const SessionStudioTab: React.FC<{
                 <div className="rounded-xl px-3.5 py-2.5 text-[11px] sm:text-xs bg-amber-500/10 border border-amber-500/30 text-amber-100/95 flex items-start gap-2 leading-relaxed">
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    Для создания Passkey возраст сессии в Telegram должен быть{' '}
-                    <span className="font-semibold text-white">больше 24+ часов</span>. При новом входе по номеру
-                    или QR Telegram может отклонить создание ключа — для гарантированной привязки загрузите{' '}
-                    <span className="font-mono text-white">TData</span> или{' '}
+                    Для создания Passkey возраст самой сессии в Telegram должен быть{' '}
+                    <span className="font-semibold text-white">больше 24+ часов</span>. Новый вход по номеру или QR
+                    Telegram считает свежей сессией и отклоняет регистрацию ключа — для создания Passkey загружайте
+                    отлежавшиеся <span className="font-mono text-white">TData</span> или{' '}
                     <span className="font-mono text-white">.session + .json</span> во вкладке «Ключи».
                   </span>
                 </div>
@@ -3251,6 +3389,7 @@ const PasskeysTab: React.FC<{
   const [loading, setLoading] = useState(false);
 
   const [uploadMode, setUploadMode] = useState<'tdata' | 'session'>('tdata');
+  const [sessionPack, setSessionPack] = useState<SessionPackMode>('separate');
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [accountIndex, setAccountIndex] = useState('0');
   const [creating, setCreating] = useState(false);
@@ -3409,7 +3548,7 @@ const PasskeysTab: React.FC<{
         access?: AccessSummary;
       }>('/api/webapp/passkeys/export', {
         method: 'POST',
-        body: JSON.stringify({ id: item.id, format: fmt }),
+        body: JSON.stringify({ id: item.id, format: fmt, session_pack: sessionPack }),
       });
       if (res.passkeys) setPasskeys(res.passkeys);
       if (res.status) setStatus(res.status);
@@ -3599,12 +3738,11 @@ const PasskeysTab: React.FC<{
             <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-100/95 flex items-start gap-2.5 leading-relaxed">
               <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
               <span>
-                <span className="font-semibold text-white">Правило Telegram (24+ часов):</span> для регистрации
-                Passkey сессия аккаунта должна быть старше <span className="font-semibold text-white">24+ часов</span>.
-                Поэтому загружайте аккаунт через{' '}
-                <span className="font-mono text-white">TData (.zip)</span> или{' '}
-                <span className="font-mono text-white">.session + .json</span>, если сессия при входе по номеру
-                телефона ещё слишком новая.
+                <span className="font-semibold text-white">Правило Telegram (24+ часов):</span> для регистрации Passkey
+                сама сессия внутри <span className="font-mono text-white">TData (.zip)</span> или{' '}
+                <span className="font-mono text-white">.session + .json</span> должна быть авторизована больше{' '}
+                <span className="font-semibold text-white">24 часов назад</span>. Если только что войти в аккаунт и
+                сразу загрузить его TData — Telegram всё равно отклонит регистрацию до истечения 24 часов.
               </span>
             </div>
 
@@ -3682,9 +3820,41 @@ const PasskeysTab: React.FC<{
 
           {/* Список сохранённых Ключей доступа */}
           <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-sm font-semibold text-white">
                 Мои Ключи доступа ({passkeys.length})
+              </div>
+
+              <div className="inline-flex items-center gap-1 rounded-xl bg-black/50 p-1 border border-white/[0.08]">
+                <span className="text-[11px] text-slate-400 px-2 hidden sm:inline">.session + .json:</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSessionPack('separate');
+                  }}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    sessionPack === 'separate'
+                      ? 'bg-white/12 text-white shadow-inner'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Отдельными файлами
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSessionPack('zip');
+                  }}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    sessionPack === 'zip'
+                      ? 'bg-white/12 text-white shadow-inner'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  В .zip архиве
+                </button>
               </div>
             </div>
 
@@ -3828,6 +3998,7 @@ const ConverterTab: React.FC<{
   onError: (message: string) => void;
 }> = ({ onAccessUpdate, onNotice, onError }) => {
   const [direction, setDirection] = useState<ConverterDirection>('session_to_tdata');
+  const [sessionPack, setSessionPack] = useState<SessionPackMode>('separate');
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [allowNoJson, setAllowNoJson] = useState(false);
 
@@ -3837,6 +4008,7 @@ const ConverterTab: React.FC<{
 
   const [results, setResults] = useState<ConverterAccountResult[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [zipAllBusy, setZipAllBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inTelegram = isInsideTelegram();
@@ -3929,6 +4101,7 @@ const ConverterTab: React.FC<{
           body: JSON.stringify({
             job_id: inspected.job_id,
             direction,
+            session_pack: sessionPack,
             indices: [inspected.accounts[0].index],
           }),
         });
@@ -3963,6 +4136,7 @@ const ConverterTab: React.FC<{
         body: JSON.stringify({
           job_id: tdataJobId,
           direction,
+          session_pack: sessionPack,
           indices: indicesToRun,
         }),
       });
@@ -4031,14 +4205,40 @@ const ConverterTab: React.FC<{
               onError={onError}
             />
           ))}
-          <button
-            type="button"
-            onClick={clearJob}
-            className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
-          >
-            <RotateCcw className="h-4 w-4" />
-            Новая конвертация
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {results.flatMap((r) => r.artifacts).length > 1 ? (
+              <button
+                type="button"
+                disabled={zipAllBusy}
+                onClick={async () => {
+                  const allTokens = results.flatMap((r) => r.artifacts.map((a) => a.token));
+                  setZipAllBusy(true);
+                  try {
+                    await downloadArtifactsZip(allTokens, `converted_${results.length}_accounts.zip`);
+                    hapticNotify('success');
+                    onNotice('Общий архив со всеми файлами скачан.');
+                  } catch (err) {
+                    hapticNotify('error');
+                    onError(err instanceof Error ? err.message : 'Не удалось скачать общий архив.');
+                  } finally {
+                    setZipAllBusy(false);
+                  }
+                }}
+                className="liquid-btn-primary rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
+              >
+                {zipAllBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileArchive className="h-4 w-4" />}
+                Скачать все файлы архивом (.zip)
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={clearJob}
+              className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
+            >
+              <RotateCcw className="h-4 w-4" />
+              Новая конвертация
+            </button>
+          </div>
         </div>
       ) : tdataAccounts.length > 1 && tdataJobId ? (
         <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
@@ -4087,6 +4287,40 @@ const ConverterTab: React.FC<{
               );
             })}
           </div>
+
+          {direction === 'tdata_to_session' ? (
+            <div className="space-y-2 pt-1 border-t border-white/[0.08]">
+              <div className="text-xs font-medium text-slate-300">Формат выдачи .session + .json</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSessionPack('separate');
+                  }}
+                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
+                    sessionPack === 'separate' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                  }`}
+                >
+                  <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                  Отдельными файлами (.session + .json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSessionPack('zip');
+                  }}
+                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
+                    sessionPack === 'zip' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                  }`}
+                >
+                  <FileArchive className="h-3.5 w-3.5 text-sky-400" />
+                  Упаковать в .zip архив
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <button
@@ -4164,6 +4398,38 @@ const ConverterTab: React.FC<{
               )}
               Конвертировать без файла .json (стандартные параметры Desktop API)
             </button>
+          ) : direction === 'tdata_to_session' ? (
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-300">Как выдать .session + .json</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSessionPack('separate');
+                  }}
+                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
+                    sessionPack === 'separate' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                  }`}
+                >
+                  <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                  Отдельными файлами (.session + .json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setSessionPack('zip');
+                  }}
+                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
+                    sessionPack === 'zip' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                  }`}
+                >
+                  <FileArchive className="h-3.5 w-3.5 text-sky-400" />
+                  Упаковать в .zip архив
+                </button>
+              </div>
+            </div>
           ) : null}
 
           <div className="pt-1">
@@ -4906,6 +5172,7 @@ const AdminTab: React.FC<{
   const [passkeyTarget, setPasskeyTarget] = useState('');
   const [passkeySlots, setPasskeySlots] = useState('1');
   const [licenseBusy, setLicenseBusy] = useState(false);
+  const [showOnlineUsers, setShowOnlineUsers] = useState(false);
 
   const [starsEnabledDraft, setStarsEnabledDraft] = useState(true);
   const [starsPriceDraft, setStarsPriceDraft] = useState('50');
@@ -4974,6 +5241,42 @@ const AdminTab: React.FC<{
           public_proxies_count: 3,
           open_error_reports: 1,
           total_error_reports: 2,
+          online_total: 3,
+          online_bot: 1,
+          online_miniapp: 2,
+          online_creating_tdata: 1,
+          online_users: [
+            {
+              user_id: 7965947895,
+              username: 'bl4ckrose',
+              full_name: 'bl4ckrose',
+              in_bot: false,
+              in_miniapp: true,
+              creating_tdata: false,
+              action: 'в Mini App (admin)',
+              last_seen: Date.now() / 1000,
+            },
+            {
+              user_id: 518290441,
+              username: 'session_ops',
+              full_name: 'Session Ops',
+              in_bot: true,
+              in_miniapp: true,
+              creating_tdata: true,
+              action: 'создаёт TData / сессию',
+              last_seen: Date.now() / 1000 - 12,
+            },
+            {
+              user_id: 941120554,
+              username: null,
+              full_name: 'Client 941',
+              in_bot: true,
+              in_miniapp: false,
+              creating_tdata: false,
+              action: 'использует бота',
+              last_seen: Date.now() / 1000 - 35,
+            },
+          ],
         },
         licenses: [
           {
@@ -5143,6 +5446,27 @@ const AdminTab: React.FC<{
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (!inTelegram) return;
+    let active = true;
+    const pollStats = async () => {
+      try {
+        const data = await apiFetch<AdminOverviewResponse>('/api/webapp/admin/overview');
+        if (!active) return;
+        setOverview((prev) => (prev ? { ...prev, stats: data.stats, licenses: data.licenses } : data));
+      } catch {
+        // Ignore silent live-refresh errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void pollStats();
+    }, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [inTelegram]);
 
   const handleGrantSubscription = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -5867,7 +6191,27 @@ const AdminTab: React.FC<{
         </button>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <button
+          type="button"
+          onClick={() => setShowOnlineUsers((v) => !v)}
+          className="liquid-glass rounded-2xl p-3.5 text-left col-span-2 sm:col-span-1 hover:border-emerald-400/35 transition"
+        >
+          <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400 flex items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+              Онлайн сейчас
+            </span>
+            <Activity className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+          </div>
+          <div className="font-display text-xl font-semibold text-emerald-300 mt-1 tabular-nums">
+            {overview?.stats.online_total ?? 0}
+          </div>
+          <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5 leading-snug">
+            Бот: {overview?.stats.online_bot ?? 0} · App: {overview?.stats.online_miniapp ?? 0} · TData:{' '}
+            {overview?.stats.online_creating_tdata ?? 0}
+          </div>
+        </button>
         <div className="liquid-glass rounded-2xl p-3.5">
           <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Лицензий</div>
           <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
@@ -5903,6 +6247,60 @@ const AdminTab: React.FC<{
           </div>
         </div>
       </div>
+
+      {showOnlineUsers ? (
+        <div className="liquid-glass rounded-2xl p-3.5 sm:p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-white flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+              Активные пользователи сейчас ({overview?.stats.online_users?.length ?? 0})
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOnlineUsers(false)}
+              className="text-xs text-slate-400 hover:text-white px-2 py-1"
+            >
+              Скрыть
+            </button>
+          </div>
+          {(overview?.stats.online_users?.length ?? 0) === 0 ? (
+            <div className="text-xs text-slate-400">Сейчас активных пользователей нет.</div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {(overview?.stats.online_users ?? []).map((u) => (
+                <div
+                  key={u.user_id}
+                  className="liquid-tile rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono text-white truncate">
+                      {u.username ? `@${u.username}` : u.full_name || `ID ${u.user_id}`}
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">{u.action || 'онлайн'}</div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
+                    {u.creating_tdata ? (
+                      <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-200">
+                        TData
+                      </span>
+                    ) : null}
+                    {u.in_miniapp ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/35 text-emerald-200">
+                        App
+                      </span>
+                    ) : null}
+                    {u.in_bot ? (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200">
+                        Бот
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
 
       <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-4 sm:grid-cols-8 gap-1.5">
         {(
@@ -7879,6 +8277,24 @@ export function App() {
     initTelegramChrome();
     void loadBootstrap();
   }, [loadBootstrap]);
+
+  useEffect(() => {
+    if (!inTelegram) return;
+    const sendPing = () => {
+      void apiFetch<{ ok: boolean }>('/api/webapp/ping', {
+        method: 'POST',
+        body: JSON.stringify({
+          tab: activeTab,
+          creating_tdata: Boolean(activeClearJob && activeClearJob.status === 'running'),
+        }),
+      }).catch(() => {
+        // Ignore transient ping errors
+      });
+    };
+    sendPing();
+    const timer = window.setInterval(sendPing, 25000);
+    return () => window.clearInterval(timer);
+  }, [inTelegram, activeTab, activeClearJob]);
 
   const access = bootstrap?.access ?? DEFAULT_ACCESS;
   const proxy = bootstrap?.proxy ?? DEFAULT_PROXY;
