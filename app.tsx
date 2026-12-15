@@ -4118,6 +4118,9 @@ const AdminTab: React.FC<{
   const [starsPriceDraft, setStarsPriceDraft] = useState('50');
   const [starsCountDraft, setStarsCountDraft] = useState('5');
   const [starsBusy, setStarsBusy] = useState(false);
+  const starsDraftDirtyRef = useRef(false);
+  const uiSettingsRef = useRef(uiSettings);
+  uiSettingsRef.current = uiSettings;
 
   const [rgbDraft, setRgbDraft] = useState<[number, number, number]>(uiSettings.clear_rgb);
   const [rgbSecondaryDraft, setRgbSecondaryDraft] = useState<[number, number, number]>(
@@ -4267,7 +4270,7 @@ const AdminTab: React.FC<{
         ],
         announcements: [],
         recipients_count: 24,
-        ui_settings: uiSettings,
+        ui_settings: uiSettingsRef.current,
         stars_settings: {
           enabled: true,
           stars_price: 50,
@@ -4323,16 +4326,18 @@ const AdminTab: React.FC<{
       }
       if (data.stars_settings) {
         onStarsOfferUpdate?.(data.stars_settings);
-        setStarsEnabledDraft(Boolean(data.stars_settings.enabled));
-        setStarsPriceDraft(String(data.stars_settings.stars_price));
-        setStarsCountDraft(String(data.stars_settings.conversions_count));
+        if (!starsDraftDirtyRef.current) {
+          setStarsEnabledDraft(Boolean(data.stars_settings.enabled));
+          setStarsPriceDraft(String(data.stars_settings.stars_price));
+          setStarsCountDraft(String(data.stars_settings.conversions_count));
+        }
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Не удалось загрузить админ-панель.');
     } finally {
       setLoading(false);
     }
-  }, [inTelegram, onError, onStarsOfferUpdate, onUiSettingsUpdate, uiSettings]);
+  }, [inTelegram, onError, onStarsOfferUpdate, onUiSettingsUpdate]);
 
   useEffect(() => {
     void loadOverview();
@@ -4938,6 +4943,7 @@ const AdminTab: React.FC<{
         updated_at: Date.now() / 1000,
       };
       setOverview((prev) => (prev ? { ...prev, stars_settings: nextOffer } : prev));
+      starsDraftDirtyRef.current = false;
       onStarsOfferUpdate?.(nextOffer);
       hapticNotify('success');
       onNotice(`Preview: ${parsedCount} конв. за ${parsedPrice} ⭐ (${starsEnabledDraft ? 'включено' : 'выключено'}).`);
@@ -4958,6 +4964,7 @@ const AdminTab: React.FC<{
           conversions_count: parsedCount,
         }),
       });
+      starsDraftDirtyRef.current = false;
       onStarsOfferUpdate?.(res.stars_settings);
       setStarsEnabledDraft(Boolean(res.stars_settings.enabled));
       setStarsPriceDraft(String(res.stars_settings.stars_price));
@@ -4990,7 +4997,10 @@ const AdminTab: React.FC<{
 
         <button
           type="button"
-          onClick={loadOverview}
+          onClick={() => {
+            starsDraftDirtyRef.current = false;
+            void loadOverview();
+          }}
           disabled={loading}
           className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs inline-flex items-center gap-1.5 min-h-[42px]"
         >
@@ -6480,6 +6490,7 @@ const AdminTab: React.FC<{
               type="button"
               onClick={() => {
                 hapticImpact('light');
+                starsDraftDirtyRef.current = true;
                 setStarsEnabledDraft((v) => !v);
               }}
               className={`w-full rounded-xl p-3.5 flex items-center justify-between gap-3 text-left transition ${
@@ -6506,33 +6517,43 @@ const AdminTab: React.FC<{
             </button>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-slate-300">Цена пакета (в ⭐)</span>
+              <div className="space-y-1.5">
+                <label htmlFor="admin-stars-price" className="block text-[11px] font-medium text-slate-300">
+                  Цена пакета (в ⭐)
+                </label>
                 <input
-                  type="number"
-                  min={1}
-                  max={100000}
+                  id="admin-stars-price"
+                  type="text"
                   inputMode="numeric"
+                  pattern="[0-9]*"
                   value={starsPriceDraft}
-                  onChange={(e) => setStarsPriceDraft(e.target.value)}
+                  onChange={(e) => {
+                    starsDraftDirtyRef.current = true;
+                    setStarsPriceDraft(e.target.value.replace(/\D/g, ''));
+                  }}
                   className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white min-h-[44px]"
                   placeholder="50"
                 />
-              </label>
+              </div>
 
-              <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-slate-300">Кол-во конвертаций (шт.)</span>
+              <div className="space-y-1.5">
+                <label htmlFor="admin-stars-count" className="block text-[11px] font-medium text-slate-300">
+                  Кол-во конвертаций (шт.)
+                </label>
                 <input
-                  type="number"
-                  min={1}
-                  max={100000}
+                  id="admin-stars-count"
+                  type="text"
                   inputMode="numeric"
+                  pattern="[0-9]*"
                   value={starsCountDraft}
-                  onChange={(e) => setStarsCountDraft(e.target.value)}
+                  onChange={(e) => {
+                    starsDraftDirtyRef.current = true;
+                    setStarsCountDraft(e.target.value.replace(/\D/g, ''));
+                  }}
                   className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white min-h-[44px]"
                   placeholder="5"
                 />
-              </label>
+              </div>
             </div>
 
             {(() => {
