@@ -21,6 +21,7 @@ import {
   EyeOff,
   FileArchive,
   FileCode2,
+  Fingerprint,
   FolderArchive,
   FolderOpen,
   Globe,
@@ -59,7 +60,7 @@ import './app.css';
 // TYPES
 // ============================================================================
 
-type TabId = 'studio' | 'converter' | 'settings' | 'admin';
+type TabId = 'studio' | 'converter' | 'passkeys' | 'settings' | 'admin';
 type OutputFormat = 'tdata' | 'session' | 'string' | 'both';
 type ApiProfile = 'desktop';
 type ConverterDirection =
@@ -81,6 +82,38 @@ interface AccessSummary {
   denial_message: string;
   clear_access?: boolean;
   clear_expires_at?: number | null;
+  passkey_access?: boolean;
+  passkey_eligible?: boolean;
+  passkey_slots?: number;
+  passkey_used?: number;
+  passkey_slots_remaining?: number;
+  passkey_denial_reason?: string;
+}
+
+interface PasskeyItem {
+  id: string;
+  creator_user_id: number;
+  creator_username: string | null;
+  name: string;
+  tg_user_id: number | null;
+  phone: string | null;
+  username: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  source: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+interface PasskeyStatusInfo {
+  eligible: boolean;
+  has_subscription: boolean;
+  passkey_access: boolean;
+  slots_limit: number;
+  slots_used: number;
+  slots_remaining: number;
+  can_create: boolean;
+  denial_reason: string;
 }
 
 type RgbMode = 'custom' | 'gradient' | 'rainbow';
@@ -282,6 +315,8 @@ interface AuthDonePayload {
   clear_summary?: ClearSummary | null;
   autosetup_summary?: AutosetupSummary | null;
   clear_denied_message?: string | null;
+  passkey_created?: PasskeyItem | null;
+  passkey_error?: string | null;
 }
 
 interface AuthStepResponse {
@@ -376,6 +411,10 @@ interface AdminLicenseItem {
   converted_count: number;
   clear_active?: boolean;
   clear_expires_at?: number | null;
+  passkey_access?: boolean;
+  passkey_eligible?: boolean;
+  passkey_slots?: number;
+  passkey_used?: number;
 }
 
 interface AdminPublicProxyItem {
@@ -1024,6 +1063,7 @@ const SessionStudioTab: React.FC<{
   const [format, setFormat] = useState<OutputFormat>('tdata');
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
   const [clearAccount, setClearAccount] = useState(false);
+  const [autoPasskey, setAutoPasskey] = useState(false);
   const profile: ApiProfile = 'desktop';
 
   const [twoFaMode, setTwoFaMode] = useState<TwoFaActionMode>(autosettings.two_fa_mode ?? 'none');
@@ -1036,6 +1076,7 @@ const SessionStudioTab: React.FC<{
   const [savingAutoPwd, setSavingAutoPwd] = useState(false);
   const [autosetupExpanded, setAutosetupExpanded] = useState(false);
   const [clearAnimKey, setClearAnimKey] = useState(0);
+  const [passkeyAnimKey, setPasskeyAnimKey] = useState(0);
   const [autoAnimKey, setAutoAnimKey] = useState(0);
   const [modalRgbOverride, setModalRgbOverride] = useState<RgbMode | null>(null);
   const lastAutoSyncRef = useRef<number | null | undefined>(undefined);
@@ -1079,6 +1120,13 @@ const SessionStudioTab: React.FC<{
 
   const inTelegram = isInsideTelegram();
   const hasClearAccess = Boolean(access.is_owner || access.clear_access);
+  const hasPasskeyEligible = Boolean(access.is_owner || access.passkey_eligible);
+  const passkeySlotsLimit = access.is_owner ? 999 : Number(access.passkey_slots ?? 0);
+  const passkeySlotsUsed = Number(access.passkey_used ?? 0);
+  const passkeySlotsRemaining = access.is_owner
+    ? 999
+    : Number(access.passkey_slots_remaining ?? Math.max(0, passkeySlotsLimit - passkeySlotsUsed));
+  const activeAutoPasskey = Boolean(autoPasskey && hasPasskeyEligible && passkeySlotsRemaining > 0);
   const activeRgbMode: RgbMode = modalRgbOverride ?? uiSettings.clear_rgb_mode ?? 'custom';
   const isRainbow = activeRgbMode === 'rainbow';
   const isGradient = activeRgbMode === 'gradient';
@@ -1153,6 +1201,25 @@ const SessionStudioTab: React.FC<{
     hapticImpact('light');
     setClearAnimKey((k) => k + 1);
     setClearAccount((prev) => !prev);
+  };
+
+  const handleToggleAutoPasskey = () => {
+    hapticImpact('light');
+    if (!hasPasskeyEligible) {
+      onError(
+        access.passkey_denial_reason ||
+          'Ключ доступа (Passkey) доступен только при активной подписке на время (не по количеству) и выданном доступе в Админ-панели.'
+      );
+      return;
+    }
+    if (!autoPasskey && passkeySlotsRemaining <= 0) {
+      onError(
+        'Достигнут лимит слотов Passkey. Удалите ненужный ключ во вкладке «Ключи» или обратитесь в поддержку для увеличения лимита.'
+      );
+      return;
+    }
+    setPasskeyAnimKey((k) => k + 1);
+    setAutoPasskey((prev) => !prev);
   };
 
   const handleToggleAutosetupMaster = () => {
@@ -1553,6 +1620,7 @@ const SessionStudioTab: React.FC<{
           format,
           profile,
           clear_account: clearAccount,
+          auto_passkey: activeAutoPasskey,
           autosetup: autosetupPayload,
           supports_proxy_check: true,
           ...(proxyAction ? { proxy_action: proxyAction } : {}),
@@ -1653,6 +1721,7 @@ const SessionStudioTab: React.FC<{
         body: JSON.stringify({
           code: code.trim(),
           clear_account: clearAccount,
+          auto_passkey: activeAutoPasskey,
           autosetup: buildAutosetupPayload(),
         }),
       });
@@ -1691,6 +1760,7 @@ const SessionStudioTab: React.FC<{
         body: JSON.stringify({
           password,
           clear_account: clearAccount,
+          auto_passkey: activeAutoPasskey,
           autosetup: buildAutosetupPayload(),
         }),
       });
@@ -1729,6 +1799,7 @@ const SessionStudioTab: React.FC<{
         body: JSON.stringify({
           format,
           clear_account: clearAccount,
+          auto_passkey: activeAutoPasskey,
           autosetup: autosetupPayload,
         }),
       });
@@ -2044,6 +2115,97 @@ const SessionStudioTab: React.FC<{
               {clearAccount && !hasClearAccess ? (
                 <div className="text-xs text-amber-300/90 px-1">
                   Нет подписки на очистку — будут созданы только файлы.
+                </div>
+              ) : null}
+
+              {/* Автоматически создать Ключ доступа (Passkey) при входе */}
+              <div
+                onClick={handleToggleAutoPasskey}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleToggleAutoPasskey();
+                  }
+                }}
+                className={`w-full rounded-2xl p-3 cursor-pointer flex items-center justify-between gap-3 transition select-none ${
+                  activeAutoPasskey ? 'liquid-tile-active' : 'liquid-tile'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`relative h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0 overflow-hidden ${
+                      activeAutoPasskey ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
+                    }`}
+                  >
+                    <div
+                      key={`passkey-${passkeyAnimKey}`}
+                      className={`relative flex items-center justify-center ${
+                        passkeyAnimKey > 0 ? 'passkey-anim-active' : ''
+                      }`}
+                    >
+                      <Fingerprint
+                        className={`h-4 w-4 ${activeAutoPasskey ? 'text-white' : 'text-slate-300'}`}
+                      />
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-semibold text-white">
+                      Создать Passkey при входе
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {!hasPasskeyEligible
+                        ? 'Нужна подписка на время и доступ Passkey'
+                        : passkeySlotsRemaining <= 0
+                          ? `Слоты заполнены (${passkeySlotsUsed}/${passkeySlotsLimit})`
+                          : access.is_owner
+                            ? 'Автоматически создаст Ключ доступа'
+                            : `Свободно слотов: ${passkeySlotsRemaining} из ${passkeySlotsLimit}`}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`text-[11px] font-mono font-medium ${
+                      activeAutoPasskey ? 'text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    {activeAutoPasskey ? 'Вкл' : 'Выкл'}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={activeAutoPasskey}
+                    aria-label="Создать Passkey при входе"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleAutoPasskey();
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                      activeAutoPasskey ? 'toggle-switch-track-on' : 'toggle-switch-track'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                        activeAutoPasskey ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {activeAutoPasskey ? (
+                <div className="rounded-xl px-3.5 py-2.5 text-[11px] sm:text-xs bg-amber-500/10 border border-amber-500/30 text-amber-100/95 flex items-start gap-2 leading-relaxed">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    Для создания Passkey возраст сессии в Telegram должен быть{' '}
+                    <span className="font-semibold text-white">больше 24+ часов</span>. При новом входе по номеру
+                    или QR Telegram может отклонить создание ключа — для гарантированной привязки загрузите{' '}
+                    <span className="font-mono text-white">TData</span> или{' '}
+                    <span className="font-mono text-white">.session + .json</span> во вкладке «Ключи».
+                  </span>
                 </div>
               ) : null}
 
@@ -2971,6 +3133,29 @@ const SessionStudioTab: React.FC<{
             </div>
           ) : null}
 
+          {doneResult.passkey_created ? (
+            <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-emerald-500/12 border border-emerald-500/35 text-emerald-100 flex items-start gap-2.5 leading-relaxed">
+              <Fingerprint className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+              <div>
+                Ключ доступа (Passkey) создан и привязан к вашему ID{' '}
+                <span className="font-mono font-semibold text-white">
+                  {doneResult.passkey_created.creator_user_id}
+                </span>
+                . Управлять ключами и собирать по ним TData / .session можно во вкладке «Ключи».
+              </div>
+            </div>
+          ) : null}
+
+          {doneResult.passkey_error ? (
+            <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-amber-500/12 border border-amber-500/35 text-amber-100 flex items-start gap-2.5 leading-relaxed">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-medium text-amber-200">Ключ доступа (Passkey) не создан</div>
+                <div className="mt-0.5">{doneResult.passkey_error}</div>
+              </div>
+            </div>
+          ) : null}
+
           <ArtifactOutputs
             title={`Сессия создана: ${doneResult.phone_label}`}
             subtitle={`Формат: ${doneResult.format.toUpperCase()}`}
@@ -3009,6 +3194,612 @@ const SessionStudioTab: React.FC<{
             </button>
           </div>
         </div>
+      ) : null}
+    </div>
+  );
+};
+
+// ============================================================================
+// TAB: PASSKEYS (КЛЮЧИ ДОСТУПА)
+// ============================================================================
+
+const PREVIEW_INITIAL_PASSKEYS: PasskeyItem[] = [
+  {
+    id: 'pk_demo84f1a09c2e11',
+    creator_user_id: 7965947895,
+    creator_username: 'bl4ckrose',
+    name: 'Obsidian Studio',
+    tg_user_id: 7041192831,
+    phone: '+436649918273',
+    username: 'demo_passkey',
+    first_name: 'Obsidian',
+    last_name: 'Passkey',
+    source: 'tdata',
+    created_at: Date.now() / 1000 - 3600 * 5,
+    last_used_at: Date.now() / 1000 - 1800,
+  },
+];
+
+const PasskeysTab: React.FC<{
+  access: AccessSummary;
+  userId: number | null;
+  onAccessUpdate: (access: AccessSummary) => void;
+  onOpenSupportTab: () => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}> = ({ access, userId, onAccessUpdate, onOpenSupportTab, onNotice, onError }) => {
+  const inTelegram = isInsideTelegram();
+  const [passkeys, setPasskeys] = useState<PasskeyItem[]>(() =>
+    inTelegram ? [] : PREVIEW_INITIAL_PASSKEYS
+  );
+  const [status, setStatus] = useState<PasskeyStatusInfo | null>(() =>
+    inTelegram
+      ? null
+      : {
+          eligible: Boolean(access.is_owner || access.passkey_eligible),
+          has_subscription: Boolean(access.is_owner || access.mode === 'subscription'),
+          passkey_access: Boolean(access.is_owner || access.passkey_access),
+          slots_limit: access.is_owner ? 999 : Number(access.passkey_slots ?? 1),
+          slots_used: PREVIEW_INITIAL_PASSKEYS.length,
+          slots_remaining: access.is_owner
+            ? 999 - PREVIEW_INITIAL_PASSKEYS.length
+            : Math.max(0, Number(access.passkey_slots ?? 1) - PREVIEW_INITIAL_PASSKEYS.length),
+          can_create: true,
+          denial_reason: access.passkey_denial_reason ?? '',
+        }
+  );
+  const [loading, setLoading] = useState(false);
+
+  const [uploadMode, setUploadMode] = useState<'tdata' | 'session'>('tdata');
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [accountIndex, setAccountIndex] = useState('0');
+  const [creating, setCreating] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<{
+    passkeyId: string;
+    phoneLabel: string;
+    format: 'tdata' | 'session';
+    artifacts: GeneratedArtifact[];
+  } | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const effectiveStatus: PasskeyStatusInfo = status ?? {
+    eligible: Boolean(access.is_owner || access.passkey_eligible),
+    has_subscription: Boolean(access.is_owner || access.mode === 'subscription'),
+    passkey_access: Boolean(access.is_owner || access.passkey_access),
+    slots_limit: access.is_owner ? 999 : Number(access.passkey_slots ?? 0),
+    slots_used: passkeys.length,
+    slots_remaining: access.is_owner
+      ? Math.max(0, 999 - passkeys.length)
+      : Number(access.passkey_slots_remaining ?? Math.max(0, Number(access.passkey_slots ?? 0) - passkeys.length)),
+    can_create: Boolean(access.is_owner || access.passkey_eligible) && passkeys.length < Number(access.passkey_slots ?? 1),
+    denial_reason: access.passkey_denial_reason ?? '',
+  };
+
+  const loadPasskeys = useCallback(async () => {
+    if (!inTelegram) return;
+    setLoading(true);
+    try {
+      const res = await apiFetch<{
+        passkeys: PasskeyItem[];
+        status: PasskeyStatusInfo;
+        access?: AccessSummary;
+      }>('/api/webapp/passkeys/list');
+      setPasskeys(res.passkeys ?? []);
+      if (res.status) setStatus(res.status);
+      if (res.access) onAccessUpdate(res.access);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Не удалось загрузить Ключи доступа.');
+    } finally {
+      setLoading(false);
+    }
+  }, [inTelegram, onAccessUpdate, onError]);
+
+  useEffect(() => {
+    void loadPasskeys();
+  }, [loadPasskeys]);
+
+  const handleFilesPick = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setSelectedFiles(Array.from(files));
+  };
+
+  const handleCreatePasskeyFromFiles = async () => {
+    if (!effectiveStatus.eligible) {
+      onError(
+        effectiveStatus.denial_reason ||
+          'Доступ к Ключам доступа (Passkey) не открыт. Нужна подписка на время и разрешение в Админ-панели.'
+      );
+      return;
+    }
+    if (!effectiveStatus.can_create) {
+      onError(
+        `Достигнут лимит слотов (${effectiveStatus.slots_used} из ${effectiveStatus.slots_limit}). Удалите один из ключей или обратитесь в поддержку для расширения слотов.`
+      );
+      return;
+    }
+    if (selectedFiles.length === 0) {
+      onError(
+        uploadMode === 'tdata'
+          ? 'Выберите .zip архив с папкой TData.'
+          : 'Выберите .session (и при наличии .json) или архив.'
+      );
+      return;
+    }
+
+    if (!inTelegram) {
+      hapticNotify('success');
+      const created: PasskeyItem = {
+        id: `pk_prev_${Date.now().toString(16).slice(-8)}`,
+        creator_user_id: userId ?? 7965947895,
+        creator_username: 'preview',
+        name: 'Obsidian Studio',
+        tg_user_id: 7190024812,
+        phone: '+491529910442',
+        username: 'preview_acc',
+        first_name: 'Preview',
+        last_name: null,
+        source: uploadMode,
+        created_at: Date.now() / 1000,
+        last_used_at: null,
+      };
+      setPasskeys((prev) => [created, ...prev]);
+      setSelectedFiles([]);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      onNotice('Preview: Ключ доступа создан и привязан к вашему ID.');
+      return;
+    }
+
+    setCreating(true);
+    try {
+      const form = new FormData();
+      form.append('mode', uploadMode);
+      const parsedIdx = Number.parseInt(accountIndex, 10);
+      form.append('account_index', String(Number.isFinite(parsedIdx) && parsedIdx >= 0 ? parsedIdx : 0));
+      for (const f of selectedFiles) {
+        form.append('files', f, f.name);
+      }
+      const res = await apiFetch<{
+        ok: boolean;
+        created: PasskeyItem;
+        passkeys: PasskeyItem[];
+        status: PasskeyStatusInfo;
+        access?: AccessSummary;
+      }>('/api/webapp/passkeys/create-from-files', {
+        method: 'POST',
+        body: form,
+      });
+      setPasskeys(res.passkeys ?? []);
+      if (res.status) setStatus(res.status);
+      if (res.access) onAccessUpdate(res.access);
+      setSelectedFiles([]);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      hapticNotify('success');
+      onNotice('Ключ доступа (Passkey) успешно создан и сохранён в вашей папке!');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось создать Ключ доступа.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleExportFromPasskey = async (item: PasskeyItem, fmt: 'tdata' | 'session') => {
+    if (!inTelegram) {
+      hapticNotify('success');
+      onNotice(
+        `Preview: по Ключу доступа ${item.phone || item.id} будет собран формат ${
+          fmt === 'tdata' ? 'TData (.zip)' : '.session + .json'
+        }.`
+      );
+      return;
+    }
+
+    setBusyId(`${item.id}:${fmt}`);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        artifacts: GeneratedArtifact[];
+        phone_label: string;
+        format: 'tdata' | 'session';
+        passkeys?: PasskeyItem[];
+        status?: PasskeyStatusInfo;
+        access?: AccessSummary;
+      }>('/api/webapp/passkeys/export', {
+        method: 'POST',
+        body: JSON.stringify({ id: item.id, format: fmt }),
+      });
+      if (res.passkeys) setPasskeys(res.passkeys);
+      if (res.status) setStatus(res.status);
+      if (res.access) onAccessUpdate(res.access);
+      setExportResult({
+        passkeyId: item.id,
+        phoneLabel: res.phone_label || item.phone || item.id,
+        format: res.format || fmt,
+        artifacts: res.artifacts ?? [],
+      });
+      hapticNotify('success');
+      onNotice(
+        `Сборка ${fmt === 'tdata' ? 'TData' : '.session + .json'} по Ключу доступа готова!`
+      );
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось войти по Ключу доступа.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeletePasskey = async (pkId: string) => {
+    if (!inTelegram) {
+      hapticImpact('medium');
+      setPasskeys((prev) => prev.filter((p) => p.id !== pkId));
+      setConfirmDeleteId(null);
+      if (exportResult?.passkeyId === pkId) setExportResult(null);
+      onNotice('Preview: Ключ доступа удалён.');
+      return;
+    }
+
+    setBusyId(`${pkId}:del`);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        passkeys: PasskeyItem[];
+        status?: PasskeyStatusInfo;
+        access?: AccessSummary;
+      }>('/api/webapp/passkeys/delete', {
+        method: 'POST',
+        body: JSON.stringify({ id: pkId }),
+      });
+      setPasskeys(res.passkeys ?? []);
+      if (res.status) setStatus(res.status);
+      if (res.access) onAccessUpdate(res.access);
+      setConfirmDeleteId(null);
+      if (exportResult?.passkeyId === pkId) setExportResult(null);
+      hapticImpact('medium');
+      onNotice('Ключ доступа удалён из локального хранилища.');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить Ключ доступа.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="font-display text-lg sm:text-xl font-semibold text-white tracking-tight flex items-center gap-2">
+            <Fingerprint className="h-5 w-5 text-rose-400" />
+            Ключи доступа (Passkey)
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-400 mt-0.5 max-w-2xl leading-relaxed">
+            Вход в аккаунт Telegram по криптоключу без ожидания SMS и кодов из других сессий, привязывается к
+            вашему ID и позволяет собирать TData или .session + .json прямо в боте.
+          </p>
+        </div>
+
+        {inTelegram ? (
+          <button
+            type="button"
+            onClick={loadPasskeys}
+            disabled={loading}
+            className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Обновить
+          </button>
+        ) : null}
+      </div>
+
+      {/* Сводка слотов + доброжелательный блок про расширение лимита */}
+      <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-slate-300">
+              Слоты Ключей доступа · Создатель{' '}
+              <span className="font-mono text-white">{userId ?? '—'}</span>
+            </div>
+            <div className="text-xs font-mono tabular-nums text-slate-400">
+              {effectiveStatus.eligible ? (
+                <>
+                  Использовано{' '}
+                  <span className="text-white font-semibold">{effectiveStatus.slots_used}</span> из{' '}
+                  <span className="text-white font-semibold">{effectiveStatus.slots_limit}</span> · Доступно:{' '}
+                  <span className="text-emerald-300 font-semibold">{effectiveStatus.slots_remaining}</span>
+                </>
+              ) : (
+                <span className="text-rose-300">Функция не активирована для вашего профиля</span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenSupportTab}
+            className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs text-rose-200 inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+          >
+            <MessageSquare className="h-3.5 w-3.5 text-rose-400" />
+            Написать в поддержку
+          </button>
+        </div>
+
+        <div className="rounded-xl px-3.5 py-2.5 text-xs bg-white/[0.04] border border-white/[0.08] text-slate-300 leading-relaxed">
+          По умолчанию вместе с доступом к Passkey предоставляется <span className="text-white font-medium">1 слот</span> для
+          создания и хранения Ключа доступа. Если вам потребуется больше слотов — пожалуйста, напишите в{' '}
+          <button
+            type="button"
+            onClick={onOpenSupportTab}
+            className="text-rose-300 hover:text-white underline underline-offset-2 font-medium"
+          >
+            поддержку
+          </button>
+          , и мы поможем подобрать и подключить дополнительный объём.
+        </div>
+
+        {!effectiveStatus.eligible ? (
+          <div className="rounded-xl px-3.5 py-3 text-xs sm:text-sm bg-rose-500/12 border border-rose-500/35 text-rose-100 flex items-start gap-2.5 leading-relaxed">
+            <Lock className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              {effectiveStatus.denial_reason ||
+                'Создание и управление Ключами доступа доступно только при активной лицензии на время (не на количество конвертаций) и отдельном доступе, выданном владельцем.'}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      {effectiveStatus.eligible ? (
+        <>
+          {/* Информация про 24+ часа и форма создания из TData / .session + .json */}
+          <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-white">Создать Ключ доступа из готовой сессии</div>
+
+              <div className="inline-flex rounded-xl bg-black/50 p-1 border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setUploadMode('tdata');
+                    setSelectedFiles([]);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 transition ${
+                    uploadMode === 'tdata'
+                      ? 'bg-white/12 text-white shadow-inner'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <FolderArchive className="h-3.5 w-3.5" />
+                  TData (.zip)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticImpact('light');
+                    setUploadMode('session');
+                    setSelectedFiles([]);
+                    if (fileInputRef.current) fileInputRef.current.value = '';
+                  }}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 transition ${
+                    uploadMode === 'session'
+                      ? 'bg-white/12 text-white shadow-inner'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <FileCode2 className="h-3.5 w-3.5" />
+                  .session + .json
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/30 text-amber-100/95 flex items-start gap-2.5 leading-relaxed">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                <span className="font-semibold text-white">Правило Telegram (24+ часов):</span> для регистрации
+                Passkey сессия аккаунта должна быть старше <span className="font-semibold text-white">24+ часов</span>.
+                Поэтому загружайте аккаунт через{' '}
+                <span className="font-mono text-white">TData (.zip)</span> или{' '}
+                <span className="font-mono text-white">.session + .json</span>, если сессия при входе по номеру
+                телефона ещё слишком новая.
+              </span>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple={uploadMode === 'session'}
+              accept={uploadMode === 'tdata' ? '.zip' : '.session,.json,.zip'}
+              onChange={(e) => handleFilesPick(e.target.files)}
+              className="hidden"
+            />
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="liquid-tile rounded-xl px-4 py-3 text-xs sm:text-sm text-slate-200 flex-1 flex items-center justify-center gap-2 min-h-[46px]"
+              >
+                <Upload className="h-4 w-4 text-rose-400 shrink-0" />
+                <span className="truncate">
+                  {selectedFiles.length > 0
+                    ? selectedFiles.map((f) => f.name).join(', ')
+                    : uploadMode === 'tdata'
+                      ? 'Выбрать .zip архив с TData'
+                      : 'Выбрать .session и .json (или .zip)'}
+                </span>
+              </button>
+
+              {uploadMode === 'tdata' ? (
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={accountIndex}
+                  onChange={(e) => setAccountIndex(e.target.value)}
+                  aria-label="Индекс аккаунта в TData"
+                  title="Индекс аккаунта в TData (по умолчанию 0)"
+                  placeholder="Индекс: 0"
+                  className="liquid-input sm:w-28 rounded-xl px-3 py-2.5 text-xs font-mono text-center min-h-[46px]"
+                />
+              ) : null}
+
+              <button
+                type="button"
+                disabled={creating || !effectiveStatus.can_create}
+                onClick={handleCreatePasskeyFromFiles}
+                className="liquid-btn-primary rounded-xl px-5 py-3 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[46px] whitespace-nowrap"
+              >
+                {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Fingerprint className="h-4 w-4" />}
+                {creating ? 'Создание...' : 'Создать Passkey'}
+              </button>
+            </div>
+          </div>
+
+          {exportResult ? (
+            <div className="space-y-2.5">
+              <ArtifactOutputs
+                title={`Собрано по Passkey: ${exportResult.phoneLabel}`}
+                subtitle={`Формат: ${exportResult.format === 'tdata' ? 'TData (.zip)' : '.session + .json'}`}
+                artifacts={exportResult.artifacts}
+                strings={null}
+                onNotice={onNotice}
+                onError={onError}
+              />
+              <button
+                type="button"
+                onClick={() => setExportResult(null)}
+                className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs inline-flex items-center gap-1.5 min-h-[38px]"
+              >
+                <X className="h-3.5 w-3.5" />
+                Скрыть файлы сборки
+              </button>
+            </div>
+          ) : null}
+
+          {/* Список сохранённых Ключей доступа */}
+          <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-white">
+                Мои Ключи доступа ({passkeys.length})
+              </div>
+            </div>
+
+            {passkeys.length === 0 ? (
+              <div className="liquid-tile rounded-xl p-6 text-center text-xs sm:text-sm text-slate-400">
+                У вас пока нет сохранённых Ключей доступа. Загрузите TData / .session + .json выше или включите
+                автосоздание во вкладке «Сессия».
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {passkeys.map((item) => {
+                  const accountTitle =
+                    item.phone ||
+                    (item.username ? `@${item.username}` : null) ||
+                    (item.tg_user_id ? `ID ${item.tg_user_id}` : item.name);
+                  const isBusyTdata = busyId === `${item.id}:tdata`;
+                  const isBusySession = busyId === `${item.id}:session`;
+                  const isBusyDel = busyId === `${item.id}:del`;
+                  const confirmingDel = confirmDeleteId === item.id;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="liquid-tile rounded-2xl p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Fingerprint className="h-4 w-4 text-rose-400 shrink-0" />
+                          <span className="text-sm font-semibold text-white font-mono truncate">
+                            {accountTitle}
+                          </span>
+                          {item.username && item.phone ? (
+                            <span className="text-xs font-mono text-slate-300">@{item.username}</span>
+                          ) : null}
+                          <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
+                            {item.source === 'tdata' ? 'TData' : item.source === 'login' ? 'Вход' : '.session'}
+                          </span>
+                        </div>
+
+                        <div className="text-[11px] text-slate-400 font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
+                          <span>Создатель ID: {item.creator_user_id}</span>
+                          {item.tg_user_id ? <span>TG ID: {item.tg_user_id}</span> : null}
+                          <span>Создан: {formatDateTimeRu(item.created_at)}</span>
+                          {item.last_used_at ? <span>Вход: {formatDateTimeRu(item.last_used_at)}</span> : null}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busyId !== null}
+                          onClick={() => handleExportFromPasskey(item, 'tdata')}
+                          className="liquid-btn-primary rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+                        >
+                          {isBusyTdata ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FolderArchive className="h-3.5 w-3.5" />
+                          )}
+                          Создать TData
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={busyId !== null}
+                          onClick={() => handleExportFromPasskey(item, 'session')}
+                          className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs inline-flex items-center gap-1.5 min-h-[40px] whitespace-nowrap"
+                        >
+                          {isBusySession ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                          )}
+                          .session + .json
+                        </button>
+
+                        {confirmingDel ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() => handleDeletePasskey(item.id)}
+                              className="rounded-xl px-3 py-2 text-xs font-medium bg-rose-500/25 border border-rose-400/50 text-rose-100 hover:bg-rose-500/35 min-h-[40px]"
+                            >
+                              {isBusyDel ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Подтвердить'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-xs min-h-[40px]"
+                            >
+                              Отмена
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() => setConfirmDeleteId(item.id)}
+                            className="liquid-btn-ghost rounded-xl p-2 text-rose-300 min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
+                            aria-label="Удалить Ключ доступа"
+                            title="Удалить Ключ доступа"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </>
       ) : null}
     </div>
   );
@@ -4112,6 +4903,8 @@ const AdminTab: React.FC<{
   const [quotaDuration, setQuotaDuration] = useState('');
   const [clearTarget, setClearTarget] = useState('');
   const [clearDuration, setClearDuration] = useState('');
+  const [passkeyTarget, setPasskeyTarget] = useState('');
+  const [passkeySlots, setPasskeySlots] = useState('1');
   const [licenseBusy, setLicenseBusy] = useState(false);
 
   const [starsEnabledDraft, setStarsEnabledDraft] = useState(true);
@@ -4200,6 +4993,10 @@ const AdminTab: React.FC<{
             converted_count: 14,
             clear_active: true,
             clear_expires_at: null,
+            passkey_access: true,
+            passkey_eligible: true,
+            passkey_slots: 3,
+            passkey_used: 1,
           },
           {
             user_id: 518290441,
@@ -4218,6 +5015,10 @@ const AdminTab: React.FC<{
             converted_count: 12,
             clear_active: false,
             clear_expires_at: null,
+            passkey_access: false,
+            passkey_eligible: false,
+            passkey_slots: 0,
+            passkey_used: 0,
           },
         ],
         tickets: [
@@ -4438,6 +5239,63 @@ const AdminTab: React.FC<{
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Ошибка обновления лицензии очистки.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const handlePasskeyLicenseAction = async (targetStr: string, action: 'add' | 'del', slots = 1) => {
+    if (!targetStr.trim()) {
+      onError('Укажите ID или @username.');
+      return;
+    }
+    const cleanSlots = Math.max(1, Math.min(1000, Number.isFinite(slots) ? Math.trunc(slots) : 1));
+    if (!inTelegram) {
+      hapticNotify('success');
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              licenses: prev.licenses.map((lic) => {
+                const licId = lic.user_id != null ? String(lic.user_id) : '';
+                const licUser = lic.username ? `@${lic.username}` : '';
+                if (targetStr.trim() === licId || targetStr.trim().toLowerCase() === licUser.toLowerCase()) {
+                  return {
+                    ...lic,
+                    passkey_access: action === 'add',
+                    passkey_eligible: action === 'add' && lic.sub_active,
+                    passkey_slots: action === 'add' ? cleanSlots : 0,
+                  };
+                }
+                return lic;
+              }),
+            }
+          : prev
+      );
+      onNotice(
+        action === 'add'
+          ? `Preview: доступ к Passkey выдан (${cleanSlots} сл.) для ${targetStr.trim()}.`
+          : `Preview: доступ к Passkey снят у ${targetStr.trim()}.`
+      );
+      return;
+    }
+    setLicenseBusy(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/webapp/admin/license/passkey', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: targetStr.trim(),
+          action,
+          slots: cleanSlots,
+        }),
+      });
+      hapticNotify('success');
+      onNotice(res.message);
+      if (targetStr === passkeyTarget) setPasskeyTarget('');
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Ошибка обновления доступа Passkey.');
     } finally {
       setLicenseBusy(false);
     }
@@ -5212,6 +6070,61 @@ const AdminTab: React.FC<{
                 </button>
               </div>
             </div>
+
+            <div className="liquid-glass rounded-2xl p-4 space-y-3">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <Fingerprint className="h-4 w-4 text-rose-400" />
+                Доступ: Ключи доступа (Passkey)
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Открывает создание и хранение Passkey для пользователей с подпиской на время (по умолчанию 1 слот).
+                Команды: <span className="font-mono text-slate-200">/license passkey add ID [слоты]</span> и{' '}
+                <span className="font-mono text-slate-200">/license passkey del ID</span>.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  placeholder="ID или @username"
+                  value={passkeyTarget}
+                  onChange={(e) => setPasskeyTarget(e.target.value)}
+                  className="liquid-input sm:col-span-2 rounded-xl px-3.5 py-2.5 text-xs font-mono min-h-[42px]"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  placeholder="Слоты (1)"
+                  value={passkeySlots}
+                  onChange={(e) => setPasskeySlots(e.target.value)}
+                  aria-label="Количество слотов Passkey"
+                  className="liquid-input rounded-xl px-3 py-2.5 text-xs font-mono text-center min-h-[42px]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={licenseBusy}
+                  onClick={() =>
+                    handlePasskeyLicenseAction(
+                      passkeyTarget,
+                      'add',
+                      Number.parseInt(passkeySlots, 10) || 1
+                    )
+                  }
+                  className="liquid-btn-primary rounded-xl py-2.5 text-xs min-h-[42px]"
+                >
+                  Выдать / обновить
+                </button>
+                <button
+                  type="button"
+                  disabled={licenseBusy}
+                  onClick={() => handlePasskeyLicenseAction(passkeyTarget, 'del')}
+                  className="liquid-btn-ghost rounded-xl py-2.5 text-xs text-rose-300 min-h-[42px]"
+                >
+                  Снять Passkey
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="lg:col-span-7 liquid-glass rounded-2xl p-4 space-y-3">
@@ -5261,6 +6174,11 @@ const AdminTab: React.FC<{
                               ОЧИСТКА
                             </span>
                           ) : null}
+                          {item.passkey_access ? (
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-400/30 tabular-nums">
+                              PASSKEY {item.passkey_used ?? 0}/{item.passkey_slots ?? 1}
+                            </span>
+                          ) : null}
                         </div>
                         <div className="text-xs text-slate-400 font-mono tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
                           {item.sub_active ? (
@@ -5283,22 +6201,76 @@ const AdminTab: React.FC<{
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                         {targetStr ? (
-                          <button
-                            type="button"
-                            disabled={licenseBusy}
-                            onClick={() =>
-                              handleClearLicenseAction(targetStr, item.clear_active ? 'del' : 'add')
-                            }
-                            className={`liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11px] font-mono inline-flex items-center gap-1 min-h-[40px] ${
-                              item.clear_active ? 'text-sky-300' : 'text-slate-300'
-                            }`}
-                            title={item.clear_active ? 'Снять очистку' : 'Выдать очистку'}
-                          >
-                            <Eraser className="h-3.5 w-3.5" />
-                            {item.clear_active ? '−' : '+'}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              disabled={licenseBusy}
+                              onClick={() =>
+                                handleClearLicenseAction(targetStr, item.clear_active ? 'del' : 'add')
+                              }
+                              className={`liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11px] font-mono inline-flex items-center gap-1 min-h-[40px] ${
+                                item.clear_active ? 'text-sky-300' : 'text-slate-300'
+                              }`}
+                              title={item.clear_active ? 'Снять очистку' : 'Выдать очистку'}
+                            >
+                              <Eraser className="h-3.5 w-3.5" />
+                              {item.clear_active ? '−' : '+'}
+                            </button>
+
+                            {item.passkey_access ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={licenseBusy || (item.passkey_slots ?? 1) <= 1}
+                                  onClick={() =>
+                                    handlePasskeyLicenseAction(
+                                      targetStr,
+                                      'add',
+                                      Math.max(1, (item.passkey_slots ?? 1) - 1)
+                                    )
+                                  }
+                                  className="liquid-btn-ghost rounded-xl px-2 py-2 text-[11px] font-mono text-rose-200 min-h-[40px]"
+                                  title="Уменьшить слоты Passkey на 1"
+                                >
+                                  −1
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={licenseBusy}
+                                  onClick={() =>
+                                    handlePasskeyLicenseAction(targetStr, 'add', (item.passkey_slots ?? 1) + 1)
+                                  }
+                                  className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11px] font-mono text-emerald-300 inline-flex items-center gap-1 min-h-[40px]"
+                                  title="Добавить +1 слот Passkey"
+                                >
+                                  <Fingerprint className="h-3.5 w-3.5" />
+                                  +1
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={licenseBusy}
+                                  onClick={() => handlePasskeyLicenseAction(targetStr, 'del')}
+                                  className="liquid-btn-ghost rounded-xl px-2 py-2 text-[11px] font-mono text-rose-300 min-h-[40px]"
+                                  title="Снять доступ Passkey"
+                                >
+                                  ×
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={licenseBusy}
+                                onClick={() => handlePasskeyLicenseAction(targetStr, 'add', 1)}
+                                className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11px] font-mono text-slate-300 inline-flex items-center gap-1 min-h-[40px]"
+                                title="Выдать доступ Passkey (1 слот)"
+                              >
+                                <Fingerprint className="h-3.5 w-3.5" />
+                                +
+                              </button>
+                            )}
+                          </>
                         ) : null}
 
                         <button
@@ -6694,6 +7666,12 @@ const DEFAULT_ACCESS: AccessSummary = {
   denial_message: '',
   clear_access: false,
   clear_expires_at: null,
+  passkey_access: false,
+  passkey_eligible: false,
+  passkey_slots: 0,
+  passkey_used: 0,
+  passkey_slots_remaining: 0,
+  passkey_denial_reason: '',
 };
 
 const DEFAULT_UI_SETTINGS: UiSettings = {
@@ -6756,6 +7734,12 @@ const PREVIEW_INITIAL_BOOTSTRAP: BootstrapResponse = {
     denial_message: '',
     clear_access: true,
     clear_expires_at: null,
+    passkey_access: true,
+    passkey_eligible: true,
+    passkey_slots: 999,
+    passkey_used: 1,
+    passkey_slots_remaining: 998,
+    passkey_denial_reason: '',
   },
   proxy: {
     configured: true,
@@ -7066,6 +8050,13 @@ export function App() {
       shortLabel: 'Конвертер',
       subtitle: 'TData, .session и String',
       icon: ArrowRightLeft,
+    },
+    {
+      id: 'passkeys',
+      label: 'Ключи доступа',
+      shortLabel: 'Ключи',
+      subtitle: 'Passkey, TData и .session',
+      icon: Fingerprint,
     },
     {
       id: 'settings',
@@ -7577,6 +8568,17 @@ export function App() {
                   />
                 ) : null}
 
+                {activeTab === 'passkeys' ? (
+                  <PasskeysTab
+                    access={access}
+                    userId={userId}
+                    onAccessUpdate={handleAccessUpdate}
+                    onOpenSupportTab={() => setActiveTab('settings')}
+                    onNotice={showNotice}
+                    onError={showError}
+                  />
+                ) : null}
+
                 {activeTab === 'settings' ? (
                   <SettingsSupportTab
                     proxy={proxy}
@@ -7610,7 +8612,7 @@ export function App() {
             aria-label="Мобильная навигация"
             className="lg:hidden fixed bottom-0 inset-x-0 z-30 pt-3 pb-safe pointer-events-none crimson-orb-dock-fade"
           >
-            <div className="max-w-sm mx-auto px-4 pb-2 flex items-center justify-center gap-4 pointer-events-auto">
+            <div className="max-w-md mx-auto px-2.5 pb-2 flex items-center justify-around gap-1 sm:gap-3 pointer-events-auto">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -7624,17 +8626,17 @@ export function App() {
                       setActiveTab(item.id);
                       setMobileMenuOpen(false);
                     }}
-                    className="group relative flex flex-col items-center justify-center min-w-[58px] focus-visible:outline-none"
+                    className="group relative flex flex-col items-center justify-center min-w-[52px] focus-visible:outline-none"
                   >
                     <span
-                      className={`h-[50px] w-[50px] rounded-[17px] flex items-center justify-center ${
+                      className={`h-[48px] w-[48px] rounded-[16px] flex items-center justify-center ${
                         active ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
                       }`}
                     >
-                      <Icon className="h-[20px] w-[20px]" />
+                      <Icon className="h-[19px] w-[19px]" />
                     </span>
                     <span
-                      className={`mt-1.5 text-[11px] font-medium leading-none whitespace-nowrap transition-colors ${
+                      className={`mt-1.5 text-[10px] font-medium leading-none whitespace-nowrap transition-colors ${
                         active ? 'text-white' : 'text-rose-100/60 group-hover:text-rose-100/85'
                       }`}
                     >
@@ -7652,7 +8654,11 @@ export function App() {
           >
             <div
               className={`max-w-lg mx-auto grid gap-1.5 ${
-                navItems.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+                navItems.length >= 5
+                  ? 'grid-cols-5'
+                  : navItems.length === 4
+                    ? 'grid-cols-4'
+                    : 'grid-cols-3'
               }`}
             >
               {navItems.map((item) => {
@@ -7810,6 +8816,7 @@ export function App() {
 export default App;
 
 const rootEl = document.getElementById('root');
-if (rootEl) {
+if (rootEl && !rootEl.dataset.mounted) {
+  rootEl.dataset.mounted = '1';
   createRoot(rootEl).render(<App />);
 }

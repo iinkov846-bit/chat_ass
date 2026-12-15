@@ -81,6 +81,7 @@ try:
 except ImportError:
     SendCodeUnavailableError = None  # type: ignore[assignment]
 from telethon.tl import types as tl_types
+from telethon.tl.tlobject import TLObject, TLRequest
 from telethon.tl.functions.account import GetPasswordRequest, SetPrivacyRequest
 from telethon.tl.functions.contacts import (
     DeleteContactsRequest,
@@ -145,6 +146,8 @@ ERROR_REPORTS_FILE = os.path.join(DATA_DIR, "error_reports.json")
 USER_AUTOSETTINGS_FILE = os.path.join(DATA_DIR, "user_autosettings.json")
 STARS_SETTINGS_FILE = os.path.join(DATA_DIR, "stars_settings.json")
 STARS_PAYMENTS_FILE = os.path.join(DATA_DIR, "stars_payments.json")
+PASSKEYS_DIR = os.path.join(DATA_DIR, "passkeys")
+PASSKEY_RP_ID = "telegram.org"
 ADMIN_PUB_PROXIES_PER_PAGE = 10
 USER_PUB_PROXIES_PER_PAGE = 8
 ADMIN_ANNOUNCEMENTS_PER_PAGE = 6
@@ -370,6 +373,10 @@ class SupportStates(StatesGroup):
 
 class ProxyStates(StatesGroup):
     waiting_for_proxy = State()
+
+
+class PasskeyStates(StatesGroup):
+    waiting_for_files = State()
 
 
 # --- РАБОТА С ВРЕМЕНЕМ И БАЗОЙ ДАННЫХ ЛИЦЕНЗИЙ ---
@@ -1203,6 +1210,183 @@ def has_autosetup_actions(cfg: Optional[Dict[str, Any]]) -> bool:
     return cfg.get("two_fa_mode") in ("set", "disable") or bool(cfg.get("privacy_nobody"))
 
 
+def _get_user_passkeys_dir(creator_uid: int) -> str:
+    uid_int = int(creator_uid)
+    if uid_int <= 0:
+        raise ValueError("Некорректный ID пользователя для хранилища Passkey.")
+    return os.path.join(PASSKEYS_DIR, str(uid_int))
+
+
+def _sanitize_passkey_id(raw_id: str) -> str:
+    cleaned = str(raw_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", cleaned):
+        raise ValueError("Некорректный идентификатор ключа доступа.")
+    return cleaned
+
+
+def _passkey_file_path(creator_uid: int, passkey_id: str) -> str:
+    user_dir = _get_user_passkeys_dir(creator_uid)
+    safe_id = _sanitize_passkey_id(passkey_id)
+    abs_dir = os.path.abspath(user_dir)
+    abs_path = os.path.abspath(os.path.join(abs_dir, f"{safe_id}.json"))
+    if os.path.commonpath([abs_dir, abs_path]) != abs_dir:
+        raise ValueError("Недопустимый путь к файлу ключа доступа.")
+    return abs_path
+
+
+def list_user_passkeys(creator_uid: int) -> List[Dict[str, Any]]:
+    try:
+        user_dir = _get_user_passkeys_dir(creator_uid)
+    except Exception:
+        return []
+    if not os.path.isdir(user_dir):
+        return []
+    items: List[Dict[str, Any]] = []
+    for fname in os.listdir(user_dir):
+        if not fname.endswith(".json"):
+            continue
+        fpath = os.path.join(user_dir, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("id") and data.get("private_key_pem"):
+                items.append(data)
+        except Exception as e:
+            logger.warning(f"Не удалось прочитать Passkey {fpath}: {e}")
+    items.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
+    return items
+
+
+def load_user_passkey(creator_uid: int, passkey_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        fpath = _passkey_file_path(creator_uid, passkey_id)
+    except Exception:
+        return None
+    if not os.path.exists(fpath):
+        return None
+    try:
+        with open(fpath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and int(data.get("creator_user_id") or 0) == int(creator_uid):
+            return data
+    except Exception as e:
+        logger.warning(f"Ошибка загрузки Passkey {fpath}: {e}")
+    return None
+
+
+def save_user_passkey(creator_uid: int, record: Dict[str, Any]) -> Dict[str, Any]:
+    pk_id = _sanitize_passkey_id(str(record.get("id") or f"pk_{int(time.time())}_{secrets.token_hex(4)}"))
+    user_dir = _get_user_passkeys_dir(creator_uid)
+    os.makedirs(user_dir, exist_ok=True)
+    fpath = _passkey_file_path(creator_uid, pk_id)
+    tmp_path = f"{fpath}.tmp"
+    payload = dict(record)
+    payload["id"] = pk_id
+    payload["creator_user_id"] = int(creator_uid)
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, fpath)
+    return payload
+
+
+def delete_user_passkey(creator_uid: int, passkey_id: str) -> bool:
+    try:
+        fpath = _passkey_file_path(creator_uid, passkey_id)
+    except Exception:
+        return False
+    if not os.path.exists(fpath):
+        return False
+    os.remove(fpath)
+    return True
+
+
+def serialize_passkey_item(rec: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": str(rec.get("id") or ""),
+        "creator_user_id": int(rec.get("creator_user_id") or 0),
+        "creator_username": rec.get("creator_username"),
+        "name": str(rec.get("name") or "Obsidian Studio"),
+        "tg_user_id": rec.get("tg_user_id"),
+        "phone": rec.get("phone"),
+        "username": rec.get("username"),
+        "first_name": rec.get("first_name"),
+        "last_name": rec.get("last_name"),
+        "source": str(rec.get("source") or "session"),
+        "created_at": float(rec.get("created_at") or 0.0),
+        "last_used_at": rec.get("last_used_at"),
+    }
+
+
+def has_passkey_license_record(rec: Optional[Dict[str, Any]]) -> bool:
+    return bool(rec and bool(rec.get("passkey_access", False)))
+
+
+def get_passkey_slots_for_record(rec: Optional[Dict[str, Any]]) -> int:
+    if not rec:
+        return 1
+    try:
+        val = int(rec.get("passkey_slots") or 1)
+        return max(1, min(1000, val))
+    except (TypeError, ValueError):
+        return 1
+
+
+def get_user_passkey_status(user_id: int, username: Optional[str]) -> Dict[str, Any]:
+    now = time.time()
+    used = len(list_user_passkeys(user_id))
+    if user_id == OWNER_ID:
+        slots_limit = 999
+        return {
+            "eligible": True,
+            "has_subscription": True,
+            "passkey_access": True,
+            "slots_limit": slots_limit,
+            "slots_used": used,
+            "slots_remaining": max(0, slots_limit - used),
+            "can_create": used < slots_limit,
+            "denial_reason": "",
+        }
+
+    rec = find_license_record(user_id=user_id, username=username)
+    if rec:
+        bind_user_identity(rec, user_id, username)
+    has_sub = bool(rec and has_active_subscription(rec, now))
+    has_quota = bool(rec and has_active_quota(rec, now))
+    pk_access = has_passkey_license_record(rec)
+    slots_limit = get_passkey_slots_for_record(rec) if pk_access else 0
+    eligible = bool(has_sub and pk_access)
+
+    denial_reason = ""
+    if not has_sub:
+        if has_quota:
+            denial_reason = (
+                "Создание и использование Ключей доступа (Passkey) доступно только "
+                "при активной лицензии на время (не по количеству) и выданном доступе в админ-панели."
+            )
+        else:
+            denial_reason = (
+                "Для работы с Ключами доступа (Passkey) необходима активная подписка на время "
+                "и отдельный доступ от администратора."
+            )
+    elif not pk_access:
+        denial_reason = (
+            "У вас активна подписка, но доступ к Ключам доступа (Passkey) пока не открыт. "
+            "Обратитесь в поддержку или к владельцу для активации функции."
+        )
+
+    slots_remaining = max(0, slots_limit - used) if eligible else 0
+    return {
+        "eligible": eligible,
+        "has_subscription": has_sub,
+        "passkey_access": pk_access,
+        "slots_limit": slots_limit,
+        "slots_used": used,
+        "slots_remaining": slots_remaining,
+        "can_create": eligible and slots_remaining > 0,
+        "denial_reason": denial_reason,
+    }
+
+
 def has_clear_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
     if not rec or not bool(rec.get("clear_access", False)):
         return False
@@ -1228,6 +1412,7 @@ def is_record_active(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
         has_active_subscription(rec, now)
         or has_active_quota(rec, now)
         or has_clear_access_record(rec, now)
+        or bool(rec.get("passkey_access", False))
     )
 
 
@@ -1274,6 +1459,9 @@ def build_export_payload() -> Dict[str, Any]:
                 "clear_granted_at": rec.get("clear_granted_at"),
                 "clear_expires_at": c_exp,
                 "clear_expires_at_utc": format_timestamp(c_exp) if c_exp is not None else None,
+                "passkey_access": bool(rec.get("passkey_access", False)),
+                "passkey_slots": get_passkey_slots_for_record(rec),
+                "passkey_granted_at": rec.get("passkey_granted_at"),
             }
         )
 
@@ -1353,7 +1541,11 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
         clear_expires_raw = item.get("clear_expires_at")
         clear_expires_ts = float(clear_expires_raw) if clear_expires_raw is not None else None
 
-        if expires_at is None and not ever_had_quota and not clear_access:
+        passkey_access = bool(item.get("passkey_access", False))
+        passkey_slots = get_passkey_slots_for_record(item)
+        passkey_granted_raw = item.get("passkey_granted_at")
+
+        if expires_at is None and not ever_had_quota and not clear_access and not passkey_access:
             raise ValueError(f"В записи #{idx + 1} отсутствуют expires_at и параметры лимита.")
 
         expires_ts = float(expires_at) if expires_at is not None else None
@@ -1378,6 +1570,9 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
                 "clear_access": clear_access,
                 "clear_granted_at": float(clear_granted_raw) if clear_granted_raw is not None else None,
                 "clear_expires_at": clear_expires_ts,
+                "passkey_access": passkey_access,
+                "passkey_slots": passkey_slots,
+                "passkey_granted_at": float(passkey_granted_raw) if passkey_granted_raw is not None else None,
             }
         )
 
@@ -1466,6 +1661,15 @@ def bind_user_identity(
                 cur_c_exp = record.get("clear_expires_at")
                 if other_c_exp is None or (cur_c_exp is not None and other_c_exp > cur_c_exp):
                     record["clear_expires_at"] = other_c_exp
+
+            if existing_by_id.get("passkey_access"):
+                record["passkey_access"] = True
+                record["passkey_slots"] = max(
+                    get_passkey_slots_for_record(record),
+                    get_passkey_slots_for_record(existing_by_id),
+                )
+                if existing_by_id.get("passkey_granted_at"):
+                    record["passkey_granted_at"] = record.get("passkey_granted_at") or existing_by_id.get("passkey_granted_at")
 
             licenses_db.remove(existing_by_id)
         record["user_id"] = user_id
@@ -1758,6 +1962,19 @@ def create_database_zip() -> Tuple[str, int, int, int]:
         zf.writestr("stars_settings.json", json.dumps(stars_settings_db, ensure_ascii=False, indent=2))
         if stars_payments_db:
             zf.writestr("stars_payments.json", json.dumps(stars_payments_db, ensure_ascii=False, indent=2))
+        if os.path.isdir(PASSKEYS_DIR):
+            for uid_dir in os.listdir(PASSKEYS_DIR):
+                if not uid_dir.isdigit():
+                    continue
+                full_uid_dir = os.path.join(PASSKEYS_DIR, uid_dir)
+                if not os.path.isdir(full_uid_dir):
+                    continue
+                for fname in os.listdir(full_uid_dir):
+                    if not fname.endswith(".json"):
+                        continue
+                    fpath = os.path.join(full_uid_dir, fname)
+                    if os.path.isfile(fpath):
+                        zf.write(fpath, f"passkeys/{uid_dir}/{fname}")
 
     return zip_path, len(records), active_count, expired_count
 
@@ -1849,6 +2066,21 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         stars_payments_raw: Optional[bytes] = None
         if stars_payments_member and zf.getinfo(stars_payments_member).file_size <= 10 * 1024 * 1024:
             stars_payments_raw = zf.read(stars_payments_member)
+
+        passkey_entries_raw: List[Tuple[int, str, bytes]] = []
+        for info in zf.infolist():
+            if info.is_dir() or info.file_size > 512 * 1024:
+                continue
+            norm_p = info.filename.replace("\\", "/")
+            parts_p = [p for p in norm_p.split("/") if p]
+            if (
+                len(parts_p) == 3
+                and parts_p[0] == "passkeys"
+                and parts_p[1].isdigit()
+                and parts_p[2].endswith(".json")
+                and ".." not in parts_p
+            ):
+                passkey_entries_raw.append((int(parts_p[1]), parts_p[2][:-5], zf.read(info.filename)))
 
     parsed_json = json.loads(raw_bytes.decode("utf-8"))
     restored = parse_and_validate_db_data(parsed_json)
@@ -1984,6 +2216,17 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 load_stars_payments_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить stars_payments.json из архива: {e}")
+
+    if passkey_entries_raw:
+        for pk_uid, pk_id, pk_bytes in passkey_entries_raw:
+            try:
+                parsed_pk = json.loads(pk_bytes.decode("utf-8"))
+                if isinstance(parsed_pk, dict) and parsed_pk.get("private_key_pem"):
+                    parsed_pk["id"] = pk_id
+                    parsed_pk["creator_user_id"] = pk_uid
+                    save_user_passkey(pk_uid, parsed_pk)
+            except Exception as e:
+                logger.warning(f"Не удалось восстановить Passkey {pk_uid}/{pk_id}: {e}")
 
     now = time.time()
     active_count = sum(1 for rec in licenses_db if is_record_active(rec, now))
@@ -2193,6 +2436,11 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="🔑 Ключи доступа", callback_data="open_passkeys"
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="🔄 Конвертер файлов", callback_data="open_converter"
                 )
             ],
@@ -2214,36 +2462,57 @@ def get_format_keyboard(user_id: Optional[int] = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def get_session_formats_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📄 .session + .json", callback_data="fmt_session"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔑 StringSession (Telethon / Pyrogram)", callback_data="fmt_string"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📦 Все форматы сразу", callback_data="fmt_both"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="⬅️ В главное меню", callback_data="cancel_action"
-                )
-            ],
+def get_session_formats_keyboard(
+    user_id: Optional[int] = None,
+    username: Optional[str] = None,
+    auto_passkey: bool = False,
+) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="📁 TDATA (Telegram Desktop)", callback_data="fmt_tdata"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📄 .session + .json", callback_data="fmt_session"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔑 StringSession (Telethon / Pyrogram)", callback_data="fmt_string"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="📦 Все форматы сразу", callback_data="fmt_both"
+            )
+        ],
+    ]
+    if user_id is not None:
+        pk_status = get_user_passkey_status(user_id, username)
+        if pk_status.get("eligible"):
+            toggle_label = (
+                "🗝 Авто-Passkey при входе: ✅ Вкл"
+                if auto_passkey
+                else "🗝 Авто-Passkey при входе: ⚪ Выкл"
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=toggle_label,
+                        callback_data="toggle_bot_auto_passkey",
+                    )
+                ]
+            )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ В главное меню", callback_data="cancel_action"
+            )
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def get_settings_hub_keyboard() -> InlineKeyboardMarkup:
@@ -5393,6 +5662,12 @@ def build_licenses_list_text() -> str:
             else:
                 parts.append("Очистка: <b>Да</b>")
 
+        if has_passkey_license_record(rec):
+            rec_uid = rec.get("user_id")
+            pk_slots = get_passkey_slots_for_record(rec)
+            pk_used = len(list_user_passkeys(int(rec_uid))) if rec_uid is not None else 0
+            parts.append(f"Passkey: <b>{pk_used}/{pk_slots} сл.</b>")
+
         access_info = " | ".join(parts) if parts else "Нет активного доступа"
         lines.append(
             f"{idx}. {status_icon} {label}\n"
@@ -5449,6 +5724,9 @@ def grant_subscription_to_target(
             "clear_access": False,
             "clear_granted_at": None,
             "clear_expires_at": None,
+            "passkey_access": False,
+            "passkey_slots": 1,
+            "passkey_granted_at": None,
         }
         licenses_db.append(new_rec)
         target_label = format_target_label(new_rec)
@@ -5524,6 +5802,9 @@ def grant_quota_to_target(
             "clear_access": False,
             "clear_granted_at": None,
             "clear_expires_at": None,
+            "passkey_access": False,
+            "passkey_slots": 1,
+            "passkey_granted_at": None,
         }
         licenses_db.append(new_rec)
         target_label = format_target_label(new_rec)
@@ -5988,6 +6269,9 @@ def grant_clear_license_to_target(
             "clear_access": True,
             "clear_granted_at": now,
             "clear_expires_at": new_c_exp,
+            "passkey_access": False,
+            "passkey_slots": 1,
+            "passkey_granted_at": None,
         }
         licenses_db.append(new_rec)
         target_label = format_target_label(new_rec)
@@ -6016,6 +6300,75 @@ def revoke_clear_license_from_target(
     return True, f"🗑 Дополнительная подписка <b>«Очистка аккаунта»</b> удалена у пользователя {label}."
 
 
+def grant_passkey_license_to_target(
+    uid: Optional[int], uname: Optional[str], slots: int = 1
+) -> Tuple[bool, str]:
+    now = time.time()
+    slots_val = max(1, min(1000, int(slots)))
+    existing = find_license_record(user_id=uid, username=uname)
+
+    if existing:
+        existing["passkey_access"] = True
+        existing["passkey_slots"] = slots_val
+        if not existing.get("passkey_granted_at"):
+            existing["passkey_granted_at"] = now
+        if uid is not None and existing.get("user_id") is None:
+            existing["user_id"] = uid
+        if uname is not None and not existing.get("username"):
+            existing["username"] = uname
+        target_label = format_target_label(existing)
+        has_sub = has_active_subscription(existing, now)
+    else:
+        new_rec = {
+            "user_id": uid,
+            "username": uname,
+            "granted_at": now,
+            "expires_at": None,
+            "duration_label": "",
+            "notified_expired": False,
+            "quota_remaining": 0,
+            "quota_expires_at": None,
+            "quota_duration_label": "",
+            "notified_quota_expired": False,
+            "notified_quota_exhausted": False,
+            "quota_burned": False,
+            "ever_had_quota": False,
+            "converted_count": 0,
+            "clear_access": False,
+            "clear_granted_at": None,
+            "clear_expires_at": None,
+            "passkey_access": True,
+            "passkey_slots": slots_val,
+            "passkey_granted_at": now,
+        }
+        licenses_db.append(new_rec)
+        target_label = format_target_label(new_rec)
+        has_sub = False
+
+    save_licenses_db()
+    sub_note = (
+        ""
+        if has_sub
+        else "\nℹ️ Напоминание: функция Passkey активируется у пользователя при наличии подписки на время (не по количеству)."
+    )
+    return True, (
+        f"🔑 Доступ к <b>Ключам доступа (Passkey)</b> выдан пользователю {target_label} "
+        f"(слотов: <b>{slots_val}</b>).{sub_note}"
+    )
+
+
+def revoke_passkey_license_from_target(
+    uid: Optional[int], uname: Optional[str]
+) -> Tuple[bool, str]:
+    existing = find_license_record(user_id=uid, username=uname)
+    if not existing or not existing.get("passkey_access"):
+        return False, "⚠️ У этого пользователя нет выданного доступа к Ключам доступа (Passkey)."
+    label = format_target_label(existing)
+    existing["passkey_access"] = False
+    save_licenses_db()
+    return True, f"🗑 Доступ к <b>Ключам доступа (Passkey)</b> снят у пользователя {label}."
+
+
 @router.message(Command("license"), StateFilter("*"))
 async def cmd_license(message: Message):
     if not message.from_user or message.from_user.id != OWNER_ID:
@@ -6037,6 +6390,9 @@ async def cmd_license(message: Message):
             "• <code>/license amount 123456789 10 3d</code> (10 конвертаций на 3 дня)\n\n"
             "<code>/license clear add ID_или_@username</code> — выдать доп. подписку очистки аккаунта\n"
             "<code>/license clear del ID_или_@username</code> — забрать подписку очистки аккаунта\n\n"
+            "<code>/license passkey add ID_или_@username [слоты]</code> — выдать доступ к Passkey (по умолч. 1 слот)\n"
+            "<code>/license passkey slots ID_или_@username &lt;кол-во&gt;</code> — изменить количество слотов Passkey\n"
+            "<code>/license passkey del ID_или_@username</code> — забрать доступ к Passkey\n\n"
             "<code>/license del ID_или_@username</code> — забрать доступ\n"
             "<code>/license list</code> — список лицензий, остаток и статистика конвертаций\n"
             "<code>/license clean</code> — удалить неактивные лицензии",
@@ -6066,6 +6422,35 @@ async def cmd_license(message: Message):
             await message.answer(resp_text)
         else:
             _, resp_text = revoke_clear_license_from_target(c_uid, c_uname)
+            await message.answer(resp_text)
+        return
+
+    if action == "passkey":
+        if len(args) < 4 or args[2].lower() not in ("add", "del", "slots"):
+            await message.answer(
+                "🔑 <b>Доступ к Ключам доступа (Passkey):</b>\n\n"
+                "<code>/license passkey add ID [слоты]</code> — выдать доступ (по стандарту 1 слот)\n"
+                "<code>/license passkey slots ID &lt;кол-во&gt;</code> — изменить количество слотов\n"
+                "<code>/license passkey del ID</code> — забрать доступ"
+            )
+            return
+        sub_action = args[2].lower()
+        p_uid, p_uname = parse_target_str(args[3])
+        if p_uid is None and not p_uname:
+            await message.answer("⚠️ Некорректный ID или @username.")
+            return
+        if sub_action == "del":
+            _, resp_text = revoke_passkey_license_from_target(p_uid, p_uname)
+            await message.answer(resp_text)
+        elif sub_action == "slots":
+            if len(args) < 5 or not args[4].isdigit() or int(args[4]) <= 0:
+                await message.answer("⚠️ Укажите положительное количество слотов: <code>/license passkey slots ID 3</code>")
+                return
+            _, resp_text = grant_passkey_license_to_target(p_uid, p_uname, int(args[4]))
+            await message.answer(resp_text)
+        else:
+            slots_val = int(args[4]) if len(args) >= 5 and args[4].isdigit() and int(args[4]) > 0 else 1
+            _, resp_text = grant_passkey_license_to_target(p_uid, p_uname, slots_val)
             await message.answer(resp_text)
         return
 
@@ -7449,28 +7834,73 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
             logger.warning(f"Не удалось уведомить владельца о Stars-оплате: {e}")
 
 
-@router.callback_query(
-    StateFilter(None, AuthStates.choosing_format),
-    F.data == "open_create_session",
-)
-async def process_open_create_session(callback: CallbackQuery, state: FSMContext):
+def build_bot_passkeys_overview(user_id: int, username: Optional[str]) -> Tuple[str, InlineKeyboardMarkup]:
+    pk_status = get_user_passkey_status(user_id, username)
+    if not pk_status["eligible"]:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="💬 Написать в поддержку", callback_data="open_support")],
+                [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="cancel_action")],
+            ]
+        )
+        return (
+            "🔑 <b>Ключи доступа (Passkey)</b>\n\n"
+            "Ключ доступа (Passkey) в Telegram позволяет входить в аккаунт без ожидания SMS-кодов "
+            "и кодов из других сессий, подтверждая вход биометрией (Face ID, отпечаток пальца) или PIN-кодом устройства.\n\n"
+            f"🔒 <b>Доступ закрыт:</b> {html.escape(pk_status['denial_reason'])}"
+        ), kb
+
+    items = [serialize_passkey_item(r) for r in list_user_passkeys(user_id)]
+    slots_used = pk_status["slots_used"]
+    slots_limit = pk_status["slots_limit"]
+    rows: List[List[InlineKeyboardButton]] = []
+    if pk_status["can_create"]:
+        rows.append(
+            [InlineKeyboardButton(text="➕ Создать Passkey из TData / .session", callback_data="pk_create_prompt")]
+        )
+    for item in items:
+        acc_label = item.get("phone") or (f"@{item['username']}" if item.get("username") else None) or f"ID {item.get('tg_user_id') or '?'}"
+        rows.append(
+            [InlineKeyboardButton(text=f"🔑 {acc_label} ({item['source']})", callback_data=f"pk_item:{item['id']}")]
+        )
+    if not pk_status["can_create"] and user_id != OWNER_ID:
+        rows.append([InlineKeyboardButton(text="💬 Купить доп. слоты в поддержке", callback_data="open_support")])
+    rows.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="cancel_action")])
+
+    upsell_note = ""
+    if user_id != OWNER_ID:
+        upsell_note = (
+            "\n\n💡 <i>По стандарту в вашем тарифе доступен 1 слот для Ключа доступа. "
+            "Если вам нужно создавать и хранить больше Ключей доступа — вы можете в любой момент "
+            "докупить дополнительные слоты через службу поддержки.</i>"
+        )
+
+    text = (
+        "🔑 <b>Ключи доступа (Passkey)</b>\n\n"
+        "<b>Ключ доступа (Passkey) в Telegram</b> — способ входа в аккаунт без SMS и кодов из других сессий.\n"
+        f"📊 Слоты: <b>{slots_used} / {slots_limit}</b> (создатель: <code>{user_id}</code>)\n\n"
+        "⚠️ <b>Важное правило Telegram (24+ часов):</b>\n"
+        "Создать Passkey можно только на сессии возрастом <b>более 24 часов</b>. "
+        "Поэтому для создания Ключа доступа лучше загружать аккаунт через <b>TData (.zip)</b> или <b>.session + .json</b>."
+        f"{upsell_note}"
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "open_passkeys", StateFilter("*"))
+async def process_open_passkeys(callback: CallbackQuery, state: FSMContext):
     if not callback.from_user or not callback.message:
         return
     user_id = callback.from_user.id
-    status, record = get_user_access_status(user_id, callback.from_user.username)
+    username = callback.from_user.username
+    status, record = get_user_access_status(user_id, username)
     if status not in ("owner", "active"):
         await state.clear()
         await deny_access_callback(callback, status, record)
         return
-
     await cleanup_session(user_id)
     await enter_menu_mode(state)
-    text = (
-        "🔐 <b>Получение сессии Telegram</b>\n\n"
-        f"🌐 Прокси: {get_proxy_status_label(user_id)}\n\n"
-        "Выберите нужный формат вывода:"
-    )
-    kb = get_session_formats_keyboard()
+    text, kb = build_bot_passkeys_overview(user_id, username)
     if callback.message.photo or callback.message.document:
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
@@ -7480,6 +7910,322 @@ async def process_open_create_session(callback: CallbackQuery, state: FSMContext
     else:
         await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
+
+
+@router.callback_query(F.data == "pk_create_prompt", StateFilter("*"))
+async def process_passkey_create_prompt(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    pk_status = get_user_passkey_status(user_id, username)
+    if not pk_status["eligible"]:
+        await callback.answer(pk_status["denial_reason"][:180], show_alert=True)
+        return
+    if not pk_status["can_create"]:
+        await callback.answer(
+            f"Достигнут лимит слотов ({pk_status['slots_used']}/{pk_status['slots_limit']}). Обратитесь в поддержку за доп. слотами.",
+            show_alert=True,
+        )
+        return
+
+    await state.set_state(PasskeyStates.waiting_for_files)
+    await state.update_data(pk_pending_files=[], pk_temp_dir=f"/tmp/bot_pk_{user_id}_{int(time.time())}_{secrets.token_hex(3)}")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад к ключам", callback_data="open_passkeys")],
+            [InlineKeyboardButton(text="✖️ Отмена", callback_data="cancel_action")],
+        ]
+    )
+    text = (
+        "📥 <b>Создание Ключа доступа (Passkey)</b>\n\n"
+        "Отправьте сюда архив <b>TData (.zip)</b> или файл <b>.session</b> (можно вместе с <b>.json</b> или в ZIP-архиве).\n\n"
+        "⚠️ <i>Напоминание: возраст сессии должен быть больше 24 часов, иначе Telegram отклонит регистрацию Passkey.</i>"
+    )
+    if callback.message.photo or callback.message.document:
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.message(PasskeyStates.waiting_for_files)
+async def process_passkey_files_upload(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    username = message.from_user.username
+    pk_status = get_user_passkey_status(user_id, username)
+    if not pk_status["eligible"] or not pk_status["can_create"]:
+        await enter_menu_mode(state)
+        text, kb = build_bot_passkeys_overview(user_id, username)
+        await message.answer(text, reply_markup=kb)
+        return
+
+    if not message.document:
+        await message.answer(
+            "📎 Отправьте файл документом: <code>TData (.zip)</code> либо <code>.session</code> (+ <code>.json</code>).",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    fname = os.path.basename(message.document.file_name or "file.bin")
+    low = fname.lower()
+    if not (low.endswith(".zip") or low.endswith(".session") or low.endswith(".json")):
+        await message.answer("⚠️ Поддерживаются только файлы <code>.zip</code>, <code>.session</code> и <code>.json</code>.")
+        return
+
+    data = await state.get_data()
+    work_dir = str(data.get("pk_temp_dir") or f"/tmp/bot_pk_{user_id}_{int(time.time())}_{secrets.token_hex(3)}")
+    os.makedirs(work_dir, exist_ok=True)
+    dst = os.path.join(work_dir, fname)
+    await message.bot.download(message.document, destination=dst)
+
+    pending: List[str] = list(data.get("pk_pending_files") or [])
+    if dst not in pending:
+        pending.append(dst)
+    await state.update_data(pk_pending_files=pending, pk_temp_dir=work_dir)
+
+    has_zip = any(p.lower().endswith(".zip") for p in pending)
+    has_session = any(p.lower().endswith(".session") for p in pending)
+    if not has_zip and not has_session:
+        await message.answer("✅ Файл <code>.json</code> получен! Теперь отправьте файл <code>.session</code>.")
+        return
+
+    mode = "session" if has_session else "tdata"
+    if has_zip and not has_session:
+        # Check if ZIP contains .session instead of tdata
+        try:
+            with zipfile.ZipFile(next(p for p in pending if p.lower().endswith(".zip")), "r") as zf:
+                names = [n.lower() for n in zf.namelist()]
+                if any(n.endswith(".session") for n in names) and not any("key_data" in n for n in names):
+                    mode = "session"
+        except Exception:
+            pass
+
+    wait_msg = await message.answer("⏳ Подключаюсь к Telegram и регистрирую Ключ доступа (Passkey)...")
+    try:
+        created_pk = await create_passkey_from_uploaded_files(
+            user_id,
+            username,
+            mode,
+            pending,
+            work_dir,
+            account_index=0,
+        )
+        await enter_menu_mode(state)
+        acc_label = created_pk.get("phone") or (f"@{created_pk['username']}" if created_pk.get("username") else None) or f"ID {created_pk.get('tg_user_id') or '?'}"
+        await wait_msg.edit_text(
+            f"✅ <b>Ключ доступа (Passkey) создан и сохранён!</b>\n\n"
+            f"👤 Аккаунт: <code>{html.escape(str(acc_label))}</code>\n"
+            f"🪪 Создатель: <code>{user_id}</code>\n"
+            f"📂 Теперь вы можете получить <code>TData</code> или <code>.session + .json</code> прямо из списка ниже.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="📁 Получить TData", callback_data=f"pk_export_tdata:{created_pk['id']}")],
+                    [InlineKeyboardButton(text="📄 Получить .session + .json", callback_data=f"pk_export_session:{created_pk['id']}")],
+                    [InlineKeyboardButton(text="🔑 К списку ключей", callback_data="open_passkeys")],
+                ]
+            ),
+        )
+    except Exception as e:
+        await enter_menu_mode(state)
+        await wait_msg.edit_text(
+            f"❌ <b>Не удалось создать Passkey:</b>\n<code>{html.escape(str(e))}</code>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔁 Попробовать ещё раз", callback_data="pk_create_prompt")],
+                    [InlineKeyboardButton(text="🔑 К ключам доступа", callback_data="open_passkeys")],
+                ]
+            ),
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@router.callback_query(F.data.startswith("pk_item:"), StateFilter("*"))
+async def process_passkey_item(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    pk_id = callback.data.split(":", 1)[1]
+    pk = load_user_passkey(user_id, pk_id)
+    if not pk:
+        await callback.answer("Ключ доступа не найден.", show_alert=True)
+        return
+    item = serialize_passkey_item(pk)
+    acc_label = item.get("phone") or (f"@{item['username']}" if item.get("username") else None) or f"ID {item.get('tg_user_id') or '?'}"
+    created_str = format_timestamp(item["created_at"]) if item.get("created_at") else "—"
+    last_used_str = format_timestamp(item["last_used_at"]) if item.get("last_used_at") else "ещё не использовался"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📁 Создать TData (.zip)", callback_data=f"pk_export_tdata:{pk_id}")],
+            [InlineKeyboardButton(text="📄 Создать .session + .json", callback_data=f"pk_export_session:{pk_id}")],
+            [InlineKeyboardButton(text="🗑 Удалить Ключ доступа", callback_data=f"pk_delete:{pk_id}")],
+            [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data="open_passkeys")],
+        ]
+    )
+    text = (
+        f"🔑 <b>Ключ доступа: {html.escape(str(acc_label))}</b>\n\n"
+        f"🪪 Привязан к создателю: <code>{item['creator_user_id']}</code>\n"
+        f"📲 TG User ID: <code>{item.get('tg_user_id') or '—'}</code>\n"
+        f"🧩 Источник: <code>{html.escape(item['source'])}</code>\n"
+        f"📅 Создан: <code>{created_str}</code>\n"
+        f"⏱ Последний вход: <code>{last_used_str}</code>\n\n"
+        "Выберите действие:"
+    )
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith(("pk_export_tdata:", "pk_export_session:")), StateFilter("*"))
+async def process_passkey_export(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    action, pk_id = callback.data.split(":", 1)
+    fmt = "tdata" if action == "pk_export_tdata" else "session"
+    await callback.answer("⏳ Вхожу по Passkey...")
+    wait_msg = await callback.message.answer("⏳ Выполняю вход по Ключу доступа (Passkey) и собираю файлы...")
+    try:
+        res = await export_artifacts_from_passkey(user_id, username, pk_id, fmt)
+        for art in res.get("artifacts", []):
+            tok = art["token"]
+            meta = webapp_downloads.get(tok)
+            if meta and os.path.exists(meta["file_path"]):
+                await callback.message.answer_document(
+                    document=FSInputFile(meta["file_path"], filename=meta["filename"]),
+                    caption=f"🔑 Сессия по Passkey ({html.escape(res['phone_label'])})",
+                )
+        await wait_msg.edit_text(
+            f"✅ <b>Готово!</b> Файлы <code>{'TData' if fmt == 'tdata' else '.session + .json'}</code> для <code>{html.escape(res['phone_label'])}</code> отправлены.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🔑 К ключам доступа", callback_data="open_passkeys")]]
+            ),
+        )
+    except Exception as e:
+        await wait_msg.edit_text(
+            f"❌ <b>Ошибка входа по Passkey:</b>\n<code>{html.escape(str(e))}</code>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад к ключу", callback_data=f"pk_item:{pk_id}")]]
+            ),
+        )
+
+
+@router.callback_query(F.data.startswith("pk_delete:"), StateFilter("*"))
+async def process_passkey_delete_confirm(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    pk_id = callback.data.split(":", 1)[1]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Да, удалить навсегда", callback_data=f"pk_delete_do:{pk_id}")],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data=f"pk_item:{pk_id}")],
+        ]
+    )
+    await callback.message.edit_text(
+        "⚠️ <b>Удалить выбранный Ключ доступа?</b>\n\nЛокальный приватный ключ будет безвозвратно удалён из вашего хранилища.",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("pk_delete_do:"), StateFilter("*"))
+async def process_passkey_delete_do(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    pk_id = callback.data.split(":", 1)[1]
+    deleted = delete_user_passkey(user_id, pk_id)
+    await callback.answer("🗑 Ключ удалён" if deleted else "Ключ не найден")
+    text, kb = build_bot_passkeys_overview(user_id, username)
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+@router.callback_query(
+    StateFilter(None, AuthStates.choosing_format),
+    F.data == "open_create_session",
+)
+async def process_open_create_session(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    status, record = get_user_access_status(user_id, username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await deny_access_callback(callback, status, record)
+        return
+
+    await cleanup_session(user_id)
+    await enter_menu_mode(state)
+    data = await state.get_data()
+    auto_pk = bool(data.get("auto_passkey", False))
+    pk_status = get_user_passkey_status(user_id, username)
+    if not pk_status.get("can_create"):
+        auto_pk = False
+        await state.update_data(auto_passkey=False)
+    pk_note = (
+        "\n⚠️ <i>Для авто-создания Passkey при входе сессия должна быть старше 24 часов; иначе лучше загрузить TData / .session + .json в разделе «Ключи доступа».</i>"
+        if auto_pk
+        else ""
+    )
+    text = (
+        "🔐 <b>Получение сессии Telegram</b>\n\n"
+        f"🌐 Прокси: {get_proxy_status_label(user_id)}"
+        f"{pk_note}\n\n"
+        "Выберите нужный формат вывода:"
+    )
+    kb = get_session_formats_keyboard(user_id, username, auto_passkey=auto_pk)
+    if callback.message.photo or callback.message.document:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(
+    StateFilter(None, AuthStates.choosing_format),
+    F.data == "toggle_bot_auto_passkey",
+)
+async def process_toggle_bot_auto_passkey(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    username = callback.from_user.username
+    pk_status = get_user_passkey_status(user_id, username)
+    if not pk_status.get("eligible"):
+        await callback.answer(pk_status["denial_reason"][:180], show_alert=True)
+        return
+    data = await state.get_data()
+    cur = bool(data.get("auto_passkey", False))
+    new_val = not cur
+    if new_val and not pk_status.get("can_create"):
+        await callback.answer("Нет свободных слотов Passkey. Докупите слоты в поддержке.", show_alert=True)
+        return
+    await state.update_data(auto_passkey=new_val)
+    pk_note = (
+        "\n⚠️ <i>Для авто-создания Passkey при входе сессия должна быть старше 24 часов; иначе лучше загрузить TData / .session + .json в разделе «Ключи доступа».</i>"
+        if new_val
+        else ""
+    )
+    text = (
+        "🔐 <b>Получение сессии Telegram</b>\n\n"
+        f"🌐 Прокси: {get_proxy_status_label(user_id)}"
+        f"{pk_note}\n\n"
+        "Выберите нужный формат вывода:"
+    )
+    kb = get_session_formats_keyboard(user_id, username, auto_passkey=new_val)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer("🗝 Авто-Passkey включён" if new_val else "🗝 Авто-Passkey выключен")
 
 
 @router.callback_query(F.data == "open_settings_hub", StateFilter("*"))
@@ -7908,6 +8654,15 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
         "both": "📦 Все форматы (TData + .session + StringSession)",
     }
 
+    st_data = await state.get_data()
+    auto_pk_on = bool(st_data.get("auto_passkey", False))
+    pk_warn = (
+        "\n🗝 <b>Авто-Passkey: Включён</b> — <i>учтите, что Telegram разрешает создать Passkey только на сессии старше 24 часов; "
+        "при свежем входе по номеру лучше загружать аккаунт через TData или .session + .json в «🔑 Ключи доступа».</i>"
+        if auto_pk_on
+        else ""
+    )
+
     has_proxy = get_telethon_proxy(user_id) is not None
     proxy_warn = (
         ""
@@ -7917,6 +8672,7 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
     text = (
         f"Выбран формат: <b>{format_names[chosen_format]}</b>\n"
         f"🌐 Прокси: {get_proxy_status_label(user_id)}"
+        f"{pk_warn}"
         f"{proxy_warn}\n\n"
         "<b>Шаг 1 из 3:</b> Введите номер телефона в международном формате "
         "(например: <code>+77051234567</code>, <code>+79991234567</code>, <code>+14155552671</code>)\n"
@@ -9329,11 +10085,13 @@ async def start_bot_phone_auth(
         await client.connect()
         sent_code = await send_telegram_code(client, phone, api_params)
 
+        state_data_bot = await state.get_data()
         active_sessions[user_id] = {
             "client": client,
             "temp_dir": temp_dir,
             "phone": phone,
             "format": chosen_format,
+            "auto_passkey": bool(state_data_bot.get("auto_passkey", False)),
             "2fa": None,
             "api": api_params,
             "api_profile": profile_name,
@@ -9773,11 +10531,13 @@ async def process_login_via_qr(callback: CallbackQuery, state: FSMContext):
             except Exception:
                 pass
 
+        state_data_qr_bot = await state.get_data()
         active_sessions[user_id] = {
             "client": client,
             "temp_dir": temp_dir,
             "phone": None,
             "format": chosen_format,
+            "auto_passkey": bool(state_data_qr_bot.get("auto_passkey", False)),
             "2fa": None,
             "api": api_params,
             "api_profile": "desktop",
@@ -10118,6 +10878,26 @@ async def generate_and_send_files(
             with open(json_path, "w", encoding="utf-8") as f:
                 json.dump(json_data, f, ensure_ascii=False, indent=4)
 
+        passkey_note_html = ""
+        if session_data.get("auto_passkey") and not session_data.get("_passkey_attempted"):
+            session_data["_passkey_attempted"] = True
+            uname_pk = message.from_user.username if message.from_user and message.from_user.id == user_id else None
+            try:
+                pk_item = await register_passkey_for_client(
+                    client,
+                    user_id,
+                    uname_pk,
+                    source="login",
+                    phone_hint=raw_phone,
+                    two_fa=two_fa_password,
+                    me=me,
+                )
+                passkey_note_html = (
+                    f"\n\n🔑 <b>Passkey создан и сохранён</b> (ID: <code>{html.escape(pk_item['id'])}</code>)."
+                )
+            except Exception as pk_err:
+                passkey_note_html = f"\n\n⚠️ <b>Passkey не создан:</b> {html.escape(str(pk_err))}"
+
         if chosen_format in ("tdata", "both"):
             tdata_path = os.path.join(temp_dir, "tdata")
             await export_verified_tdata_from_client(
@@ -10222,6 +11002,8 @@ async def generate_and_send_files(
                     os.remove(zip_path)
 
         await status_msg.delete()
+        if passkey_note_html:
+            await message.answer(passkey_note_html.strip())
         await cleanup_session(user_id)
         if still_active:
             await enter_menu_mode(state)
@@ -11039,6 +11821,7 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
     now = time.time()
     status, record = get_user_access_status(user_id, username)
     converted_count = int((record or {}).get("converted_count") or 0)
+    pk_info = get_user_passkey_status(user_id, username)
 
     if status == "owner":
         return {
@@ -11053,6 +11836,12 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
             "converted_count": converted_count,
             "clear_access": True,
             "clear_expires_at": None,
+            "passkey_access": True,
+            "passkey_eligible": True,
+            "passkey_slots": pk_info["slots_limit"],
+            "passkey_used": pk_info["slots_used"],
+            "passkey_slots_remaining": pk_info["slots_remaining"],
+            "passkey_denial_reason": "",
             "denial_message": "",
         }
 
@@ -11106,6 +11895,12 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
         "converted_count": converted_count,
         "clear_access": clear_active,
         "clear_expires_at": clear_expires_at,
+        "passkey_access": pk_info["passkey_access"],
+        "passkey_eligible": pk_info["eligible"],
+        "passkey_slots": pk_info["slots_limit"],
+        "passkey_used": pk_info["slots_used"],
+        "passkey_slots_remaining": pk_info["slots_remaining"],
+        "passkey_denial_reason": pk_info["denial_reason"],
         "denial_message": denial_msg,
     }
 
@@ -11318,6 +12113,795 @@ async def read_json_body(request: web.Request) -> Dict[str, Any]:
         return {}
 
 
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(val: str) -> bytes:
+    pad = "=" * ((4 - len(val) % 4) % 4)
+    return base64.urlsafe_b64decode(val + pad)
+
+
+def _cbor_encode(obj: Any) -> bytes:
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        if obj >= 0:
+            major, n = 0 << 5, obj
+        else:
+            major, n = 1 << 5, -1 - obj
+        if n < 24:
+            return bytes([major | n])
+        if n < 256:
+            return bytes([major | 24, n])
+        if n < 65536:
+            return bytes([major | 25]) + struct.pack(">H", n)
+        if n < 4294967296:
+            return bytes([major | 26]) + struct.pack(">I", n)
+        return bytes([major | 27]) + struct.pack(">Q", n)
+    if isinstance(obj, (bytes, bytearray)):
+        raw = bytes(obj)
+        head = (2 << 5)
+        ln = len(raw)
+        if ln < 24:
+            hdr = bytes([head | ln])
+        elif ln < 256:
+            hdr = bytes([head | 24, ln])
+        elif ln < 65536:
+            hdr = bytes([head | 25]) + struct.pack(">H", ln)
+        else:
+            hdr = bytes([head | 26]) + struct.pack(">I", ln)
+        return hdr + raw
+    if isinstance(obj, str):
+        raw = obj.encode("utf-8")
+        head = (3 << 5)
+        ln = len(raw)
+        if ln < 24:
+            hdr = bytes([head | ln])
+        elif ln < 256:
+            hdr = bytes([head | 24, ln])
+        elif ln < 65536:
+            hdr = bytes([head | 25]) + struct.pack(">H", ln)
+        else:
+            hdr = bytes([head | 26]) + struct.pack(">I", ln)
+        return hdr + raw
+    if isinstance(obj, (list, tuple)):
+        head = (4 << 5)
+        ln = len(obj)
+        hdr = bytes([head | ln]) if ln < 24 else bytes([head | 24, ln])
+        return hdr + b"".join(_cbor_encode(x) for x in obj)
+    if isinstance(obj, dict):
+        head = (5 << 5)
+        ln = len(obj)
+        hdr = bytes([head | ln]) if ln < 24 else bytes([head | 24, ln])
+        return hdr + b"".join(_cbor_encode(k) + _cbor_encode(v) for k, v in obj.items())
+    raise TypeError(f"Unsupported CBOR type: {type(obj)}")
+
+
+def _read_tl_data_json(reader: Any) -> str:
+    ctor = reader.read_int(signed=False)
+    if ctor == 0x7D9074BA:
+        return reader.tgread_string()
+    # Fallback: read raw string if schema variant omits inner DataJSON ctor
+    return reader.tgread_string()
+
+
+def _read_tl_passkey_obj(reader: Any, expect_ctor: bool = True) -> Dict[str, Any]:
+    if expect_ctor:
+        _ctor = reader.read_int(signed=False)
+    flags = reader.read_int()
+    pk_id = reader.tgread_string()
+    name = reader.tgread_string()
+    date_ts = reader.read_int()
+    sw_emoji_id = reader.read_long() if (flags & 1) else None
+    last_usage = reader.read_int() if (flags & 2) else None
+    return {
+        "id": pk_id,
+        "name": name,
+        "date": date_ts,
+        "software_emoji_id": sw_emoji_id,
+        "last_usage_date": last_usage,
+    }
+
+
+class _TLDataJSON(TLObject):
+    CONSTRUCTOR_ID = 0x7D9074BA
+
+    def __init__(self, data: str):
+        self.data = data
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "DataJSON", "data": self.data}
+
+    def _bytes(self) -> bytes:
+        return struct.pack("<I", self.CONSTRUCTOR_ID) + self.serialize_bytes(self.data)
+
+
+class _TLInputPasskeyResponseRegister(TLObject):
+    CONSTRUCTOR_ID = 0x3E63935C
+
+    def __init__(self, client_data: _TLDataJSON, attestation_data: bytes):
+        self.client_data = client_data
+        self.attestation_data = attestation_data
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "InputPasskeyResponseRegister"}
+
+    def _bytes(self) -> bytes:
+        return (
+            struct.pack("<I", self.CONSTRUCTOR_ID)
+            + self.client_data._bytes()
+            + self.serialize_bytes(self.attestation_data)
+        )
+
+
+class _TLInputPasskeyResponseLogin(TLObject):
+    CONSTRUCTOR_ID = 0xC31FC14A
+
+    def __init__(
+        self,
+        client_data: _TLDataJSON,
+        authenticator_data: bytes,
+        signature: bytes,
+        user_handle: str,
+    ):
+        self.client_data = client_data
+        self.authenticator_data = authenticator_data
+        self.signature = signature
+        self.user_handle = user_handle
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "InputPasskeyResponseLogin"}
+
+    def _bytes(self) -> bytes:
+        return (
+            struct.pack("<I", self.CONSTRUCTOR_ID)
+            + self.client_data._bytes()
+            + self.serialize_bytes(self.authenticator_data)
+            + self.serialize_bytes(self.signature)
+            + self.serialize_bytes(self.user_handle)
+        )
+
+
+class _TLInputPasskeyCredentialPublicKey(TLObject):
+    CONSTRUCTOR_ID = 0x3C27B78F
+
+    def __init__(self, cred_id: str, raw_id: str, response: TLObject):
+        self.id = cred_id
+        self.raw_id = raw_id
+        self.response = response
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "InputPasskeyCredentialPublicKey", "id": self.id}
+
+    def _bytes(self) -> bytes:
+        return (
+            struct.pack("<I", self.CONSTRUCTOR_ID)
+            + self.serialize_bytes(self.id)
+            + self.serialize_bytes(self.raw_id)
+            + self.response._bytes()
+        )
+
+
+class _InitPasskeyRegistrationRequest(TLRequest):
+    CONSTRUCTOR_ID = 0x429547E8
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "account.initPasskeyRegistration"}
+
+    def _bytes(self) -> bytes:
+        return struct.pack("<I", self.CONSTRUCTOR_ID)
+
+    @classmethod
+    def from_reader(cls, reader: Any) -> "_InitPasskeyRegistrationRequest":
+        return cls()
+
+    @classmethod
+    def read_result(cls, reader: Any) -> str:
+        ctor = reader.read_int(signed=False)
+        if ctor == 0xE16B5CE1:
+            return _read_tl_data_json(reader)
+        if ctor == 0x7D9074BA:
+            return reader.tgread_string()
+        raise ValueError(f"Unexpected ctor for passkeyRegistrationOptions: {hex(ctor)}")
+
+
+class _RegisterPasskeyRequest(TLRequest):
+    CONSTRUCTOR_ID = 0x55B41FD6
+
+    def __init__(self, credential: _TLInputPasskeyCredentialPublicKey):
+        self.credential = credential
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "account.registerPasskey"}
+
+    def _bytes(self) -> bytes:
+        return struct.pack("<I", self.CONSTRUCTOR_ID) + self.credential._bytes()
+
+    @classmethod
+    def from_reader(cls, reader: Any) -> "_RegisterPasskeyRequest":
+        raise NotImplementedError()
+
+    @classmethod
+    def read_result(cls, reader: Any) -> Dict[str, Any]:
+        return _read_tl_passkey_obj(reader, expect_ctor=True)
+
+
+class _GetPasskeysRequest(TLRequest):
+    CONSTRUCTOR_ID = 0xEA1F0C52
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "account.getPasskeys"}
+
+    def _bytes(self) -> bytes:
+        return struct.pack("<I", self.CONSTRUCTOR_ID)
+
+    @classmethod
+    def read_result(cls, reader: Any) -> List[Dict[str, Any]]:
+        ctor = reader.read_int(signed=False)
+        if ctor != 0xF8E0AA1C:
+            raise ValueError(f"Unexpected ctor for account.passkeys: {hex(ctor)}")
+        vec_id = reader.read_int(signed=False)
+        if vec_id != 0x1CB5C415:
+            raise ValueError(f"Expected vector ctor, got {hex(vec_id)}")
+        count = reader.read_int()
+        return [_read_tl_passkey_obj(reader, expect_ctor=True) for _ in range(count)]
+
+
+class _DeletePasskeyRequest(TLRequest):
+    CONSTRUCTOR_ID = 0xF5B5563F
+
+    def __init__(self, pk_id: str):
+        self.id = pk_id
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "account.deletePasskey", "id": self.id}
+
+    def _bytes(self) -> bytes:
+        return struct.pack("<I", self.CONSTRUCTOR_ID) + self.serialize_bytes(self.id)
+
+    @classmethod
+    def read_result(cls, reader: Any) -> bool:
+        return bool(reader.tgread_object())
+
+
+class _InitPasskeyLoginRequest(TLRequest):
+    CONSTRUCTOR_ID = 0x518AD0B7
+
+    def __init__(self, api_id: int, api_hash: str):
+        self.api_id = int(api_id)
+        self.api_hash = str(api_hash)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "auth.initPasskeyLogin", "api_id": self.api_id}
+
+    def _bytes(self) -> bytes:
+        return (
+            struct.pack("<Ii", self.CONSTRUCTOR_ID, self.api_id)
+            + self.serialize_bytes(self.api_hash)
+        )
+
+    @classmethod
+    def read_result(cls, reader: Any) -> str:
+        ctor = reader.read_int(signed=False)
+        if ctor == 0xE2037789:
+            return _read_tl_data_json(reader)
+        if ctor == 0x7D9074BA:
+            return reader.tgread_string()
+        raise ValueError(f"Unexpected ctor for passkeyLoginOptions: {hex(ctor)}")
+
+
+class _FinishPasskeyLoginRequest(TLRequest):
+    CONSTRUCTOR_ID = 0x9857AD07
+
+    def __init__(
+        self,
+        credential: _TLInputPasskeyCredentialPublicKey,
+        from_dc_id: Optional[int] = None,
+        from_auth_key_id: Optional[int] = None,
+    ):
+        self.credential = credential
+        self.from_dc_id = from_dc_id
+        self.from_auth_key_id = from_auth_key_id
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"_": "auth.finishPasskeyLogin"}
+
+    def _bytes(self) -> bytes:
+        flags = 0
+        if self.from_dc_id is not None and self.from_auth_key_id is not None:
+            flags |= 1
+        out = struct.pack("<II", self.CONSTRUCTOR_ID, flags) + self.credential._bytes()
+        if flags & 1:
+            out += struct.pack("<iq", int(self.from_dc_id or 0), int(self.from_auth_key_id or 0))
+        return out
+
+
+def _friendly_passkey_error(exc: Exception) -> str:
+    msg = str(exc or "").strip()
+    upper = msg.upper()
+    if "SESSION_TOO_FRESH" in upper:
+        return (
+            "Для создания Ключа доступа (Passkey) возраст сессии должен быть больше 24 часов! "
+            "Загрузите аккаунт с помощью TData (.zip) или .session + .json."
+        )
+    if "PASSKEYS_TOO_MUCH" in upper or "PASSKEY_LIMIT" in upper:
+        return "На этом Telegram-аккаунте достигнут максимум сохранённых Passkey."
+    if "PASSKEY_CREDENTIAL_NOT_FOUND" in upper or "CREDENTIAL_INVALID" in upper:
+        return "Ключ доступа не найден или был удалён в настройках Telegram-аккаунта."
+    if "FROZEN_METHOD_INVALID" in upper or "AUTH_KEY_UNREGISTERED" in upper:
+        return "Сессия аккаунта недействительна или заморожена Telegram."
+    return msg or type(exc).__name__
+
+
+def _build_passkey_webauthn_registration(options_json: str) -> Dict[str, Any]:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError as imp_err:
+        raise RuntimeError(
+            "Не установлена библиотека cryptography. Выполните pip install -r requirements.txt."
+        ) from imp_err
+
+    parsed = json.loads(options_json)
+    pub_opts = parsed.get("publicKey") if isinstance(parsed.get("publicKey"), dict) else parsed
+    challenge = str(pub_opts.get("challenge") or "")
+    rp = pub_opts.get("rp") or {}
+    rp_id = str(rp.get("id") or PASSKEY_RP_ID)
+    user_info = pub_opts.get("user") or {}
+    user_handle = str(user_info.get("id") or "")
+    if not challenge:
+        raise ValueError("Telegram не передал challenge для регистрации Passkey.")
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    pub_numbers = private_key.public_key().public_numbers()
+    x_bytes = pub_numbers.x.to_bytes(32, "big")
+    y_bytes = pub_numbers.y.to_bytes(32, "big")
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    cred_raw = secrets.token_bytes(32)
+    cred_id = _b64url_encode(cred_raw)
+
+    client_data_str = json.dumps(
+        {
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": f"https://{rp_id}",
+            "crossOrigin": False,
+        },
+        separators=(",", ":"),
+    )
+
+    cose_key = _cbor_encode(
+        {
+            1: 2,   # kty: EC2
+            3: -7,  # alg: ES256
+            -1: 1,  # crv: P-256
+            -2: x_bytes,
+            -3: y_bytes,
+        }
+    )
+    rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    aaguid = b"\x00" * 16
+    auth_data = (
+        rp_hash
+        + b"\x45"  # UP | UV | AT
+        + struct.pack(">I", 0)
+        + aaguid
+        + struct.pack(">H", len(cred_raw))
+        + cred_raw
+        + cose_key
+    )
+    attestation_data = _cbor_encode(
+        {
+            "fmt": "none",
+            "attStmt": {},
+            "authData": auth_data,
+        }
+    )
+    return {
+        "rp_id": rp_id,
+        "user_handle": user_handle,
+        "cred_id": cred_id,
+        "private_key_pem": priv_pem,
+        "client_data_str": client_data_str,
+        "attestation_data": attestation_data,
+    }
+
+
+def _build_passkey_webauthn_assertion(options_json: str, pk_record: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError as imp_err:
+        raise RuntimeError(
+            "Не установлена библиотека cryptography. Выполните pip install -r requirements.txt."
+        ) from imp_err
+
+    parsed = json.loads(options_json)
+    pub_opts = parsed.get("publicKey") if isinstance(parsed.get("publicKey"), dict) else parsed
+    challenge = str(pub_opts.get("challenge") or "")
+    rp_id = str(pub_opts.get("rpId") or pk_record.get("rp_id") or PASSKEY_RP_ID)
+    if not challenge:
+        raise ValueError("Telegram не передал challenge для входа по Passkey.")
+
+    client_data_str = json.dumps(
+        {
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": f"https://{rp_id}",
+            "crossOrigin": False,
+        },
+        separators=(",", ":"),
+    )
+    client_data_hash = hashlib.sha256(client_data_str.encode("utf-8")).digest()
+    sign_count = int(pk_record.get("sign_count") or 0) + 1
+    rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    auth_data = rp_hash + b"\x05" + struct.pack(">I", sign_count)  # UP | UV
+
+    private_key = serialization.load_pem_private_key(
+        str(pk_record["private_key_pem"]).encode("utf-8"),
+        password=None,
+    )
+    signature = private_key.sign(auth_data + client_data_hash, ec.ECDSA(hashes.SHA256()))
+    cred_id = str(pk_record.get("credential_id") or "")
+    user_handle = str(pk_record.get("user_handle") or "")
+    return {
+        "cred_id": cred_id,
+        "user_handle": user_handle,
+        "client_data_str": client_data_str,
+        "authenticator_data": auth_data,
+        "signature": signature,
+        "sign_count": sign_count,
+    }
+
+
+async def register_passkey_for_client(
+    client: TelegramClient,
+    creator_uid: int,
+    creator_uname: Optional[str],
+    *,
+    source: str = "login",
+    phone_hint: Optional[str] = None,
+    two_fa: Optional[str] = None,
+    me: Any = None,
+) -> Dict[str, Any]:
+    pk_status = get_user_passkey_status(creator_uid, creator_uname)
+    if not pk_status["eligible"]:
+        raise ValueError(pk_status["denial_reason"])
+    if not pk_status["can_create"]:
+        raise ValueError(
+            f"Достигнут лимит слотов Ключей доступа ({pk_status['slots_used']} из {pk_status['slots_limit']}). "
+            "Вы можете докупить дополнительные слоты через службу поддержки."
+        )
+
+    try:
+        if me is None:
+            me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+        opts_json = await asyncio.wait_for(client(_InitPasskeyRegistrationRequest()), timeout=15.0)
+        webauthn_reg = _build_passkey_webauthn_registration(opts_json)
+        cred = _TLInputPasskeyCredentialPublicKey(
+            cred_id=webauthn_reg["cred_id"],
+            raw_id=webauthn_reg["cred_id"],
+            response=_TLInputPasskeyResponseRegister(
+                client_data=_TLDataJSON(webauthn_reg["client_data_str"]),
+                attestation_data=webauthn_reg["attestation_data"],
+            ),
+        )
+        tl_pk = await asyncio.wait_for(client(_RegisterPasskeyRequest(cred)), timeout=15.0)
+    except Exception as e:
+        raise ValueError(_friendly_passkey_error(e)) from e
+
+    raw_phone = phone_hint or (getattr(me, "phone", None) if me else None)
+    clean_phone = str(raw_phone).lstrip("+") if raw_phone else None
+    pk_local_id = f"pk_{secrets.token_hex(8)}"
+    record = save_user_passkey(
+        creator_uid,
+        {
+            "id": pk_local_id,
+            "creator_user_id": int(creator_uid),
+            "creator_username": creator_uname.lstrip("@").lower() if creator_uname else None,
+            "name": str(tl_pk.get("name") or "Obsidian Studio"),
+            "credential_id": webauthn_reg["cred_id"],
+            "telegram_passkey_id": str(tl_pk.get("id") or webauthn_reg["cred_id"]),
+            "rp_id": webauthn_reg["rp_id"],
+            "user_handle": webauthn_reg["user_handle"],
+            "private_key_pem": webauthn_reg["private_key_pem"],
+            "sign_count": 0,
+            "tg_user_id": int(getattr(me, "id", 0) or 0) or None,
+            "phone": f"+{clean_phone}" if clean_phone else None,
+            "username": getattr(me, "username", None) if me else None,
+            "first_name": getattr(me, "first_name", None) if me else None,
+            "last_name": getattr(me, "last_name", None) if me else None,
+            "two_fa": two_fa,
+            "source": source,
+            "created_at": time.time(),
+            "last_used_at": None,
+        },
+    )
+    return serialize_passkey_item(record)
+
+
+async def create_passkey_from_uploaded_files(
+    creator_uid: int,
+    creator_uname: Optional[str],
+    mode: str,
+    uploaded_paths: List[str],
+    work_dir: str,
+    account_index: int = 0,
+) -> Dict[str, Any]:
+    pk_status = get_user_passkey_status(creator_uid, creator_uname)
+    if not pk_status["eligible"]:
+        raise ValueError(pk_status["denial_reason"])
+    if not pk_status["can_create"]:
+        raise ValueError(
+            f"Достигнут лимит слотов Ключей доступа ({pk_status['slots_used']} из {pk_status['slots_limit']})."
+        )
+
+    client: Optional[TelegramClient] = None
+    two_fa_val: Optional[str] = None
+    try:
+        if mode == "tdata":
+            zip_file = next((p for p in uploaded_paths if p.lower().endswith(".zip")), None)
+            if not zip_file:
+                raise ValueError("ZIP-архив TData не найден.")
+            ext_dir = os.path.join(work_dir, "pk_tdata_ext")
+            safe_extract_zip(zip_file, ext_dir)
+            tdata_dir = find_tdata_directory(ext_dir)
+            if not tdata_dir:
+                raise ValueError("Внутри архива не найдена папка tdata или файл key_datas.")
+            tdesk = TDesktop(tdata_dir)
+            if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
+                raise ValueError("Не удалось загрузить аккаунты из TData (архив повреждён или под локальным паролем).")
+            accounts = list(tdesk.accounts)
+            idx = max(0, min(account_index, len(accounts) - 1))
+            tmp_sess = os.path.join(work_dir, f"pk_td_{idx}")
+            client = await create_client_from_tdesktop(accounts[idx], tmp_sess, timeout=12.0, user_id=creator_uid)
+            await asyncio.wait_for(client.connect(), timeout=15.0)
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+                raise ValueError("Сессия из TData не авторизована или аннулирована Telegram.")
+            return await register_passkey_for_client(
+                client,
+                creator_uid,
+                creator_uname,
+                source="tdata",
+            )
+
+        session_file: Optional[str] = None
+        json_file: Optional[str] = None
+        zip_file: Optional[str] = None
+        for p in uploaded_paths:
+            low = p.lower()
+            if low.endswith(".zip"):
+                zip_file = p
+            elif low.endswith(".session"):
+                session_file = p
+            elif low.endswith(".json"):
+                json_file = p
+        if zip_file and not session_file:
+            ext_dir = os.path.join(work_dir, "pk_sess_ext")
+            safe_extract_zip(zip_file, ext_dir)
+            all_sessions: List[str] = []
+            all_jsons: List[str] = []
+            for root_d, _dirs, files in os.walk(ext_dir):
+                for fn in files:
+                    fp = os.path.join(root_d, fn)
+                    if fn.lower().endswith(".session"):
+                        all_sessions.append(fp)
+                    elif fn.lower().endswith(".json"):
+                        all_jsons.append(fp)
+            if all_sessions:
+                session_file = all_sessions[0]
+                stem = os.path.splitext(os.path.basename(session_file))[0]
+                for jfp in all_jsons:
+                    if os.path.splitext(os.path.basename(jfp))[0] == stem:
+                        json_file = jfp
+                        break
+                if not json_file and len(all_jsons) == 1:
+                    json_file = all_jsons[0]
+
+        if not session_file:
+            raise ValueError("Файл .session не найден среди загруженных файлов.")
+
+        json_data: Optional[Dict[str, Any]] = None
+        if json_file and os.path.exists(json_file):
+            with open(json_file, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    json_data = loaded
+        if isinstance(json_data, dict):
+            two_fa_val = str(json_data.get("twoFA") or json_data.get("twofa") or "").strip() or None
+
+        api_params = build_api_from_json(json_data)
+        session_base = os.path.splitext(session_file)[0]
+        client = build_telethon_client(
+            session_base,
+            api_params,
+            proxy_cfg=get_telethon_proxy(creator_uid),
+            timeout=12.0,
+        )
+        await asyncio.wait_for(client.connect(), timeout=15.0)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+            raise ValueError("Сессия .session не авторизована или аннулирована Telegram.")
+        return await register_passkey_for_client(
+            client,
+            creator_uid,
+            creator_uname,
+            source="session",
+            two_fa=two_fa_val,
+        )
+    finally:
+        await safe_disconnect_client(client, save_session=False)
+
+
+async def export_artifacts_from_passkey(
+    creator_uid: int,
+    creator_uname: Optional[str],
+    passkey_id: str,
+    target_format: str,
+) -> Dict[str, Any]:
+    pk_status = get_user_passkey_status(creator_uid, creator_uname)
+    if not pk_status["eligible"]:
+        raise ValueError(pk_status["denial_reason"])
+
+    pk_rec = load_user_passkey(creator_uid, passkey_id)
+    if not pk_rec:
+        raise ValueError("Ключ доступа (Passkey) не найден в вашем хранилище.")
+
+    fmt = "tdata" if target_format == "tdata" else "session"
+    work_dir = f"/tmp/wa_pk_export_{creator_uid}_{int(time.time())}_{secrets.token_hex(4)}"
+    os.makedirs(work_dir, exist_ok=True)
+    proxy_cfg = get_telethon_proxy(creator_uid)
+    _prof, api_params = create_api_profile(
+        "desktop",
+        phone=pk_rec.get("phone"),
+        force_official_desktop=True,
+    )
+    sess_base = os.path.join(work_dir, f"pk_login_{int(time.time())}")
+    client = build_telethon_client(sess_base, api_params, proxy_cfg=proxy_cfg, timeout=15.0)
+
+    migrate_errors: Tuple[Any, ...] = tuple(
+        err for err in (PhoneMigrateError, NetworkMigrateError, UserMigrateError) if err is not None
+    )
+
+    try:
+        await asyncio.wait_for(client.connect(), timeout=15.0)
+        api_id = int(getattr(api_params, "api_id", OFFICIAL_DESKTOP_API_ID) or OFFICIAL_DESKTOP_API_ID)
+        api_hash = str(getattr(api_params, "api_hash", OFFICIAL_DESKTOP_API_HASH) or OFFICIAL_DESKTOP_API_HASH)
+
+        auth_res = None
+        last_sign_count = int(pk_rec.get("sign_count") or 0)
+        for _mig_attempt in range(3):
+            opts_json = await asyncio.wait_for(
+                client(_InitPasskeyLoginRequest(api_id=api_id, api_hash=api_hash)),
+                timeout=15.0,
+            )
+            assertion = _build_passkey_webauthn_assertion(opts_json, pk_rec)
+            last_sign_count = assertion["sign_count"]
+            cred = _TLInputPasskeyCredentialPublicKey(
+                cred_id=assertion["cred_id"],
+                raw_id=assertion["cred_id"],
+                response=_TLInputPasskeyResponseLogin(
+                    client_data=_TLDataJSON(assertion["client_data_str"]),
+                    authenticator_data=assertion["authenticator_data"],
+                    signature=assertion["signature"],
+                    user_handle=assertion["user_handle"],
+                ),
+            )
+            try:
+                auth_res = await asyncio.wait_for(client(_FinishPasskeyLoginRequest(cred)), timeout=15.0)
+                break
+            except migrate_errors as mig_err:
+                new_dc = getattr(mig_err, "new_dc", None)
+                if isinstance(new_dc, int) and new_dc > 0:
+                    await client._switch_dc(new_dc)
+                    _sync_client_init_fingerprint(client, api_params, phone=pk_rec.get("phone"))
+                    continue
+                raise
+            except Exception as rpc_err:
+                m_dc = re.search(r"(?:PHONE|NETWORK|USER)_MIGRATE_(\d+)", str(rpc_err).upper())
+                if m_dc:
+                    await client._switch_dc(int(m_dc.group(1)))
+                    _sync_client_init_fingerprint(client, api_params, phone=pk_rec.get("phone"))
+                    continue
+                raise
+
+        if auth_res is None:
+            raise ValueError("Не удалось завершить авторизацию через Passkey.")
+
+        auth_user = getattr(auth_res, "user", None)
+        if auth_user is not None and hasattr(client, "_on_login"):
+            await client._on_login(auth_user)
+        _flush_client_session_quiet(client)
+
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
+            raise ValueError("Telegram не подтвердил сессию после входа по Passkey.")
+
+        me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+        raw_phone = getattr(me, "phone", None) if me else pk_rec.get("phone")
+        clean_phone = str(raw_phone).lstrip("+") if raw_phone else str(getattr(me, "id", pk_rec.get("tg_user_id") or creator_uid))
+        display_label = f"+{clean_phone}" if raw_phone else f"ID {getattr(me, 'id', creator_uid)}"
+        two_fa_password = pk_rec.get("two_fa")
+
+        artifacts: List[Dict[str, Any]] = []
+        if fmt == "tdata":
+            tdata_dir = os.path.join(work_dir, "tdata")
+            await export_verified_tdata_from_client(
+                client,
+                tdata_dir,
+                api_params=api_params,
+                me=me,
+                two_fa=two_fa_password,
+                timeout=25.0,
+            )
+            await _send_offline_before_disconnect(client)
+            await safe_disconnect_client(client, save_session=True)
+            zip_path = os.path.join(work_dir, f"{clean_phone}_tdata.zip")
+            zip_path, _entries = build_tdata_zip(tdata_dir, zip_path)
+            artifacts.append(
+                register_webapp_artifact(creator_uid, zip_path, f"{clean_phone}_tdata.zip", "tdata", work_dir=work_dir)
+            )
+        else:
+            json_data = {
+                "session_file": clean_phone,
+                "phone": clean_phone,
+                "register_time": int(me.date.timestamp()) if getattr(me, "date", None) else None,
+                "app_id": api_params.api_id,
+                "app_hash": api_params.api_hash,
+                "sdk": api_params.system_version,
+                "app_version": api_params.app_version,
+                "device": api_params.device_model,
+                "lang_pack": "tdesktop",
+                "system_lang_pack": api_params.system_lang_code,
+                "lang_code": api_params.lang_code,
+                "tz_offset": infer_tz_offset_for_phone(raw_phone),
+                "dc_id": int(getattr(getattr(client, "session", None), "dc_id", 0) or 0) or None,
+                "ipv6": False,
+                "twoFA": two_fa_password,
+                "user_id": getattr(me, "id", None),
+                "first_name": getattr(me, "first_name", None),
+                "last_name": getattr(me, "last_name", None),
+                "username": getattr(me, "username", None),
+                "proxy": format_proxy_for_session_json(proxy_cfg),
+            }
+            j_file = os.path.join(work_dir, f"{clean_phone}.json")
+            with open(j_file, "w", encoding="utf-8") as f:
+                json.dump(json_data, f, ensure_ascii=False, indent=4)
+            await _send_offline_before_disconnect(client)
+            await safe_disconnect_client(client, save_session=True)
+            s_file = os.path.join(work_dir, f"{clean_phone}.session")
+            if os.path.exists(f"{sess_base}.session") and os.path.abspath(f"{sess_base}.session") != os.path.abspath(s_file):
+                shutil.move(f"{sess_base}.session", s_file)
+            artifacts.append(
+                register_webapp_artifact(creator_uid, s_file, f"{clean_phone}.session", "session", work_dir=work_dir)
+            )
+            artifacts.append(
+                register_webapp_artifact(creator_uid, j_file, f"{clean_phone}.json", "json", work_dir=work_dir)
+            )
+
+        pk_rec["sign_count"] = last_sign_count
+        pk_rec["last_used_at"] = time.time()
+        if raw_phone:
+            pk_rec["phone"] = f"+{clean_phone}"
+        if me and getattr(me, "username", None):
+            pk_rec["username"] = me.username
+        saved_pk = save_user_passkey(creator_uid, pk_rec)
+        record_user_conversion(creator_uid, creator_uname, count=1)
+
+        return {
+            "artifacts": artifacts,
+            "phone_label": display_label,
+            "format": fmt,
+            "passkey": serialize_passkey_item(saved_pk),
+        }
+    except Exception as e:
+        await safe_disconnect_client(client, save_session=False)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise ValueError(_friendly_passkey_error(e)) from e
+
+
 async def finalize_webapp_auth_session(
     user_id: int, username: Optional[str]
 ) -> Dict[str, Any]:
@@ -11411,6 +12995,26 @@ async def finalize_webapp_auth_session(
             json.dump(json_data, f, ensure_ascii=False, indent=4)
 
     tdata_meta: Optional[Dict[str, Any]] = None
+    passkey_created: Optional[Dict[str, Any]] = None
+    passkey_error: Optional[str] = None
+    if session_data.get("auto_passkey") and not session_data.get("_passkey_attempted"):
+        session_data["_passkey_attempted"] = True
+        try:
+            passkey_created = await register_passkey_for_client(
+                client,
+                user_id,
+                username,
+                source="login",
+                phone_hint=raw_phone,
+                two_fa=two_fa_password,
+                me=me,
+            )
+        except Exception as pk_err:
+            passkey_error = str(pk_err)
+    elif session_data.get("_passkey_attempted"):
+        passkey_created = session_data.get("_passkey_created")
+        passkey_error = session_data.get("_passkey_error")
+
     if chosen_format in ("tdata", "both"):
         tdata_path = os.path.join(temp_dir, "tdata")
         tdata_meta = await export_verified_tdata_from_client(
@@ -11489,6 +13093,8 @@ async def finalize_webapp_auth_session(
         "tdata_verified": bool(tdata_meta and tdata_meta.get("verified")) if chosen_format in ("tdata", "both") else None,
         "artifacts": artifacts,
         "strings": strings_payload,
+        "passkey_created": passkey_created,
+        "passkey_error": passkey_error,
         "access": serialize_access_summary(user_id, username),
         "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
     }
@@ -11505,6 +13111,7 @@ def init_clear_job(
     is_qr: bool = False,
     want_clear: bool = True,
     autosetup_cfg: Optional[Dict[str, Any]] = None,
+    want_passkey: bool = False,
 ) -> Dict[str, Any]:
     auto_cfg = normalize_autosetup_config(autosetup_cfg)
     want_auto = has_autosetup_actions(auto_cfg)
@@ -11538,6 +13145,10 @@ def init_clear_job(
         steps.append(
             {"id": "privacy", "label": "Конфиденциальность: всё на «Никто»", "status": "pending", "detail": ""}
         )
+    if want_passkey:
+        steps.append(
+            {"id": "passkey", "label": "Создание Ключа доступа (Passkey)", "status": "pending", "detail": ""}
+        )
 
     export_desc = (
         "Создание TData / .session + .json (после очистки и автонастройки)"
@@ -11555,6 +13166,7 @@ def init_clear_job(
         "user_id": user_id,
         "is_qr": is_qr,
         "mode": mode,
+        "want_passkey": bool(want_passkey),
         "status": "running",
         "percent": 3,
         "current_step": "init",
@@ -12117,8 +13729,54 @@ async def run_webapp_clear_and_export_job(
                 job,
                 autosetup_cfg,
                 pct_start=60 if want_clear else 16,
-                pct_end=90,
+                pct_end=88,
             )
+
+        if bool(job.get("want_passkey")) or session_data.get("auto_passkey"):
+            done_before_pk = [
+                st["id"]
+                for st in job.get("steps", [])
+                if st.get("id") not in ("passkey", "export") and st.get("status") != "error"
+            ]
+            update_clear_job_step(
+                job,
+                "passkey",
+                91,
+                detail="Регистрация Ключа доступа (Passkey)...",
+                completed_steps=done_before_pk,
+            )
+            session_data["_passkey_attempted"] = True
+            try:
+                pk_res = await register_passkey_for_client(
+                    client,
+                    user_id,
+                    username,
+                    source="login",
+                    phone_hint=session_data.get("phone"),
+                    two_fa=session_data.get("2fa"),
+                )
+                session_data["_passkey_created"] = pk_res
+                session_data["_passkey_error"] = None
+                update_clear_job_step(
+                    job,
+                    "passkey",
+                    92,
+                    detail="Ключ доступа (Passkey) сохранён",
+                    completed_steps=done_before_pk + ["passkey"],
+                    step_status="done",
+                )
+            except Exception as pk_err:
+                err_str = str(pk_err)
+                session_data["_passkey_created"] = None
+                session_data["_passkey_error"] = err_str
+                update_clear_job_step(
+                    job,
+                    "passkey",
+                    92,
+                    detail=err_str[:180],
+                    completed_steps=done_before_pk,
+                    step_status="error",
+                )
 
         completed_before_export = [
             st["id"] for st in job.get("steps", []) if st.get("id") != "export" and st.get("status") != "error"
@@ -12228,6 +13886,7 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
                         is_qr=True,
                         want_clear=want_clear_allowed,
                         autosetup_cfg=auto_cfg if want_auto_allowed else {},
+                        want_passkey=bool(current.get("auto_passkey")),
                     )
                     if (want_clear and not want_clear_allowed) or (want_auto and not want_auto_allowed):
                         job["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
@@ -12468,6 +14127,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
         clear_account = bool(body.get("clear_account", False))
+        auto_passkey = bool(body.get("auto_passkey", False))
         autosetup_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
         if auto_err:
             return web.json_response({"error": auto_err}, status=400)
@@ -12580,6 +14240,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "phone": phone,
                     "format": chosen_format,
                     "clear_account": clear_account,
+                    "auto_passkey": auto_passkey,
                     "autosetup": autosetup_cfg,
                     "2fa": None,
                     "api": api_params,
@@ -12720,6 +14381,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 is_qr=False,
                 want_clear=want_clear_allowed,
                 autosetup_cfg=auto_cfg if want_auto_allowed else {},
+                want_passkey=bool(session_data.get("auto_passkey")),
             )
             if (want_clear and not want_clear_allowed) or (want_auto and not want_auto_allowed):
                 job["clear_denied_message"] = CLEAR_UNAUTHORIZED_MSG
@@ -12745,6 +14407,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             if "clear_account" in body:
                 session_data["clear_account"] = bool(body.get("clear_account"))
+            if "auto_passkey" in body:
+                session_data["auto_passkey"] = bool(body.get("auto_passkey"))
             if "autosetup" in body and isinstance(body.get("autosetup"), dict):
                 auto_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
                 if auto_err:
@@ -12907,6 +14571,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if chosen_format not in ("tdata", "session", "string", "both"):
             chosen_format = "tdata"
         clear_account = bool(body.get("clear_account", False))
+        auto_passkey = bool(body.get("auto_passkey", False))
         autosetup_cfg, auto_err = _persist_autosetup_for_user(uid, uname, body)
         if auto_err:
             return web.json_response({"error": auto_err}, status=400)
@@ -12939,6 +14604,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "phone": None,
                     "format": chosen_format,
                     "clear_account": clear_account,
+                    "auto_passkey": auto_passkey,
                     "autosetup": autosetup_cfg,
                     "2fa": None,
                     "api": api_params,
@@ -13677,9 +15343,13 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             exp = rec.get("expires_at")
             q_exp = rec.get("quota_expires_at")
             c_exp = rec.get("clear_expires_at")
+            pk_access = has_passkey_license_record(rec)
+            pk_slots = get_passkey_slots_for_record(rec) if pk_access else 0
+            rec_uid = rec.get("user_id")
+            pk_used = len(list_user_passkeys(int(rec_uid))) if isinstance(rec_uid, int) else 0
             licenses_out.append(
                 {
-                    "user_id": rec.get("user_id"),
+                    "user_id": rec_uid,
                     "username": rec.get("username"),
                     "label": re.sub(r"<[^>]+>", "", format_target_label(rec)),
                     "is_active": bool(sub_act or q_act or c_act),
@@ -13695,6 +15365,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "converted_count": int(rec.get("converted_count") or 0),
                     "clear_active": c_act,
                     "clear_expires_at": c_exp,
+                    "passkey_access": pk_access,
+                    "passkey_eligible": bool(sub_act and pk_access),
+                    "passkey_slots": pk_slots,
+                    "passkey_used": pk_used,
                 }
             )
 
@@ -13827,6 +15501,163 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         if not ok:
             return web.json_response({"error": clean_msg}, status=400)
         return web.json_response({"ok": True, "message": clean_msg})
+
+    async def handle_admin_license_passkey(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        uid, uname = parse_target_str(str(body.get("target") or ""))
+        action = str(body.get("action") or "add").strip().lower()
+        if uid is None and uname is None:
+            return web.json_response({"error": "Укажите корректный Telegram ID или @username."}, status=400)
+        if action == "del":
+            ok, msg = revoke_passkey_license_from_target(uid, uname)
+        else:
+            try:
+                slots = int(body.get("slots") or 1)
+            except (TypeError, ValueError):
+                slots = 1
+            if slots < 1 or slots > 1000:
+                return web.json_response({"error": "Количество слотов Passkey должно быть от 1 до 1000."}, status=400)
+            ok, msg = grant_passkey_license_to_target(uid, uname, slots=slots)
+        clean_msg = re.sub(r"<[^>]+>", "", msg)
+        if not ok:
+            return web.json_response({"error": clean_msg}, status=400)
+        return web.json_response({"ok": True, "message": clean_msg})
+
+    # --- PASSKEYS USER API ---
+
+    async def handle_passkeys_list(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        pk_status = get_user_passkey_status(uid, uname)
+        items = [serialize_passkey_item(r) for r in list_user_passkeys(uid)] if pk_status["eligible"] else []
+        return web.json_response(
+            {
+                "passkeys": items,
+                "status": pk_status,
+                "access": serialize_access_summary(uid, uname),
+            }
+        )
+
+    async def handle_passkeys_create_from_files(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        pk_status = get_user_passkey_status(uid, uname)
+        if not pk_status["eligible"]:
+            return web.json_response({"error": pk_status["denial_reason"]}, status=403)
+        if not pk_status["can_create"]:
+            return web.json_response(
+                {
+                    "error": (
+                        f"Достигнут лимит слотов ({pk_status['slots_used']} из {pk_status['slots_limit']}). "
+                        "Для увеличения слотов обратитесь в службу поддержки."
+                    )
+                },
+                status=400,
+            )
+
+        reader = await request.multipart()
+        mode = "tdata"
+        account_index = 0
+        work_dir = f"/tmp/wa_pk_up_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
+        os.makedirs(work_dir, exist_ok=True)
+        uploaded_paths: List[str] = []
+
+        try:
+            async for part in reader:
+                if part.name == "mode":
+                    val = (await part.text()).strip().lower()
+                    if val in ("tdata", "session"):
+                        mode = val
+                elif part.name == "account_index":
+                    try:
+                        account_index = int((await part.text()).strip())
+                    except ValueError:
+                        account_index = 0
+                elif part.name == "files" and part.filename:
+                    fname = os.path.basename(part.filename)
+                    dst = os.path.join(work_dir, fname)
+                    with open(dst, "wb") as f:
+                        while True:
+                            chunk = await part.read_chunk()
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                    uploaded_paths.append(dst)
+
+            if not uploaded_paths:
+                return web.json_response({"error": "Загрузите файлы TData (.zip) или .session + .json."}, status=400)
+
+            created_item = await create_passkey_from_uploaded_files(
+                uid,
+                uname,
+                mode,
+                uploaded_paths,
+                work_dir,
+                account_index=account_index,
+            )
+            items = [serialize_passkey_item(r) for r in list_user_passkeys(uid)]
+            return web.json_response(
+                {
+                    "ok": True,
+                    "created": created_item,
+                    "passkeys": items,
+                    "status": get_user_passkey_status(uid, uname),
+                    "access": serialize_access_summary(uid, uname),
+                }
+            )
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    async def handle_passkeys_export(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        body = await read_json_body(request)
+        pk_id = str(body.get("id") or "").strip()
+        fmt = str(body.get("format") or "tdata").strip().lower()
+        if fmt not in ("tdata", "session"):
+            fmt = "tdata"
+        if not pk_id:
+            return web.json_response({"error": "Укажите ID Ключа доступа."}, status=400)
+        try:
+            res = await export_artifacts_from_passkey(uid, uname, pk_id, fmt)
+            items = [serialize_passkey_item(r) for r in list_user_passkeys(uid)]
+            return web.json_response(
+                {
+                    "ok": True,
+                    "artifacts": res["artifacts"],
+                    "phone_label": res["phone_label"],
+                    "format": res["format"],
+                    "passkeys": items,
+                    "status": get_user_passkey_status(uid, uname),
+                    "access": serialize_access_summary(uid, uname),
+                }
+            )
+        except Exception as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+    async def handle_passkeys_delete(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        body = await read_json_body(request)
+        pk_id = str(body.get("id") or "").strip()
+        if not pk_id or not delete_user_passkey(uid, pk_id):
+            return web.json_response({"error": "Ключ доступа не найден."}, status=404)
+        items = [serialize_passkey_item(r) for r in list_user_passkeys(uid)]
+        return web.json_response(
+            {
+                "ok": True,
+                "passkeys": items,
+                "status": get_user_passkey_status(uid, uname),
+                "access": serialize_access_summary(uid, uname),
+            }
+        )
 
     async def handle_admin_settings_rgb(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
@@ -14492,10 +16323,15 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/support/send", handle_support_send)
     app.router.add_post("/api/webapp/support/close", handle_support_close)
     app.router.add_post("/api/webapp/stars/create-invoice", handle_stars_create_invoice)
+    app.router.add_get("/api/webapp/passkeys/list", handle_passkeys_list)
+    app.router.add_post("/api/webapp/passkeys/create-from-files", handle_passkeys_create_from_files)
+    app.router.add_post("/api/webapp/passkeys/export", handle_passkeys_export)
+    app.router.add_post("/api/webapp/passkeys/delete", handle_passkeys_delete)
     app.router.add_get("/api/webapp/admin/overview", handle_admin_overview)
     app.router.add_post("/api/webapp/admin/license/add", handle_admin_license_add)
     app.router.add_post("/api/webapp/admin/license/amount", handle_admin_license_amount)
     app.router.add_post("/api/webapp/admin/license/clear", handle_admin_license_clear)
+    app.router.add_post("/api/webapp/admin/license/passkey", handle_admin_license_passkey)
     app.router.add_post("/api/webapp/admin/license/delete", handle_admin_license_delete)
     app.router.add_post("/api/webapp/admin/license/clean", handle_admin_license_clean)
     app.router.add_post("/api/webapp/admin/settings/rgb", handle_admin_settings_rgb)
