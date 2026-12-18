@@ -121,6 +121,18 @@ try:
     from telethon.tl.functions.account import UpdateStatusRequest
 except ImportError:
     UpdateStatusRequest = None  # type: ignore[assignment]
+try:
+    from telethon.tl.functions.channels import LeaveChannelRequest
+except ImportError:
+    LeaveChannelRequest = None  # type: ignore[assignment]
+try:
+    from telethon.tl.functions.messages import DeleteChatUserRequest
+except ImportError:
+    DeleteChatUserRequest = None  # type: ignore[assignment]
+try:
+    from telethon.tl.types import InputUserSelf
+except ImportError:
+    InputUserSelf = None  # type: ignore[assignment]
 
 # Настройка логирования
 logging.basicConfig(
@@ -246,16 +258,75 @@ DEFAULT_STARS_PACKAGES: List[Dict[str, Any]] = [
     {"id": "pkg_10", "conversions_count": 10, "stars_price": 12, "label": "Популярный", "enabled": True},
     {"id": "pkg_15", "conversions_count": 15, "stars_price": 15, "label": "Выгодный", "enabled": True},
 ]
+ADDON_FEATURE_KEYS: Tuple[str, ...] = ("clear", "passkey", "autosetup")
+ADDON_FEATURE_META: Dict[str, Dict[str, str]] = {
+    "clear": {"title": "Очистка аккаунта", "short": "Очистка"},
+    "passkey": {"title": "Создание Passkey", "short": "Passkey"},
+    "autosetup": {"title": "Автонастройка", "short": "Автонастройка"},
+}
+DEFAULT_ADDON_PRICING: Dict[str, Dict[str, Any]] = {
+    "clear": {
+        "enabled": True,
+        "unlimited_enabled": True,
+        "unlimited_price": 150,
+        "unit_enabled": True,
+        "unit_price": 8,
+        "packages": [
+            {"id": "clear_5", "uses_count": 5, "stars_price": 30, "label": "Старт", "enabled": True},
+            {"id": "clear_20", "uses_count": 20, "stars_price": 100, "label": "Выгодно", "enabled": True},
+        ],
+    },
+    "passkey": {
+        "enabled": True,
+        "unlimited_enabled": True,
+        "unlimited_price": 200,
+        "unit_enabled": True,
+        "unit_price": 15,
+        "packages": [
+            {"id": "pk_3", "uses_count": 3, "stars_price": 35, "label": "Старт", "enabled": True},
+            {"id": "pk_10", "uses_count": 10, "stars_price": 90, "label": "Про", "enabled": True},
+        ],
+    },
+    "autosetup": {
+        "enabled": True,
+        "unlimited_enabled": True,
+        "unlimited_price": 150,
+        "unit_enabled": True,
+        "unit_price": 8,
+        "packages": [
+            {"id": "auto_5", "uses_count": 5, "stars_price": 30, "label": "Старт", "enabled": True},
+            {"id": "auto_20", "uses_count": 20, "stars_price": 100, "label": "Выгодно", "enabled": True},
+        ],
+    },
+}
+
+
+def _clone_default_addons() -> Dict[str, Dict[str, Any]]:
+    return {
+        k: {
+            "enabled": bool(v["enabled"]),
+            "unlimited_enabled": bool(v["unlimited_enabled"]),
+            "unlimited_price": int(v["unlimited_price"]),
+            "unit_enabled": bool(v["unit_enabled"]),
+            "unit_price": int(v["unit_price"]),
+            "packages": [dict(p) for p in v["packages"]],
+        }
+        for k, v in DEFAULT_ADDON_PRICING.items()
+    }
+
+
 DEFAULT_STARS_SETTINGS: Dict[str, Any] = {
     "enabled": True,
     "stars_price": 7,
     "conversions_count": 5,
     "packages": [dict(p) for p in DEFAULT_STARS_PACKAGES],
+    "addons": _clone_default_addons(),
     "updated_at": 0.0,
 }
 stars_settings_db: Dict[str, Any] = {
     **DEFAULT_STARS_SETTINGS,
     "packages": [dict(p) for p in DEFAULT_STARS_PACKAGES],
+    "addons": _clone_default_addons(),
 }
 stars_payments_db: List[Dict[str, Any]] = []
 
@@ -678,6 +749,8 @@ def normalize_stars_settings(raw: Any) -> Dict[str, Any]:
         except (TypeError, ValueError):
             conversions_count = int(DEFAULT_STARS_SETTINGS["conversions_count"])
 
+    addons_cfg = normalize_addons_settings(data.get("addons"))
+
     try:
         updated_at = float(data.get("updated_at") or 0.0)
     except (TypeError, ValueError):
@@ -688,7 +761,94 @@ def normalize_stars_settings(raw: Any) -> Dict[str, Any]:
         "stars_price": stars_price,
         "conversions_count": conversions_count,
         "packages": packages,
+        "addons": addons_cfg,
         "updated_at": updated_at,
+    }
+
+
+def _normalize_addon_package_item(
+    item: Any, feature_key: str, fallback_idx: int = 1
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    try:
+        price = int(item.get("stars_price") or 0)
+    except (TypeError, ValueError):
+        return None
+    try:
+        uses = int(item.get("uses_count") or item.get("conversions_count") or 0)
+    except (TypeError, ValueError):
+        return None
+    if price < 1 or uses < 1:
+        return None
+    price = max(1, min(100000, price))
+    uses = max(1, min(100000, uses))
+    raw_id = str(item.get("id") or "").strip()
+    pkg_id = re.sub(r"[^a-zA-Z0-9_-]", "", raw_id)[:32] or f"{feature_key}_{uses}_{price}_{fallback_idx}"
+    label = str(item.get("label") or "").strip()[:32]
+    enabled = bool(item.get("enabled", True))
+    return {
+        "id": pkg_id,
+        "uses_count": uses,
+        "stars_price": price,
+        "label": label,
+        "enabled": enabled,
+    }
+
+
+def normalize_addon_feature_config(feature_key: str, raw: Any) -> Dict[str, Any]:
+    defaults = DEFAULT_ADDON_PRICING[feature_key]
+    data = raw if isinstance(raw, dict) else {}
+    enabled = bool(data.get("enabled", defaults["enabled"]))
+    unlimited_enabled = bool(data.get("unlimited_enabled", defaults["unlimited_enabled"]))
+    try:
+        unlimited_price = int(data.get("unlimited_price") or defaults["unlimited_price"])
+    except (TypeError, ValueError):
+        unlimited_price = int(defaults["unlimited_price"])
+    unlimited_price = max(1, min(100000, unlimited_price))
+
+    unit_enabled = bool(data.get("unit_enabled", defaults["unit_enabled"]))
+    try:
+        unit_price = int(data.get("unit_price") or defaults["unit_price"])
+    except (TypeError, ValueError):
+        unit_price = int(defaults["unit_price"])
+    unit_price = max(1, min(100000, unit_price))
+
+    raw_pkgs = data.get("packages")
+    packages: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if isinstance(raw_pkgs, list):
+        for idx, item in enumerate(raw_pkgs[:20], start=1):
+            norm = _normalize_addon_package_item(item, feature_key, idx)
+            if norm is None:
+                continue
+            base_id = norm["id"]
+            unique_id = base_id
+            suffix = 2
+            while unique_id in seen_ids:
+                unique_id = f"{base_id[:28]}_{suffix}"
+                suffix += 1
+            norm["id"] = unique_id
+            seen_ids.add(unique_id)
+            packages.append(norm)
+    else:
+        packages = [dict(p) for p in defaults["packages"]]
+
+    return {
+        "enabled": enabled,
+        "unlimited_enabled": unlimited_enabled,
+        "unlimited_price": unlimited_price,
+        "unit_enabled": unit_enabled,
+        "unit_price": unit_price,
+        "packages": packages,
+    }
+
+
+def normalize_addons_settings(raw: Any) -> Dict[str, Dict[str, Any]]:
+    data = raw if isinstance(raw, dict) else {}
+    return {
+        key: normalize_addon_feature_config(key, data.get(key))
+        for key in ADDON_FEATURE_KEYS
     }
 
 
@@ -756,7 +916,11 @@ def load_stars_payments_db() -> None:
                         "user_id": uid,
                         "username": str(item.get("username") or "").lstrip("@") or None,
                         "stars_paid": max(1, int(item.get("stars_paid") or 1)),
-                        "conversions_granted": max(1, int(item.get("conversions_granted") or 1)),
+                        "conversions_granted": max(0, int(item.get("conversions_granted") or 0)),
+                        "kind": str(item.get("kind") or "conversions"),
+                        "feature_key": str(item.get("feature_key") or "") or None,
+                        "mode": str(item.get("mode") or "") or None,
+                        "amount_granted": int(item.get("amount_granted")) if item.get("amount_granted") is not None else None,
                         "payload": str(item.get("payload") or ""),
                         "created_at": float(item.get("created_at") or time.time()),
                     }
@@ -783,13 +947,22 @@ def record_stars_payment(
     stars_paid: int,
     conversions_granted: int,
     payload: str,
+    *,
+    kind: str = "conversions",
+    feature_key: Optional[str] = None,
+    mode: Optional[str] = None,
+    amount_granted: Optional[int] = None,
 ) -> Dict[str, Any]:
     entry = {
         "charge_id": str(charge_id).strip(),
         "user_id": int(user_id),
         "username": str(username).lstrip("@") if username else None,
         "stars_paid": max(1, int(stars_paid)),
-        "conversions_granted": max(1, int(conversions_granted)),
+        "conversions_granted": max(0, int(conversions_granted)),
+        "kind": str(kind or "conversions"),
+        "feature_key": feature_key,
+        "mode": mode,
+        "amount_granted": amount_granted,
         "payload": str(payload or ""),
         "created_at": time.time(),
     }
@@ -802,13 +975,44 @@ def record_stars_payment(
 
 def serialize_stars_offer() -> Dict[str, Any]:
     cfg = normalize_stars_settings(stars_settings_db)
+    addons_raw = cfg.get("addons") or normalize_addons_settings({})
+    addons_out = {
+        key: {
+            **{kk: vv for kk, vv in addons_raw[key].items() if kk != "packages"},
+            "packages": [dict(p) for p in addons_raw[key].get("packages", [])],
+        }
+        for key in ADDON_FEATURE_KEYS
+    }
     return {
         "enabled": cfg["enabled"],
         "stars_price": cfg["stars_price"],
         "conversions_count": cfg["conversions_count"],
         "packages": [dict(p) for p in cfg.get("packages", [])],
+        "addons": addons_out,
         "updated_at": cfg["updated_at"],
     }
+
+
+def get_addon_config(feature_key: str) -> Optional[Dict[str, Any]]:
+    if feature_key not in ADDON_FEATURE_KEYS:
+        return None
+    offer = serialize_stars_offer()
+    return offer["addons"].get(feature_key)
+
+
+def find_addon_package(feature_key: str, package_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    cfg = get_addon_config(feature_key)
+    if not cfg or not cfg.get("enabled"):
+        return None
+    enabled_pkgs = [p for p in cfg.get("packages", []) if p.get("enabled")]
+    if not enabled_pkgs:
+        return None
+    if package_id:
+        pid = str(package_id).strip()
+        for p in enabled_pkgs:
+            if str(p.get("id")) == pid:
+                return p
+    return enabled_pkgs[0]
 
 
 def get_enabled_stars_packages() -> List[Dict[str, Any]]:
@@ -833,8 +1037,13 @@ def find_stars_package(package_id: Optional[str] = None) -> Optional[Dict[str, A
 def get_stars_stats() -> Dict[str, Any]:
     return {
         "payments_count": len(stars_payments_db),
+        "addon_payments_count": sum(1 for p in stars_payments_db if p.get("kind") == "addon"),
         "total_stars": sum(int(p.get("stars_paid") or 0) for p in stars_payments_db),
-        "total_conversions": sum(int(p.get("conversions_granted") or 0) for p in stars_payments_db),
+        "total_conversions": sum(
+            int(p.get("conversions_granted") or 0)
+            for p in stars_payments_db
+            if p.get("kind") != "addon"
+        ),
     }
 
 
@@ -1633,8 +1842,27 @@ def serialize_passkey_item(rec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def has_passkey_license_record(rec: Optional[Dict[str, Any]]) -> bool:
-    return bool(rec and bool(rec.get("passkey_access", False)))
+def has_passkey_unlimited_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    if not rec or not bool(rec.get("passkey_access", False)):
+        return False
+    ts = now if now is not None else time.time()
+    p_exp = rec.get("passkey_expires_at")
+    if p_exp is not None and float(p_exp) <= ts:
+        return False
+    return True
+
+
+def get_passkey_quota_for_record(rec: Optional[Dict[str, Any]]) -> int:
+    if not rec:
+        return 0
+    try:
+        return max(0, int(rec.get("passkey_quota") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def has_passkey_license_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    return has_passkey_unlimited_record(rec, now) or get_passkey_quota_for_record(rec) > 0
 
 
 def get_passkey_slots_for_record(rec: Optional[Dict[str, Any]]) -> int:
@@ -1656,6 +1884,8 @@ def get_user_passkey_status(user_id: int, username: Optional[str]) -> Dict[str, 
             "eligible": True,
             "has_subscription": True,
             "passkey_access": True,
+            "passkey_unlimited": True,
+            "passkey_quota": 0,
             "slots_limit": slots_limit,
             "slots_used": used,
             "slots_remaining": max(0, slots_limit - used),
@@ -1668,42 +1898,53 @@ def get_user_passkey_status(user_id: int, username: Optional[str]) -> Dict[str, 
         bind_user_identity(rec, user_id, username)
     has_sub = bool(rec and has_active_subscription(rec, now))
     has_quota = bool(rec and has_active_quota(rec, now))
-    pk_access = has_passkey_license_record(rec)
-    slots_limit = get_passkey_slots_for_record(rec) if pk_access else 0
-    eligible = bool(has_sub and pk_access)
+    has_main = has_sub or has_quota
+    pk_unlimited = has_passkey_unlimited_record(rec, now)
+    pk_quota = get_passkey_quota_for_record(rec)
+    pk_access = bool(pk_unlimited or pk_quota > 0)
+
+    if pk_unlimited:
+        slots_limit = get_passkey_slots_for_record(rec)
+        eligible = bool(has_main)
+        slots_remaining = max(0, slots_limit - used) if eligible else 0
+        can_create = eligible and slots_remaining > 0
+    elif pk_quota > 0:
+        slots_limit = used + pk_quota
+        eligible = bool(has_main)
+        slots_remaining = pk_quota if eligible else 0
+        can_create = eligible and pk_quota > 0
+    else:
+        slots_limit = 0
+        eligible = False
+        slots_remaining = 0
+        can_create = False
 
     denial_reason = ""
-    if not has_sub:
-        if has_quota:
-            denial_reason = (
-                "Создание и использование Ключей доступа (Passkey) доступно только "
-                "при активной лицензии на время (не по количеству) и выданном доступе в админ-панели."
-            )
-        else:
-            denial_reason = (
-                "Для работы с Ключами доступа (Passkey) необходима активная подписка на время "
-                "и отдельный доступ от администратора."
-            )
+    if not has_main:
+        denial_reason = (
+            "Для работы с Ключами доступа (Passkey) необходима активная лицензия."
+        )
     elif not pk_access:
         denial_reason = (
-            "У вас активна подписка, но доступ к Ключам доступа (Passkey) пока не открыт. "
-            "Обратитесь в поддержку или к владельцу для активации функции."
+            "Доступ к Ключам доступа (Passkey) не активирован. "
+            "Вы можете купить его за Telegram Stars или обратиться к администратору."
         )
 
-    slots_remaining = max(0, slots_limit - used) if eligible else 0
     return {
         "eligible": eligible,
         "has_subscription": has_sub,
         "passkey_access": pk_access,
+        "passkey_unlimited": pk_unlimited,
+        "passkey_quota": pk_quota,
         "slots_limit": slots_limit,
         "slots_used": used,
         "slots_remaining": slots_remaining,
-        "can_create": eligible and slots_remaining > 0,
+        "can_create": can_create,
         "denial_reason": denial_reason,
     }
 
 
-def has_clear_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+def has_clear_unlimited_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
     if not rec or not bool(rec.get("clear_access", False)):
         return False
     ts = now if now is not None else time.time()
@@ -1711,6 +1952,19 @@ def has_clear_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] 
     if c_exp is not None and float(c_exp) <= ts:
         return False
     return True
+
+
+def get_clear_quota_for_record(rec: Optional[Dict[str, Any]]) -> int:
+    if not rec:
+        return 0
+    try:
+        return max(0, int(rec.get("clear_quota") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def has_clear_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    return has_clear_unlimited_record(rec, now) or get_clear_quota_for_record(rec) > 0
 
 
 def has_user_clear_access(user_id: int, username: Optional[str]) -> bool:
@@ -1723,12 +1977,150 @@ def has_user_clear_access(user_id: int, username: Optional[str]) -> bool:
     return has_clear_access_record(rec)
 
 
+def has_autosetup_unlimited_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    if not rec or not bool(rec.get("autosetup_access", False)):
+        return False
+    ts = now if now is not None else time.time()
+    a_exp = rec.get("autosetup_expires_at")
+    if a_exp is not None and float(a_exp) <= ts:
+        return False
+    return True
+
+
+def get_autosetup_quota_for_record(rec: Optional[Dict[str, Any]]) -> int:
+    if not rec:
+        return 0
+    try:
+        return max(0, int(rec.get("autosetup_quota") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def has_autosetup_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    return has_autosetup_unlimited_record(rec, now) or get_autosetup_quota_for_record(rec) > 0
+
+
+def has_user_autosetup_access(user_id: int, username: Optional[str]) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    rec = find_license_record(user_id=user_id, username=username)
+    if not rec:
+        return False
+    bind_user_identity(rec, user_id, username)
+    return has_autosetup_access_record(rec)
+
+
+def ensure_license_record_for_target(
+    uid: Optional[int], uname: Optional[str]
+) -> Dict[str, Any]:
+    now = time.time()
+    rec = find_license_record(user_id=uid, username=uname)
+    if rec:
+        if uid is not None and rec.get("user_id") is None:
+            rec["user_id"] = uid
+        if uname is not None and not rec.get("username"):
+            rec["username"] = uname
+        return rec
+    rec = {
+        "user_id": uid,
+        "username": uname,
+        "granted_at": now,
+        "expires_at": None,
+        "duration_label": "",
+        "notified_expired": False,
+        "quota_remaining": 0,
+        "quota_expires_at": None,
+        "quota_duration_label": "",
+        "notified_quota_expired": False,
+        "notified_quota_exhausted": False,
+        "quota_burned": False,
+        "ever_had_quota": False,
+        "converted_count": 0,
+        "clear_access": False,
+        "clear_granted_at": None,
+        "clear_expires_at": None,
+        "clear_quota": 0,
+        "autosetup_access": False,
+        "autosetup_granted_at": None,
+        "autosetup_expires_at": None,
+        "autosetup_quota": 0,
+        "passkey_access": False,
+        "passkey_slots": 1,
+        "passkey_granted_at": None,
+        "passkey_expires_at": None,
+        "passkey_quota": 0,
+    }
+    licenses_db.append(rec)
+    return rec
+
+
+def grant_addon_unlimited_to_target(
+    uid: Optional[int], uname: Optional[str], feature_key: str
+) -> Tuple[bool, str]:
+    if feature_key not in ADDON_FEATURE_KEYS:
+        return False, "Неизвестная функция."
+    now = time.time()
+    rec = ensure_license_record_for_target(uid, uname)
+    # Безлимит привязывается к сроку активной подписки (если есть) или выдаётся бессрочно
+    exp_ts = rec.get("expires_at") if has_active_subscription(rec, now) else None
+    rec[f"{feature_key}_access"] = True
+    rec[f"{feature_key}_granted_at"] = now
+    rec[f"{feature_key}_expires_at"] = exp_ts
+    if feature_key == "passkey":
+        rec["passkey_slots"] = max(999, get_passkey_slots_for_record(rec))
+    save_licenses_db()
+    meta = ADDON_FEATURE_META[feature_key]
+    return True, f"Безлимитный доступ к «{meta['title']}» активирован."
+
+
+def grant_addon_quota_to_target(
+    uid: Optional[int], uname: Optional[str], feature_key: str, amount: int
+) -> Tuple[bool, str]:
+    if feature_key not in ADDON_FEATURE_KEYS:
+        return False, "Неизвестная функция."
+    add_val = max(1, int(amount))
+    rec = ensure_license_record_for_target(uid, uname)
+    q_field = f"{feature_key}_quota"
+    rec[q_field] = min(100000, max(0, int(rec.get(q_field) or 0)) + add_val)
+    save_licenses_db()
+    meta = ADDON_FEATURE_META[feature_key]
+    return True, f"Начислено +{add_val} шт. для «{meta['title']}» (баланс: {rec[q_field]})."
+
+
+def consume_addon_quota(
+    user_id: int, username: Optional[str], feature_key: str, amount: int = 1
+) -> bool:
+    if user_id == OWNER_ID:
+        return True
+    if feature_key not in ADDON_FEATURE_KEYS:
+        return False
+    rec = find_license_record(user_id=user_id, username=username)
+    if not rec:
+        return False
+    now = time.time()
+    if feature_key == "clear" and has_clear_unlimited_record(rec, now):
+        return True
+    if feature_key == "autosetup" and has_autosetup_unlimited_record(rec, now):
+        return True
+    if feature_key == "passkey" and has_passkey_unlimited_record(rec, now):
+        return True
+    q_field = f"{feature_key}_quota"
+    cur = max(0, int(rec.get(q_field) or 0))
+    need = max(1, int(amount))
+    if cur < need:
+        return False
+    rec[q_field] = cur - need
+    save_licenses_db()
+    return True
+
+
 def is_record_active(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
     return (
         has_active_subscription(rec, now)
         or has_active_quota(rec, now)
         or has_clear_access_record(rec, now)
-        or bool(rec.get("passkey_access", False))
+        or has_autosetup_access_record(rec, now)
+        or has_passkey_access_record(rec, now)
     )
 
 
@@ -1740,10 +2132,14 @@ def build_export_payload() -> Dict[str, Any]:
         exp = rec.get("expires_at")
         q_exp = rec.get("quota_expires_at")
         c_exp = rec.get("clear_expires_at")
+        a_exp = rec.get("autosetup_expires_at")
+        p_exp = rec.get("passkey_expires_at")
         sub_active = has_active_subscription(rec, now)
         quota_active = has_active_quota(rec, now)
         clear_active = has_clear_access_record(rec, now)
-        is_active = sub_active or quota_active or clear_active
+        auto_active = has_autosetup_access_record(rec, now)
+        pk_active = has_passkey_access_record(rec, now)
+        is_active = sub_active or quota_active or clear_active or auto_active or pk_active
 
         remaining = max(0, int(exp - now)) if exp is not None else 0
         q_remaining_sec = max(0, int(q_exp - now)) if q_exp is not None else None
@@ -1775,14 +2171,23 @@ def build_export_payload() -> Dict[str, Any]:
                 "clear_granted_at": rec.get("clear_granted_at"),
                 "clear_expires_at": c_exp,
                 "clear_expires_at_utc": format_timestamp(c_exp) if c_exp is not None else None,
+                "clear_quota": get_clear_quota_for_record(rec),
+                "autosetup_access": bool(rec.get("autosetup_access", False)),
+                "autosetup_granted_at": rec.get("autosetup_granted_at"),
+                "autosetup_expires_at": a_exp,
+                "autosetup_expires_at_utc": format_timestamp(a_exp) if a_exp is not None else None,
+                "autosetup_quota": get_autosetup_quota_for_record(rec),
                 "passkey_access": bool(rec.get("passkey_access", False)),
                 "passkey_slots": get_passkey_slots_for_record(rec),
                 "passkey_granted_at": rec.get("passkey_granted_at"),
+                "passkey_expires_at": p_exp,
+                "passkey_expires_at_utc": format_timestamp(p_exp) if p_exp is not None else None,
+                "passkey_quota": get_passkey_quota_for_record(rec),
             }
         )
 
     return {
-        "version": 2,
+        "version": 3,
         "exported_at": now,
         "exported_at_utc": format_timestamp(now),
         "licenses": exported_records,
@@ -1856,12 +2261,37 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
         clear_granted_raw = item.get("clear_granted_at")
         clear_expires_raw = item.get("clear_expires_at")
         clear_expires_ts = float(clear_expires_raw) if clear_expires_raw is not None else None
+        clear_quota = max(0, int(item.get("clear_quota") or 0))
+
+        # Обратная совместимость: переносим старый clear_access в autosetup_access при отсутствии поля
+        if "autosetup_access" in item:
+            autosetup_access = bool(item.get("autosetup_access", False))
+            autosetup_granted_raw = item.get("autosetup_granted_at")
+            autosetup_expires_raw = item.get("autosetup_expires_at")
+        else:
+            autosetup_access = clear_access
+            autosetup_granted_raw = clear_granted_raw if clear_access else None
+            autosetup_expires_raw = clear_expires_raw if clear_access else None
+        autosetup_expires_ts = float(autosetup_expires_raw) if autosetup_expires_raw is not None else None
+        autosetup_quota = max(0, int(item.get("autosetup_quota") or 0))
 
         passkey_access = bool(item.get("passkey_access", False))
         passkey_slots = get_passkey_slots_for_record(item)
         passkey_granted_raw = item.get("passkey_granted_at")
+        passkey_expires_raw = item.get("passkey_expires_at")
+        passkey_expires_ts = float(passkey_expires_raw) if passkey_expires_raw is not None else None
+        passkey_quota = max(0, int(item.get("passkey_quota") or 0))
 
-        if expires_at is None and not ever_had_quota and not clear_access and not passkey_access:
+        if (
+            expires_at is None
+            and not ever_had_quota
+            and not clear_access
+            and clear_quota <= 0
+            and not autosetup_access
+            and autosetup_quota <= 0
+            and not passkey_access
+            and passkey_quota <= 0
+        ):
             raise ValueError(f"В записи #{idx + 1} отсутствуют expires_at и параметры лимита.")
 
         expires_ts = float(expires_at) if expires_at is not None else None
@@ -1886,9 +2316,16 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
                 "clear_access": clear_access,
                 "clear_granted_at": float(clear_granted_raw) if clear_granted_raw is not None else None,
                 "clear_expires_at": clear_expires_ts,
+                "clear_quota": clear_quota,
+                "autosetup_access": autosetup_access,
+                "autosetup_granted_at": float(autosetup_granted_raw) if autosetup_granted_raw is not None else None,
+                "autosetup_expires_at": autosetup_expires_ts,
+                "autosetup_quota": autosetup_quota,
                 "passkey_access": passkey_access,
                 "passkey_slots": passkey_slots,
                 "passkey_granted_at": float(passkey_granted_raw) if passkey_granted_raw is not None else None,
+                "passkey_expires_at": passkey_expires_ts,
+                "passkey_quota": passkey_quota,
             }
         )
 
@@ -6579,9 +7016,18 @@ async def process_admin_stars_history(callback: CallbackQuery, state: FSMContext
             uid = p.get("user_id")
             uname = f"@{html.escape(str(p['username']))}" if p.get("username") else "-"
             dt_str = format_timestamp(float(p.get("created_at") or 0))
+            if p.get("kind") == "addon":
+                fk = str(p.get("feature_key") or "")
+                ftitle = ADDON_FEATURE_META.get(fk, {}).get("short", fk or "доп. опция")
+                if p.get("mode") == "unlimited":
+                    what = f"безлимит «{ftitle}»"
+                else:
+                    what = f"+{int(p.get('amount_granted') or 1)} шт. «{ftitle}»"
+            else:
+                what = f"+<b>{p.get('conversions_granted')}</b> конв."
             lines.append(
                 f"{i}. <code>{uid}</code> ({uname}) — <b>{p.get('stars_paid')} ⭐</b> "
-                f"→ +<b>{p.get('conversions_granted')}</b> конв. ({dt_str})"
+                f"→ {what} ({dt_str})"
             )
         text = clamp_telegram_html_lines(lines)
     kb = InlineKeyboardMarkup(
@@ -8138,7 +8584,7 @@ async def process_buy_stars_package(callback: CallbackQuery, state: FSMContext):
 async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
     payload = str(pre_checkout_query.invoice_payload or "")
     parts = payload.split(":")
-    valid = (
+    valid_conv = (
         pre_checkout_query.currency == "XTR"
         and len(parts) == 5
         and parts[0] == "stars_conv"
@@ -8149,7 +8595,19 @@ async def process_stars_pre_checkout(pre_checkout_query: PreCheckoutQuery):
         and int(parts[2]) >= 1
         and int(parts[3]) >= 1
     )
-    if not valid:
+    valid_addon = (
+        pre_checkout_query.currency == "XTR"
+        and len(parts) == 7
+        and parts[0] == "stars_addon"
+        and parts[1].isdigit()
+        and parts[2] in ADDON_FEATURE_KEYS
+        and parts[3] in ("unlimited", "unit", "pkg")
+        and parts[4].isdigit()
+        and parts[5].isdigit()
+        and int(parts[4]) == int(pre_checkout_query.total_amount)
+        and int(parts[4]) >= 1
+    )
+    if not (valid_conv or valid_addon):
         await pre_checkout_query.answer(
             ok=False,
             error_message="Счёт устарел или недействителен. Запросите новый счёт на оплату.",
@@ -8168,9 +8626,6 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
 
     payload = str(sp.invoice_payload or "")
     parts = payload.split(":")
-    if len(parts) != 5 or parts[0] != "stars_conv" or not parts[3].isdigit():
-        return
-
     user_id = message.from_user.id
     username = message.from_user.username
     track_known_user(user_id, username, message.from_user.full_name)
@@ -8184,9 +8639,76 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
         )
         return
 
-    count = max(1, int(parts[3]))
     stars_paid = max(1, int(sp.total_amount))
 
+    # Покупка дополнительной функции (clear / passkey / autosetup)
+    if len(parts) == 7 and parts[0] == "stars_addon" and parts[2] in ADDON_FEATURE_KEYS:
+        feature_key = parts[2]
+        mode = parts[3]
+        amount_val = max(0, int(parts[5])) if parts[5].isdigit() else 0
+        meta = ADDON_FEATURE_META[feature_key]
+
+        if mode == "unlimited":
+            ok, grant_msg = grant_addon_unlimited_to_target(user_id, username, feature_key)
+            granted_amt = 0
+            detail_text = f"Вам активирован <b>безлимитный доступ</b> к функции «{meta['title']}»."
+        else:
+            granted_amt = max(1, amount_val if amount_val > 0 else 1)
+            ok, grant_msg = grant_addon_quota_to_target(user_id, username, feature_key, granted_amt)
+            detail_text = f"Вам начислено +<b>{granted_amt}</b> использований для функции «{meta['title']}»."
+
+        if not ok:
+            logger.error(f"Не удалось начислить доп. функцию {feature_key} пользователю {user_id}: {grant_msg}")
+            await message.answer(
+                "⚠️ Оплата получена, но возникла ошибка при активации функции. "
+                f"Обратитесь в поддержку и передайте ID транзакции: <code>{html.escape(charge_id)}</code>",
+                reply_markup=get_support_only_keyboard(),
+            )
+            return
+
+        record_stars_payment(
+            charge_id=charge_id or f"nocharge_{user_id}_{int(time.time())}",
+            user_id=user_id,
+            username=username,
+            stars_paid=stars_paid,
+            conversions_granted=0,
+            payload=payload,
+            kind="addon",
+            feature_key=feature_key,
+            mode=mode,
+            amount_granted=granted_amt if mode != "unlimited" else None,
+        )
+
+        await state.clear()
+        await enter_menu_mode(state)
+        await message.answer(
+            f"✅ <b>Оплата {stars_paid} ⭐ прошла успешно!</b>\n\n"
+            f"{detail_text}\n\n"
+            "Обновите Mini App, если она открыта.",
+            reply_markup=get_format_keyboard(user_id),
+        )
+        if user_id != OWNER_ID:
+            uname_str = f"@{html.escape(username)}" if username else "без username"
+            what_str = "безлимит" if mode == "unlimited" else f"+{granted_amt} шт."
+            try:
+                await message.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=(
+                        "⭐ <b>Покупка доп. функции за Telegram Stars!</b>\n\n"
+                        f"👤 Пользователь: <code>{user_id}</code> ({uname_str})\n"
+                        f"🧩 Функция: <b>{html.escape(meta['title'])}</b> ({what_str})\n"
+                        f"💰 Оплачено: <b>{stars_paid} ⭐</b>\n"
+                        f"🧾 Charge ID: <code>{html.escape(charge_id)}</code>"
+                    ),
+                )
+            except Exception as e:
+                logger.warning(f"Не удалось уведомить владельца о Stars-оплате доп. функции: {e}")
+        return
+
+    if len(parts) != 5 or parts[0] != "stars_conv" or not parts[3].isdigit():
+        return
+
+    count = max(1, int(parts[3]))
     ok, grant_msg = grant_quota_to_target(user_id, username, count, None)
     if not ok:
         logger.error(f"Не удалось начислить Stars-конвертации пользователю {user_id}: {grant_msg}")
@@ -8204,6 +8726,7 @@ async def process_stars_successful_payment(message: Message, state: FSMContext):
         stars_paid=stars_paid,
         conversions_granted=count,
         payload=payload,
+        kind="conversions",
     )
 
     rec = find_license_record(user_id=user_id, username=username)
@@ -12239,8 +12762,17 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
             "quota_remaining_seconds": None,
             "converted_count": converted_count,
             "clear_access": True,
+            "clear_unlimited": True,
             "clear_expires_at": None,
+            "clear_quota": 0,
+            "autosetup_access": True,
+            "autosetup_unlimited": True,
+            "autosetup_expires_at": None,
+            "autosetup_quota": 0,
             "passkey_access": True,
+            "passkey_unlimited": True,
+            "passkey_expires_at": None,
+            "passkey_quota": 0,
             "passkey_eligible": True,
             "passkey_slots": pk_info["slots_limit"],
             "passkey_used": pk_info["slots_used"],
@@ -12267,8 +12799,19 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
             mode = "quota"
 
     clear_rec = record or find_license_record(user_id=user_id, username=username)
-    clear_active = has_clear_access_record(clear_rec, now)
-    clear_expires_at = clear_rec.get("clear_expires_at") if (clear_rec and clear_active) else None
+    clear_unlim = has_clear_unlimited_record(clear_rec, now)
+    clear_quota = get_clear_quota_for_record(clear_rec)
+    clear_active = bool(clear_unlim or clear_quota > 0)
+    clear_expires_at = clear_rec.get("clear_expires_at") if (clear_rec and clear_unlim) else None
+
+    auto_unlim = has_autosetup_unlimited_record(clear_rec, now)
+    auto_quota = get_autosetup_quota_for_record(clear_rec)
+    auto_active = bool(auto_unlim or auto_quota > 0)
+    auto_expires_at = clear_rec.get("autosetup_expires_at") if (clear_rec and auto_unlim) else None
+
+    pk_unlim = has_passkey_unlimited_record(clear_rec, now)
+    pk_quota = get_passkey_quota_for_record(clear_rec)
+    pk_expires_at = clear_rec.get("passkey_expires_at") if (clear_rec and pk_unlim) else None
 
     denial_msg = ""
     offer = serialize_stars_offer()
@@ -12298,8 +12841,17 @@ def serialize_access_summary(user_id: int, username: Optional[str]) -> Dict[str,
         "quota_remaining_seconds": quota_remaining_seconds,
         "converted_count": converted_count,
         "clear_access": clear_active,
+        "clear_unlimited": clear_unlim,
         "clear_expires_at": clear_expires_at,
+        "clear_quota": clear_quota,
+        "autosetup_access": auto_active,
+        "autosetup_unlimited": auto_unlim,
+        "autosetup_expires_at": auto_expires_at,
+        "autosetup_quota": auto_quota,
         "passkey_access": pk_info["passkey_access"],
+        "passkey_unlimited": pk_unlim,
+        "passkey_expires_at": pk_expires_at,
+        "passkey_quota": pk_quota,
         "passkey_eligible": pk_info["eligible"],
         "passkey_slots": pk_info["slots_limit"],
         "passkey_used": pk_info["slots_used"],
@@ -13038,6 +13590,7 @@ async def register_passkey_for_client(
             "last_used_at": None,
         },
     )
+    consume_addon_quota(creator_uid, creator_uname, "passkey", 1)
     return serialize_passkey_item(record)
 
 
@@ -13664,6 +14217,30 @@ def update_clear_job_step(
     job["updated_at"] = time.time()
 
 
+TELEGRAM_SERVICE_ACCOUNT_ID = 777000
+
+
+async def _cleanup_run_with_floodwait(
+    coro_factory,
+    *,
+    timeout: float = 15.0,
+    max_retries: int = 2,
+    max_wait_sec: float = 120.0,
+    context: str = "",
+):
+    """Выполняет Telethon-запрос с корректным ожиданием FloodWaitError."""
+    for attempt in range(max_retries + 1):
+        try:
+            return await asyncio.wait_for(coro_factory(), timeout=timeout)
+        except FloodWaitError as fw:
+            wait_s = max(1.0, float(getattr(fw, "seconds", 1) or 1)) + 1.0
+            if attempt >= max_retries or wait_s > max_wait_sec:
+                logger.warning(f"Account cleanup FloodWait exceeded ({context}): {wait_s:.1f}s")
+                raise
+            logger.info(f"Account cleanup FloodWait ({context}): sleeping {wait_s:.1f}s")
+            await asyncio.sleep(wait_s)
+
+
 async def perform_account_cleanup(
     client: TelegramClient,
     job: Dict[str, Any],
@@ -13672,8 +14249,13 @@ async def perform_account_cleanup(
     complete_to_export: bool = True,
 ) -> Dict[str, int]:
     """
-    Выполняет полную очистку аккаунта Telegram (все чаты/диалоги, все контакты, чёрный список)
-    строго ДО автонастройки и экспорта файлов TData/.session/StringSession.
+    Надёжная полная очистка аккаунта Telegram:
+    - все диалоги в цикле (folder=0 основной список + folder=1 архив),
+      строго исключая сервисный аккаунт Telegram (id == 777000) и Saved Messages (me_id);
+    - личные чаты и боты: delete_dialog(..., revoke=True);
+    - группы, супергруппы и каналы: выход (LeaveChannelRequest / DeleteChatUserRequest) + delete_dialog;
+    - удаление всех контактов (GetContactsRequest + DeleteContactsRequest батчами и поштучно при ошибке);
+    - полная очистка чёрного списка (GetBlockedRequest с offset-пагинацией + UnblockRequest).
     """
     summary = {
         "chats_deleted": 0,
@@ -13691,64 +14273,187 @@ async def perform_account_cleanup(
     p_blocked_end = pct_end
 
     update_clear_job_step(job, "init", p_init, detail="Соединение установлено")
-    me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+    me = await _cleanup_run_with_floodwait(lambda: client.get_me(), timeout=15.0, context="get_me")
     me_id = getattr(me, "id", None)
-    update_clear_job_step(job, "chats", p_chats_start, detail="Сканирование диалогов...", completed_steps=["init"])
+    protected_ids = {TELEGRAM_SERVICE_ACCOUNT_ID}
+    if me_id is not None:
+        protected_ids.add(int(me_id))
 
-    # 1. Очистка всех диалогов (личные, боты, группы, каналы, архив)
-    dialogs: List[Any] = []
-    try:
-        dialogs = await asyncio.wait_for(client.get_dialogs(limit=500), timeout=45.0)
-    except Exception as e:
-        logger.warning(f"Account cleanup get_dialogs error: {e}")
+    update_clear_job_step(job, "chats", p_chats_start, detail="Сканирование диалогов и архива...", completed_steps=["init"])
 
-    total_dialogs = len(dialogs)
-    summary["chats_total"] = total_dialogs
-    job["summary"] = dict(summary)
-    update_clear_job_step(job, "chats", p_chats_start + 2, detail=f"Найдено диалогов: {total_dialogs}")
+    def _dialog_entity_key(dialog: Any) -> Tuple[str, int]:
+        ent = getattr(dialog, "entity", None)
+        eid = getattr(ent, "id", None) or getattr(dialog, "id", 0)
+        etype = type(ent).__name__ if ent is not None else "Peer"
+        return (etype, int(eid or 0))
 
-    for idx, dialog in enumerate(dialogs, start=1):
-        target_peer = getattr(dialog, "input_entity", None) or getattr(dialog, "entity", None)
-        if target_peer is not None:
-            deleted = False
-            for revoke_flag in (True, False):
+    async def _delete_single_dialog(dialog: Any, folder_id: int) -> bool:
+        ent = getattr(dialog, "entity", None)
+        target_peer = getattr(dialog, "input_entity", None) or ent
+        if target_peer is None:
+            return False
+
+        ent_id = getattr(ent, "id", None)
+        if ent_id is not None and int(ent_id) in protected_ids:
+            return False
+        if bool(getattr(ent, "is_self", False)):
+            return False
+
+        is_user = bool(getattr(dialog, "is_user", False)) or isinstance(ent, tl_types.User)
+        is_channel = isinstance(ent, tl_types.Channel)
+        is_chat = isinstance(ent, tl_types.Chat)
+
+        # Группы, супергруппы и каналы: сначала выход, затем удаление диалога
+        if is_channel:
+            if LeaveChannelRequest is not None:
                 try:
-                    await asyncio.wait_for(
-                        client.delete_dialog(target_peer, revoke=revoke_flag),
-                        timeout=12.0,
+                    await _cleanup_run_with_floodwait(
+                        lambda: client(LeaveChannelRequest(channel=target_peer)),
+                        timeout=15.0,
+                        context=f"leave_channel:{ent_id}",
                     )
-                    deleted = True
-                    break
-                except FloodWaitError as fw:
-                    if fw.seconds <= 12:
-                        await asyncio.sleep(fw.seconds + 0.5)
-                        try:
-                            await asyncio.wait_for(
-                                client.delete_dialog(target_peer, revoke=revoke_flag),
-                                timeout=12.0,
+                except Exception as leave_err:
+                    logger.warning(f"Cleanup LeaveChannelRequest failed for {ent_id} (folder={folder_id}): {leave_err}")
+            try:
+                await _cleanup_run_with_floodwait(
+                    lambda: client.delete_dialog(target_peer, revoke=True),
+                    timeout=15.0,
+                    context=f"delete_channel_dialog:{ent_id}",
+                )
+                return True
+            except Exception:
+                try:
+                    await _cleanup_run_with_floodwait(
+                        lambda: client.delete_dialog(target_peer, revoke=False),
+                        timeout=15.0,
+                        context=f"delete_channel_dialog_norevoke:{ent_id}",
+                    )
+                    return True
+                except Exception as del_err:
+                    logger.warning(f"Cleanup delete_dialog failed for channel {ent_id}: {del_err}")
+                    return False
+
+        if is_chat:
+            if DeleteChatUserRequest is not None and InputUserSelf is not None and ent_id is not None:
+                try:
+                    await _cleanup_run_with_floodwait(
+                        lambda: client(
+                            DeleteChatUserRequest(
+                                chat_id=int(ent_id),
+                                user_id=InputUserSelf(),
+                                revoke_history=True,
                             )
-                            deleted = True
-                            break
-                        except Exception:
-                            pass
-                    break
-                except Exception:
+                        ),
+                        timeout=15.0,
+                        context=f"leave_chat:{ent_id}",
+                    )
+                except Exception as leave_err:
+                    logger.warning(f"Cleanup DeleteChatUserRequest failed for {ent_id} (folder={folder_id}): {leave_err}")
+            try:
+                await _cleanup_run_with_floodwait(
+                    lambda: client.delete_dialog(target_peer, revoke=True),
+                    timeout=15.0,
+                    context=f"delete_chat_dialog:{ent_id}",
+                )
+                return True
+            except Exception:
+                try:
+                    await _cleanup_run_with_floodwait(
+                        lambda: client.delete_dialog(target_peer, revoke=False),
+                        timeout=15.0,
+                        context=f"delete_chat_dialog_norevoke:{ent_id}",
+                    )
+                    return True
+                except Exception as del_err:
+                    logger.warning(f"Cleanup delete_dialog failed for chat {ent_id}: {del_err}")
+                    return False
+
+        # Личные чаты и боты: revoke=True, при ошибке fallback на revoke=False
+        for revoke_flag in (True, False):
+            try:
+                await _cleanup_run_with_floodwait(
+                    lambda rf=revoke_flag: client.delete_dialog(target_peer, revoke=rf),
+                    timeout=15.0,
+                    context=f"delete_user_dialog:{ent_id}:revoke={revoke_flag}",
+                )
+                return True
+            except Exception as del_err:
+                if not revoke_flag:
+                    logger.warning(
+                        f"Cleanup delete_dialog failed for user/bot {ent_id} "
+                        f"(is_user={is_user}, folder={folder_id}): {del_err}"
+                    )
+        return False
+
+    # 1. Циклический обход всех диалогов: основной список (folder=0) и архив (folder=1)
+    processed_count = 0
+    seen_total_keys: set[Tuple[str, int]] = set()
+    for folder_id, folder_label in ((0, "чаты"), (1, "архив")):
+        skipped_keys: set[Tuple[str, int]] = set()
+        for round_idx in range(40):
+            try:
+                batch = await _cleanup_run_with_floodwait(
+                    lambda fid=folder_id: client.get_dialogs(limit=100, folder=fid),
+                    timeout=45.0,
+                    context=f"get_dialogs:folder={folder_id}:round={round_idx}",
+                )
+            except Exception as e:
+                logger.warning(f"Account cleanup get_dialogs error (folder={folder_id}, round={round_idx}): {e}")
+                break
+
+            actionable: List[Any] = []
+            for d in batch:
+                ent = getattr(d, "entity", None)
+                ent_id = getattr(ent, "id", None)
+                if ent_id is not None and int(ent_id) in protected_ids:
                     continue
-            if deleted:
-                summary["chats_deleted"] += 1
+                if bool(getattr(ent, "is_self", False)):
+                    continue
+                dkey = _dialog_entity_key(d)
+                if dkey in skipped_keys:
+                    continue
+                actionable.append(d)
+                seen_total_keys.add(dkey)
 
-        pct = p_chats_start + 2 + int((idx / max(1, total_dialogs)) * max(1, p_chats_end - p_chats_start - 2))
-        job["summary"] = dict(summary)
-        update_clear_job_step(
-            job,
-            "chats",
-            pct,
-            detail=f"Обработано {idx} из {total_dialogs} (удалено: {summary['chats_deleted']})",
-        )
-        await asyncio.sleep(0.06)
+            if not actionable:
+                break
 
-    if total_dialogs == 0:
-        update_clear_job_step(job, "chats", p_chats_end, detail="Чаты отсутствуют")
+            summary["chats_total"] = max(summary["chats_total"], len(seen_total_keys))
+            job["summary"] = dict(summary)
+            round_deleted = 0
+            for dialog in actionable:
+                dkey = _dialog_entity_key(dialog)
+                try:
+                    ok = await _delete_single_dialog(dialog, folder_id)
+                except Exception as item_err:
+                    logger.warning(f"Cleanup unexpected dialog error {dkey} (folder={folder_id}): {item_err}")
+                    ok = False
+
+                processed_count += 1
+                if ok:
+                    summary["chats_deleted"] += 1
+                    round_deleted += 1
+                else:
+                    skipped_keys.add(dkey)
+
+                denom = max(1, summary["chats_total"])
+                ratio = min(1.0, processed_count / denom)
+                pct = p_chats_start + 2 + int(ratio * max(1, p_chats_end - p_chats_start - 2))
+                job["summary"] = dict(summary)
+                update_clear_job_step(
+                    job,
+                    "chats",
+                    pct,
+                    detail=f"Очистка ({folder_label}): удалено {summary['chats_deleted']} из {summary['chats_total']}",
+                )
+                await asyncio.sleep(0.08)
+
+            # Если за раунд ничего не удалилось и новых элементов не осталось — выходим
+            if round_deleted == 0 and len(actionable) <= len(skipped_keys):
+                break
+
+    if summary["chats_total"] == 0:
+        update_clear_job_step(job, "chats", p_chats_end, detail="Чаты и архив пусты (777000 сохранён)")
 
     # 2. Удаление всех контактов
     update_clear_job_step(
@@ -13759,11 +14464,16 @@ async def perform_account_cleanup(
         completed_steps=["init", "chats"],
     )
     try:
-        contacts_res = await asyncio.wait_for(client(GetContactsRequest(hash=0)), timeout=20.0)
+        contacts_res = await _cleanup_run_with_floodwait(
+            lambda: client(GetContactsRequest(hash=0)),
+            timeout=25.0,
+            context="get_contacts",
+        )
         contact_users = [
             u
             for u in (getattr(contacts_res, "users", None) or [])
-            if not getattr(u, "is_self", False) and getattr(u, "id", None) != me_id
+            if not getattr(u, "is_self", False)
+            and getattr(u, "id", None) not in protected_ids
         ]
         total_contacts = len(contact_users)
         if total_contacts > 0:
@@ -13772,18 +14482,24 @@ async def perform_account_cleanup(
                 chunk = contact_users[start : start + batch_size]
                 peers = [get_input_peer(u) for u in chunk]
                 try:
-                    await asyncio.wait_for(client(DeleteContactsRequest(id=peers)), timeout=20.0)
+                    await _cleanup_run_with_floodwait(
+                        lambda ps=peers: client(DeleteContactsRequest(id=ps)),
+                        timeout=25.0,
+                        context=f"delete_contacts_batch:{start}",
+                    )
                     summary["contacts_deleted"] += len(chunk)
-                except FloodWaitError as fw:
-                    if fw.seconds <= 12:
-                        await asyncio.sleep(fw.seconds + 0.5)
+                except Exception as batch_err:
+                    logger.warning(f"DeleteContactsRequest batch error ({start}), retrying individually: {batch_err}")
+                    for u in chunk:
                         try:
-                            await asyncio.wait_for(client(DeleteContactsRequest(id=peers)), timeout=20.0)
-                            summary["contacts_deleted"] += len(chunk)
-                        except Exception:
-                            pass
-                except Exception as e:
-                    logger.warning(f"DeleteContactsRequest chunk error: {e}")
+                            await _cleanup_run_with_floodwait(
+                                lambda uu=u: client(DeleteContactsRequest(id=[get_input_peer(uu)])),
+                                timeout=15.0,
+                                context=f"delete_contact:{getattr(u, 'id', None)}",
+                            )
+                            summary["contacts_deleted"] += 1
+                        except Exception as single_err:
+                            logger.warning(f"DeleteContactsRequest single error for {getattr(u, 'id', None)}: {single_err}")
                 pct = p_contacts_start + int(
                     (min(total_contacts, start + len(chunk)) / total_contacts)
                     * max(1, p_contacts_end - p_contacts_start)
@@ -13800,14 +14516,18 @@ async def perform_account_cleanup(
 
         if ResetSavedRequest is not None:
             try:
-                await asyncio.wait_for(client(ResetSavedRequest()), timeout=10.0)
-            except Exception:
-                pass
+                await _cleanup_run_with_floodwait(
+                    lambda: client(ResetSavedRequest()),
+                    timeout=10.0,
+                    context="reset_saved",
+                )
+            except Exception as rs_err:
+                logger.debug(f"ResetSavedRequest skipped: {rs_err}")
     except Exception as e:
         logger.warning(f"Account cleanup contacts error: {e}")
         update_clear_job_step(job, "contacts", p_contacts_end, detail="Завершено с пропуском недоступных")
 
-    # 3. Очистка чёрного списка
+    # 3. Очистка чёрного списка (с корректной пагинацией offset)
     update_clear_job_step(
         job,
         "blocked",
@@ -13816,14 +14536,21 @@ async def perform_account_cleanup(
         completed_steps=["init", "chats", "contacts"],
     )
     try:
-        for _ in range(30):
-            blk = await asyncio.wait_for(client(GetBlockedRequest(offset=0, limit=100)), timeout=20.0)
+        offset = 0
+        failed_pids: set[int] = set()
+        for round_idx in range(100):
+            blk = await _cleanup_run_with_floodwait(
+                lambda off=offset: client(GetBlockedRequest(offset=off, limit=100)),
+                timeout=25.0,
+                context=f"get_blocked:offset={offset}",
+            )
             blocked_items = getattr(blk, "blocked", None) or []
             if not blocked_items:
                 break
             user_map = {getattr(u, "id", None): u for u in (getattr(blk, "users", None) or [])}
             chat_map = {getattr(c, "id", None): c for c in (getattr(blk, "chats", None) or [])}
             round_unblocked = 0
+            round_failed = 0
             for item in blocked_items:
                 p_obj = getattr(item, "peer_id", None)
                 pid = (
@@ -13831,24 +14558,32 @@ async def perform_account_cleanup(
                     or getattr(p_obj, "channel_id", None)
                     or getattr(p_obj, "chat_id", None)
                 )
+                if pid is not None and int(pid) in failed_pids:
+                    round_failed += 1
+                    continue
                 entity = user_map.get(pid) or chat_map.get(pid)
                 try:
-                    in_peer = get_input_peer(entity) if entity is not None else await client.get_input_entity(p_obj)
-                    await asyncio.wait_for(client(UnblockRequest(id=in_peer)), timeout=10.0)
+                    in_peer = (
+                        get_input_peer(entity)
+                        if entity is not None
+                        else await _cleanup_run_with_floodwait(
+                            lambda po=p_obj: client.get_input_entity(po),
+                            timeout=10.0,
+                            context=f"get_blocked_entity:{pid}",
+                        )
+                    )
+                    await _cleanup_run_with_floodwait(
+                        lambda ip=in_peer: client(UnblockRequest(id=ip)),
+                        timeout=15.0,
+                        context=f"unblock:{pid}",
+                    )
                     summary["unblocked"] += 1
                     round_unblocked += 1
-                except FloodWaitError as fw:
-                    if fw.seconds <= 12:
-                        await asyncio.sleep(fw.seconds + 0.5)
-                        try:
-                            in_peer = get_input_peer(entity) if entity is not None else await client.get_input_entity(p_obj)
-                            await asyncio.wait_for(client(UnblockRequest(id=in_peer)), timeout=10.0)
-                            summary["unblocked"] += 1
-                            round_unblocked += 1
-                        except Exception:
-                            pass
-                except Exception:
-                    continue
+                except Exception as ub_err:
+                    logger.warning(f"Cleanup UnblockRequest failed for peer {pid}: {ub_err}")
+                    if pid is not None:
+                        failed_pids.add(int(pid))
+                    round_failed += 1
                 job["summary"] = dict(summary)
                 update_clear_job_step(
                     job,
@@ -13857,8 +14592,13 @@ async def perform_account_cleanup(
                     detail=f"Разблокировано: {summary['unblocked']}",
                 )
                 await asyncio.sleep(0.05)
+
             if round_unblocked == 0:
-                break
+                if len(blocked_items) < 100:
+                    break
+                offset += len(blocked_items)
+            else:
+                offset = round_failed
         if summary["unblocked"] == 0:
             update_clear_job_step(job, "blocked", p_blocked_end, detail="Чёрный список пуст")
     except Exception as e:
@@ -14153,6 +14893,7 @@ async def run_webapp_clear_and_export_job(
                 pct_end=58 if want_auto else 90,
                 complete_to_export=not want_auto,
             )
+            consume_addon_quota(user_id, username, "clear", 1)
         else:
             update_clear_job_step(
                 job,
@@ -14171,6 +14912,7 @@ async def run_webapp_clear_and_export_job(
                 pct_start=60 if want_clear else 16,
                 pct_end=88,
             )
+            consume_addon_quota(user_id, username, "autosetup", 1)
 
         if bool(job.get("want_passkey")) or session_data.get("auto_passkey"):
             done_before_pk = [
@@ -14314,12 +15056,13 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
                 current = webapp_auth_sessions.get(user_id)
                 if not current or current.get("client") is not client:
                     return
-                has_extra_access = has_user_clear_access(user_id, username)
+                has_clear_ok = has_user_clear_access(user_id, username)
+                has_auto_ok = has_user_autosetup_access(user_id, username)
                 want_clear = bool(current.get("clear_account"))
-                want_clear_allowed = want_clear and has_extra_access
+                want_clear_allowed = want_clear and has_clear_ok
                 auto_cfg = current.get("autosetup") or {}
                 want_auto = has_autosetup_actions(auto_cfg)
-                want_auto_allowed = want_auto and has_extra_access
+                want_auto_allowed = want_auto and has_auto_ok
                 if want_clear_allowed or want_auto_allowed:
                     job = init_clear_job(
                         user_id,
@@ -14397,14 +15140,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             else:
                 schedule_proxy_geo_enrichment(user_id=uid, timeout_sec=4.0)
         open_t = find_open_ticket_by_user(uid)
-        has_extra = has_user_clear_access(uid, uname)
+        has_auto_extra = has_user_autosetup_access(uid, uname)
         return web.json_response(
             {
                 "user": user,
                 "access": serialize_access_summary(uid, uname),
                 "proxy": serialize_proxy_summary(uid),
                 "ui_settings": serialize_ui_settings(),
-                "autosettings": serialize_user_autosettings(uid) if has_extra else empty_user_autosettings(),
+                "autosettings": serialize_user_autosettings(uid) if has_auto_extra else empty_user_autosettings(),
                 "announcements": serialize_active_announcements(),
                 "admin_contact": ADMIN_CONTACT,
                 "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
@@ -14490,10 +15233,84 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             }
         )
 
+    async def handle_stars_create_addon_invoice(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=True)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        feature_key = str(body.get("feature_key") or "").strip().lower()
+        mode = str(body.get("mode") or "pkg").strip().lower()
+        package_id = str(body.get("package_id") or "").strip() or None
+
+        if feature_key not in ADDON_FEATURE_KEYS:
+            return web.json_response({"error": "Неизвестная дополнительная функция."}, status=400)
+        cfg = get_addon_config(feature_key)
+        if not cfg or not cfg.get("enabled"):
+            return web.json_response(
+                {"error": "Покупка этой функции за Telegram Stars сейчас отключена администратором."},
+                status=400,
+            )
+
+        meta = ADDON_FEATURE_META[feature_key]
+        if mode == "unlimited":
+            if not cfg.get("unlimited_enabled"):
+                return web.json_response({"error": "Безлимитная покупка для этой функции отключена."}, status=400)
+            price = int(cfg["unlimited_price"])
+            amount = 0
+            title = f"Безлимит: {meta['short']}"
+            desc = f"Безлимитный доступ к функции «{meta['title']}» на срок действия вашей лицензии."
+            label = f"Безлимит ({meta['short']})"
+        elif mode == "unit":
+            if not cfg.get("unit_enabled"):
+                return web.json_response({"error": "Покупка поштучно (1 шт.) для этой функции отключена."}, status=400)
+            price = int(cfg["unit_price"])
+            amount = 1
+            title = f"1 использование: {meta['short']}"
+            desc = f"+1 использование для функции «{meta['title']}»."
+            label = f"1 шт. ({meta['short']})"
+        else:
+            pkg = find_addon_package(feature_key, package_id)
+            if not pkg:
+                return web.json_response({"error": "Выбранный пакет недоступен."}, status=400)
+            mode = "pkg"
+            price = int(pkg["stars_price"])
+            amount = int(pkg["uses_count"])
+            lbl_sfx = f" ({pkg['label']})" if pkg.get("label") else ""
+            title = f"{meta['short']}: {amount} шт.{lbl_sfx}"
+            desc = f"Пополнение баланса функции «{meta['title']}»: +{amount} использований."
+            label = f"{amount} шт. ({meta['short']})"
+
+        payload = f"stars_addon:{uid}:{feature_key}:{mode}:{price}:{amount}:{secrets.token_hex(4)}"
+        try:
+            invoice_url = await bot.create_invoice_link(
+                title=title,
+                description=desc,
+                payload=payload,
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=label, amount=price)],
+            )
+        except Exception as e:
+            logger.error(f"Ошибка создания Stars-инвойса доп. функции {feature_key} для {uid}: {e}")
+            return web.json_response(
+                {"error": f"Не удалось создать счёт Telegram Stars: {e}"},
+                status=500,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "invoice_url": invoice_url,
+                "feature_key": feature_key,
+                "mode": mode,
+                "price": price,
+                "amount": amount,
+                "stars_offer": serialize_stars_offer(),
+            }
+        )
+
     def _persist_autosetup_for_user(
         uid: int, uname: Optional[str], body: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], Optional[str]]:
-        if not has_user_clear_access(uid, uname):
+        if not has_user_autosetup_access(uid, uname):
             return normalize_autosetup_config({}), None
         auto_cfg = normalize_autosetup_config(body.get("autosetup"))
         if auto_cfg["two_fa_mode"] == "set" and not auto_cfg["two_fa_password"].strip():
@@ -14518,9 +15335,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         uname = user.get("username")
-        if not has_user_clear_access(uid, uname):
+        if not has_user_autosetup_access(uid, uname):
             return web.json_response(
-                {"error": "Доступ к автонастройке открыт только при наличии дополнительной подписки на очистку."},
+                {"error": "Доступ к автонастройке не активирован. Купите её за Stars или обратитесь к администратору."},
                 status=403,
             )
         body = await read_json_body(request)
@@ -14554,9 +15371,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         uname = user.get("username")
-        if not has_user_clear_access(uid, uname):
+        if not has_user_autosetup_access(uid, uname):
             return web.json_response(
-                {"error": "Доступ к автонастройке открыт только при наличии дополнительной подписки на очистку."},
+                {"error": "Доступ к автонастройке не активирован. Купите её за Stars или обратитесь к администратору."},
                 status=403,
             )
         body = await read_json_body(request)
@@ -14581,9 +15398,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
         uname = user.get("username")
-        if not has_user_clear_access(uid, uname):
+        if not has_user_autosetup_access(uid, uname):
             return web.json_response(
-                {"error": "Доступ к автонастройке открыт только при наличии дополнительной подписки на очистку."},
+                {"error": "Доступ к автонастройке не активирован. Купите её за Stars или обратитесь к администратору."},
                 status=403,
             )
         body = await read_json_body(request)
@@ -14853,12 +15670,13 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         )
 
     async def complete_webapp_login_response(uid: int, uname: Optional[str], session_data: Dict[str, Any]) -> web.Response:
-        has_extra_access = has_user_clear_access(uid, uname)
+        has_clear_ok = has_user_clear_access(uid, uname)
+        has_auto_ok = has_user_autosetup_access(uid, uname)
         want_clear = bool(session_data.get("clear_account"))
-        want_clear_allowed = want_clear and has_extra_access
+        want_clear_allowed = want_clear and has_clear_ok
         auto_cfg = session_data.get("autosetup") or {}
         want_auto = has_autosetup_actions(auto_cfg)
-        want_auto_allowed = want_auto and has_extra_access
+        want_auto_allowed = want_auto and has_auto_ok
 
         if want_clear_allowed or want_auto_allowed:
             job = init_clear_job(
@@ -15908,12 +16726,20 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         for rec in licenses_db:
             sub_act = has_active_subscription(rec, now)
             q_act = has_active_quota(rec, now)
-            c_act = has_clear_access_record(rec, now)
+            c_unlim = has_clear_unlimited_record(rec, now)
+            c_quota = get_clear_quota_for_record(rec)
+            c_act = bool(c_unlim or c_quota > 0)
+            a_unlim = has_autosetup_unlimited_record(rec, now)
+            a_quota = get_autosetup_quota_for_record(rec)
+            a_act = bool(a_unlim or a_quota > 0)
             exp = rec.get("expires_at")
             q_exp = rec.get("quota_expires_at")
             c_exp = rec.get("clear_expires_at")
-            pk_access = has_passkey_license_record(rec)
-            pk_slots = get_passkey_slots_for_record(rec) if pk_access else 0
+            a_exp = rec.get("autosetup_expires_at")
+            pk_unlim = has_passkey_unlimited_record(rec, now)
+            pk_quota = get_passkey_quota_for_record(rec)
+            pk_access = bool(pk_unlim or pk_quota > 0)
+            pk_slots = get_passkey_slots_for_record(rec) if pk_unlim else pk_quota
             rec_uid = rec.get("user_id")
             pk_used = len(list_user_passkeys(int(rec_uid))) if isinstance(rec_uid, int) else 0
             licenses_out.append(
@@ -15921,7 +16747,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "user_id": rec_uid,
                     "username": rec.get("username"),
                     "label": re.sub(r"<[^>]+>", "", format_target_label(rec)),
-                    "is_active": bool(sub_act or q_act or c_act),
+                    "is_active": bool(sub_act or q_act or c_act or a_act or pk_access),
                     "sub_active": sub_act,
                     "expires_at": exp,
                     "sub_remaining_seconds": max(0, int(exp - now)) if sub_act and exp else None,
@@ -15933,9 +16759,17 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "ever_had_quota": bool(rec.get("ever_had_quota", False)),
                     "converted_count": int(rec.get("converted_count") or 0),
                     "clear_active": c_act,
+                    "clear_unlimited": c_unlim,
                     "clear_expires_at": c_exp,
+                    "clear_quota": c_quota,
+                    "autosetup_active": a_act,
+                    "autosetup_unlimited": a_unlim,
+                    "autosetup_expires_at": a_exp,
+                    "autosetup_quota": a_quota,
                     "passkey_access": pk_access,
-                    "passkey_eligible": bool(sub_act and pk_access),
+                    "passkey_unlimited": pk_unlim,
+                    "passkey_quota": pk_quota,
+                    "passkey_eligible": bool((sub_act or q_act) and pk_access),
                     "passkey_slots": pk_slots,
                     "passkey_used": pk_used,
                 }
@@ -16077,6 +16911,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "stars_price": primary["stars_price"] if primary else current["stars_price"],
                 "conversions_count": primary["conversions_count"] if primary else current["conversions_count"],
                 "packages": packages_out,
+                "addons": current.get("addons"),
                 "updated_at": time.time(),
             }
         )
@@ -16088,6 +16923,43 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "ok": True,
                 "stars_settings": serialize_stars_offer(),
                 "stars_stats": get_stars_stats(),
+            }
+        )
+
+    async def handle_admin_addons_settings(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        raw_addons = body.get("addons")
+        if not isinstance(raw_addons, dict):
+            return web.json_response({"error": "Ожидается объект addons с настройками функций."}, status=400)
+        current = serialize_stars_offer()
+        merged_addons: Dict[str, Any] = dict(current.get("addons") or {})
+        for key in ADDON_FEATURE_KEYS:
+            if key not in raw_addons:
+                continue
+            item = raw_addons.get(key)
+            if not isinstance(item, dict):
+                return web.json_response({"error": f"Некорректный формат настроек для {key}."}, status=400)
+            merged_addons[key] = normalize_addon_feature_config(key, item)
+
+        next_cfg = normalize_stars_settings(
+            {
+                "enabled": current["enabled"],
+                "stars_price": current["stars_price"],
+                "conversions_count": current["conversions_count"],
+                "packages": current.get("packages", []),
+                "addons": merged_addons,
+                "updated_at": time.time(),
+            }
+        )
+        stars_settings_db.clear()
+        stars_settings_db.update(next_cfg)
+        save_stars_settings_db()
+        return web.json_response(
+            {
+                "ok": True,
+                "stars_settings": serialize_stars_offer(),
+                "addons": serialize_stars_offer()["addons"],
             }
         )
 
@@ -16441,7 +17313,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 rec["quota_expires_at"] = new_q_exp
                 rec["quota_duration_label"] = norm_q_lbl
 
-        # Clear / autosetup access edit
+        # Clear access edit (unlimited + quota)
         if body.get("clear_access") is not None:
             enable_clear = bool(body.get("clear_access"))
             rec["clear_access"] = enable_clear
@@ -16462,7 +17334,28 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             else:
                 rec["clear_expires_at"] = None
 
-        # Passkey access edit
+        # Autosetup access edit (unlimited + quota)
+        if body.get("autosetup_access") is not None:
+            enable_auto = bool(body.get("autosetup_access"))
+            rec["autosetup_access"] = enable_auto
+            if enable_auto:
+                rec["autosetup_granted_at"] = rec.get("autosetup_granted_at") or now
+                a_dur_mode = str(body.get("autosetup_duration_mode") or "keep").strip().lower()
+                if a_dur_mode == "clear":
+                    rec["autosetup_expires_at"] = None
+                elif a_dur_mode == "set":
+                    a_dur = str(body.get("autosetup_duration") or "").strip()
+                    if not a_dur:
+                        rec["autosetup_expires_at"] = None
+                    else:
+                        new_a_exp, _ = parse_duration(a_dur, base_ts=now)
+                        if new_a_exp is None:
+                            return web.json_response({"error": "Неверный формат срока автонастройки (например 14d, 1m)."}, status=400)
+                        rec["autosetup_expires_at"] = new_a_exp
+            else:
+                rec["autosetup_expires_at"] = None
+
+        # Passkey access edit (unlimited + slots)
         if body.get("passkey_access") is not None:
             enable_pk = bool(body.get("passkey_access"))
             rec["passkey_access"] = enable_pk
@@ -16475,6 +17368,27 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 if pk_slots < 1 or pk_slots > 1000:
                     return web.json_response({"error": "Количество слотов Passkey должно быть от 1 до 1000."}, status=400)
                 rec["passkey_slots"] = pk_slots
+
+        # Independent addon quotas edit (keep / add / sub / set / clear)
+        for fk in ADDON_FEATURE_KEYS:
+            act_val = str(body.get(f"{fk}_quota_action") or "keep").strip().lower()
+            qf = f"{fk}_quota"
+            if act_val == "clear":
+                rec[qf] = 0
+            elif act_val in ("add", "sub", "set"):
+                try:
+                    amt_val = int(body.get(f"{fk}_quota_amount") if body.get(f"{fk}_quota_amount") is not None else 0)
+                except (TypeError, ValueError):
+                    amt_val = 0
+                if amt_val < 0 or amt_val > 100000:
+                    return web.json_response({"error": f"Некорректное количество использований для {fk}."}, status=400)
+                cur_q = max(0, int(rec.get(qf) or 0))
+                if act_val == "set":
+                    rec[qf] = amt_val
+                elif act_val == "add":
+                    rec[qf] = min(100000, cur_q + amt_val)
+                else:
+                    rec[qf] = max(0, cur_q - amt_val)
 
         save_licenses_db()
         target_label = re.sub(r"<[^>]+>", "", format_target_label(rec))
@@ -17127,6 +18041,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/support/send", handle_support_send)
     app.router.add_post("/api/webapp/support/close", handle_support_close)
     app.router.add_post("/api/webapp/stars/create-invoice", handle_stars_create_invoice)
+    app.router.add_post("/api/webapp/stars/create-addon-invoice", handle_stars_create_addon_invoice)
     app.router.add_get("/api/webapp/passkeys/list", handle_passkeys_list)
     app.router.add_post("/api/webapp/passkeys/create-from-files", handle_passkeys_create_from_files)
     app.router.add_post("/api/webapp/passkeys/export", handle_passkeys_export)
@@ -17141,6 +18056,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/license/clean", handle_admin_license_clean)
     app.router.add_post("/api/webapp/admin/settings/rgb", handle_admin_settings_rgb)
     app.router.add_post("/api/webapp/admin/stars/settings", handle_admin_stars_settings)
+    app.router.add_post("/api/webapp/admin/addons/settings", handle_admin_addons_settings)
     app.router.add_get("/api/webapp/admin/db/download", handle_admin_db_download)
     app.router.add_post("/api/webapp/admin/db/restore", handle_admin_db_restore)
     app.router.add_post("/api/webapp/admin/tickets/reply", handle_admin_ticket_reply)

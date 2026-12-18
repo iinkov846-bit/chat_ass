@@ -85,8 +85,17 @@ interface AccessSummary {
   converted_count: number;
   denial_message: string;
   clear_access?: boolean;
+  clear_unlimited?: boolean;
   clear_expires_at?: number | null;
+  clear_quota?: number;
+  autosetup_access?: boolean;
+  autosetup_unlimited?: boolean;
+  autosetup_expires_at?: number | null;
+  autosetup_quota?: number;
   passkey_access?: boolean;
+  passkey_unlimited?: boolean;
+  passkey_expires_at?: number | null;
+  passkey_quota?: number;
   passkey_eligible?: boolean;
   passkey_slots?: number;
   passkey_used?: number;
@@ -264,11 +273,33 @@ interface StarsPackage {
   enabled: boolean;
 }
 
+type AddonFeatureKey = 'clear' | 'passkey' | 'autosetup';
+
+interface AddonPackageItem {
+  id: string;
+  uses_count: number;
+  stars_price: number;
+  label?: string;
+  enabled: boolean;
+}
+
+interface AddonFeaturePricing {
+  enabled: boolean;
+  unlimited_enabled: boolean;
+  unlimited_price: number;
+  unit_enabled: boolean;
+  unit_price: number;
+  packages: AddonPackageItem[];
+}
+
+type AddonsPricingConfig = Record<AddonFeatureKey, AddonFeaturePricing>;
+
 interface StarsOffer {
   enabled: boolean;
   stars_price: number;
   conversions_count: number;
   packages?: StarsPackage[];
+  addons?: AddonsPricingConfig;
   updated_at?: number | null;
 }
 
@@ -290,6 +321,7 @@ interface LeaderboardState {
 
 interface StarsStats {
   payments_count: number;
+  addon_payments_count?: number;
   total_stars: number;
   total_conversions: number;
 }
@@ -300,6 +332,10 @@ interface StarsPaymentItem {
   username?: string | null;
   stars_paid: number;
   conversions_granted: number;
+  kind?: string;
+  feature_key?: string | null;
+  mode?: string | null;
+  amount_granted?: number | null;
   payload?: string;
   created_at: number;
 }
@@ -440,8 +476,16 @@ interface AdminLicenseItem {
   ever_had_quota: boolean;
   converted_count: number;
   clear_active?: boolean;
+  clear_unlimited?: boolean;
   clear_expires_at?: number | null;
+  clear_quota?: number;
+  autosetup_active?: boolean;
+  autosetup_unlimited?: boolean;
+  autosetup_expires_at?: number | null;
+  autosetup_quota?: number;
   passkey_access?: boolean;
+  passkey_unlimited?: boolean;
+  passkey_quota?: number;
   passkey_eligible?: boolean;
   passkey_slots?: number;
   passkey_used?: number;
@@ -1344,6 +1388,9 @@ const SessionStudioTab: React.FC<{
   onOpenProxyTab: () => void;
   onAccessUpdate: (access: AccessSummary) => void;
   onCleaningStateChange: (job: ClearJobState | null) => void;
+  starsOffer: StarsOffer;
+  buyingAddonKey?: string | null;
+  onBuyAddon: (featureKey: AddonFeatureKey, mode: 'unlimited' | 'unit' | 'pkg', packageId?: string) => void;
   leaderboard: LeaderboardState | null;
   leaderboardBusy?: boolean;
   onToggleLeaderboardVisibility: () => void;
@@ -1361,6 +1408,9 @@ const SessionStudioTab: React.FC<{
   onOpenProxyTab,
   onAccessUpdate,
   onCleaningStateChange,
+  starsOffer,
+  buyingAddonKey = null,
+  onBuyAddon,
   leaderboard,
   leaderboardBusy = false,
   onToggleLeaderboardVisibility,
@@ -1374,6 +1424,7 @@ const SessionStudioTab: React.FC<{
   const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>('phone');
   const [clearAccount, setClearAccount] = useState(false);
   const [autoPasskey, setAutoPasskey] = useState(false);
+  const [openBuyAddon, setOpenBuyAddon] = useState<AddonFeatureKey | null>(null);
   const profile: ApiProfile = 'desktop';
 
   const [twoFaMode, setTwoFaMode] = useState<TwoFaActionMode>(autosettings.two_fa_mode ?? 'none');
@@ -1429,14 +1480,35 @@ const SessionStudioTab: React.FC<{
   const [reportSentId, setReportSentId] = useState<number | null>(null);
 
   const inTelegram = isInsideTelegram();
-  const hasClearAccess = Boolean(access.is_owner || access.clear_access);
-  const hasPasskeyEligible = Boolean(access.is_owner || access.passkey_eligible);
+  const clearUnlimited = Boolean(access.is_owner || access.clear_unlimited);
+  const clearQuota = Number(access.clear_quota ?? 0);
+  const hasClearAccess = Boolean(access.is_owner || clearUnlimited || clearQuota > 0 || access.clear_access);
+  const autosetupUnlimited = Boolean(access.is_owner || access.autosetup_unlimited);
+  const autosetupQuota = Number(access.autosetup_quota ?? 0);
+  const hasAutosetupAccess = Boolean(
+    access.is_owner || autosetupUnlimited || autosetupQuota > 0 || access.autosetup_access
+  );
+  const passkeyUnlimited = Boolean(access.is_owner || access.passkey_unlimited);
+  const passkeyQuota = Number(access.passkey_quota ?? 0);
+  const hasPasskeyEligible = Boolean(access.is_owner || access.passkey_eligible || passkeyUnlimited || passkeyQuota > 0);
   const passkeySlotsLimit = access.is_owner ? 999 : Number(access.passkey_slots ?? 0);
   const passkeySlotsUsed = Number(access.passkey_used ?? 0);
   const passkeySlotsRemaining = access.is_owner
     ? 999
-    : Number(access.passkey_slots_remaining ?? Math.max(0, passkeySlotsLimit - passkeySlotsUsed));
+    : passkeyUnlimited
+      ? Number(access.passkey_slots_remaining ?? Math.max(0, passkeySlotsLimit - passkeySlotsUsed))
+      : passkeyQuota;
   const activeAutoPasskey = Boolean(autoPasskey && hasPasskeyEligible && passkeySlotsRemaining > 0);
+  const addonsPricing = starsOffer.addons ?? DEFAULT_ADDONS_PRICING;
+  const canBuyAddon = (key: AddonFeatureKey): boolean => {
+    const cfg = addonsPricing[key];
+    if (!cfg || !cfg.enabled) return false;
+    return Boolean(
+      cfg.unlimited_enabled ||
+        cfg.unit_enabled ||
+        (cfg.packages && cfg.packages.some((p) => p.enabled))
+    );
+  };
   const activeRgbMode: RgbMode = modalRgbOverride ?? uiSettings.clear_rgb_mode ?? 'custom';
   const isRainbow = activeRgbMode === 'rainbow';
   const isGradient = activeRgbMode === 'gradient';
@@ -1461,7 +1533,7 @@ const SessionStudioTab: React.FC<{
   }, [autosettings]);
 
   const buildAutosetupPayload = useCallback((): AutosetupPayload => {
-    if (!hasClearAccess) {
+    if (!hasAutosetupAccess) {
       return {
         two_fa_mode: 'none',
         two_fa_password: '',
@@ -1481,11 +1553,11 @@ const SessionStudioTab: React.FC<{
       two_fa_hint: twoFaHint.trim(),
       privacy_nobody: privacyNobody,
     };
-  }, [hasClearAccess, twoFaMode, twoFaSetPassword, twoFaDisablePassword, twoFaHint, privacyNobody]);
+  }, [hasAutosetupAccess, twoFaMode, twoFaSetPassword, twoFaDisablePassword, twoFaHint, privacyNobody]);
 
   const persistAutosettingsPatch = useCallback(
     async (patch: Record<string, unknown>) => {
-      if (!inTelegram || !hasClearAccess) return;
+      if (!inTelegram || !hasAutosetupAccess) return;
       try {
         const res = await apiFetch<{ ok: boolean; autosettings: UserAutosettings }>(
           '/api/webapp/autosettings/save',
@@ -1502,30 +1574,36 @@ const SessionStudioTab: React.FC<{
         // Ignore silent auto-save errors; user still submits with login request
       }
     },
-    [inTelegram, hasClearAccess, onAutosettingsUpdate]
+    [inTelegram, hasAutosetupAccess, onAutosettingsUpdate]
   );
 
-  const isAutosetupActive = hasClearAccess && (twoFaMode !== 'none' || privacyNobody);
+  const isAutosetupActive = hasAutosetupAccess && (twoFaMode !== 'none' || privacyNobody);
 
   const handleToggleClearAccount = () => {
     hapticImpact('light');
+    if (!hasClearAccess) {
+      if (canBuyAddon('clear')) {
+        setOpenBuyAddon((prev) => (prev === 'clear' ? null : 'clear'));
+      } else {
+        onNotice('Доступ к очистке аккаунта сейчас выдаётся только администратором.');
+      }
+      return;
+    }
     setClearAnimKey((k) => k + 1);
     setClearAccount((prev) => !prev);
   };
 
   const handleToggleAutoPasskey = () => {
     hapticImpact('light');
-    if (!hasPasskeyEligible) {
-      onError(
-        access.passkey_denial_reason ||
-          'Ключ доступа (Passkey) доступен только при активной подписке на время (не по количеству) и выданном доступе в Админ-панели.'
-      );
-      return;
-    }
-    if (!autoPasskey && passkeySlotsRemaining <= 0) {
-      onError(
-        'Достигнут лимит слотов Passkey. Удалите ненужный ключ во вкладке «Ключи» или обратитесь в поддержку для увеличения лимита.'
-      );
+    if (!hasPasskeyEligible || passkeySlotsRemaining <= 0) {
+      if (canBuyAddon('passkey')) {
+        setOpenBuyAddon((prev) => (prev === 'passkey' ? null : 'passkey'));
+      } else {
+        onError(
+          access.passkey_denial_reason ||
+            'Доступ к Passkey не активирован или закончился лимит. Обратитесь к администратору.'
+        );
+      }
       return;
     }
     setPasskeyAnimKey((k) => k + 1);
@@ -1534,8 +1612,12 @@ const SessionStudioTab: React.FC<{
 
   const handleToggleAutosetupMaster = () => {
     hapticImpact('light');
-    if (!hasClearAccess) {
-      setAutosetupExpanded(true);
+    if (!hasAutosetupAccess) {
+      if (canBuyAddon('autosetup')) {
+        setOpenBuyAddon((prev) => (prev === 'autosetup' ? null : 'autosetup'));
+      } else {
+        setAutosetupExpanded(true);
+      }
       return;
     }
     setAutoAnimKey((k) => k + 1);
@@ -1552,7 +1634,7 @@ const SessionStudioTab: React.FC<{
   };
 
   const handleChangeTwoFaMode = (nextMode: TwoFaActionMode) => {
-    if (!hasClearAccess) return;
+    if (!hasAutosetupAccess) return;
     hapticImpact('light');
     setAutoAnimKey((k) => k + 1);
     setTwoFaMode(nextMode);
@@ -1560,7 +1642,7 @@ const SessionStudioTab: React.FC<{
   };
 
   const handleTogglePrivacyNobody = () => {
-    if (!hasClearAccess) return;
+    if (!hasAutosetupAccess) return;
     hapticImpact('light');
     setAutoAnimKey((k) => k + 1);
     setPrivacyNobody((prev) => {
@@ -1571,8 +1653,8 @@ const SessionStudioTab: React.FC<{
   };
 
   const handleSaveAutoPassword = async (targetMode: 'set' | 'disable') => {
-    if (!hasClearAccess) {
-      onError('Автонастройка входа доступна только с дополнительной подпиской.');
+    if (!hasAutosetupAccess) {
+      onError('Автонастройка входа не активирована.');
       return;
     }
     const pwdVal = (targetMode === 'set' ? twoFaSetPassword : twoFaDisablePassword).trim();
@@ -1630,7 +1712,7 @@ const SessionStudioTab: React.FC<{
   };
 
   const handleSelectSavedPassword = (entry: Saved2faPassword, targetMode: 'set' | 'disable') => {
-    if (!hasClearAccess) return;
+    if (!hasAutosetupAccess) return;
     hapticImpact('light');
     if (targetMode === 'set') {
       setTwoFaSetPassword(entry.password);
@@ -1642,7 +1724,7 @@ const SessionStudioTab: React.FC<{
   };
 
   const handleDeleteSavedPassword = async (pwdId: string) => {
-    if (!hasClearAccess) return;
+    if (!hasAutosetupAccess) return;
     if (!inTelegram) {
       onAutosettingsUpdate({
         ...autosettings,
@@ -2388,6 +2470,78 @@ const SessionStudioTab: React.FC<{
             )}
 
             <div className="space-y-2.5 border-t border-white/[0.08] pt-3.5">
+              {(() => {
+                const renderAddonBuyPanel = (featureKey: AddonFeatureKey, title: string) => {
+                  const cfg = addonsPricing[featureKey];
+                  if (!cfg || !cfg.enabled || openBuyAddon !== featureKey) return null;
+                  const enabledPkgs = (cfg.packages ?? []).filter((p) => p.enabled);
+                  const isBusy = buyingAddonKey === featureKey;
+                  return (
+                    <div className="rounded-2xl p-3 bg-black/55 border border-rose-500/25 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-white inline-flex items-center gap-1.5">
+                          <Star className="h-3.5 w-3.5 text-amber-300 fill-amber-300/30" />
+                          Купить «{title}» за Stars
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setOpenBuyAddon(null)}
+                          className="text-slate-400 hover:text-white p-1"
+                          aria-label="Закрыть варианты покупки"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {cfg.unlimited_enabled ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => onBuyAddon(featureKey, 'unlimited')}
+                            className="liquid-btn-primary rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2 min-h-[40px]"
+                          >
+                            <span className="font-medium truncate">Безлимит (на лицензию)</span>
+                            <span className="font-mono font-semibold text-amber-200 shrink-0 tabular-nums">
+                              {cfg.unlimited_price} ⭐
+                            </span>
+                          </button>
+                        ) : null}
+                        {cfg.unit_enabled ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => onBuyAddon(featureKey, 'unit')}
+                            className="liquid-tile rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2 min-h-[40px] hover:border-rose-400/50 transition"
+                          >
+                            <span className="font-medium text-white truncate">1 использование</span>
+                            <span className="font-mono font-semibold text-amber-300 shrink-0 tabular-nums">
+                              {cfg.unit_price} ⭐
+                            </span>
+                          </button>
+                        ) : null}
+                        {enabledPkgs.map((pkg) => (
+                          <button
+                            key={pkg.id}
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => onBuyAddon(featureKey, 'pkg', pkg.id)}
+                            className="liquid-tile rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2 min-h-[40px] hover:border-rose-400/50 transition"
+                          >
+                            <span className="font-medium text-white truncate">
+                              {pkg.uses_count} шт.{pkg.label ? ` · ${pkg.label}` : ''}
+                            </span>
+                            <span className="font-mono font-semibold text-amber-300 shrink-0 tabular-nums">
+                              {pkg.stars_price} ⭐
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                };
+
+                return (
+                  <>
               {/* Очистить аккаунт + анимированный ластик + переключатель Выкл/Вкл */}
               <div
                 onClick={handleToggleClearAccount}
@@ -2400,13 +2554,13 @@ const SessionStudioTab: React.FC<{
                   }
                 }}
                 className={`w-full rounded-2xl p-3 cursor-pointer flex items-center justify-between gap-3 transition select-none ${
-                  clearAccount ? 'liquid-tile-active' : 'liquid-tile'
+                  clearAccount && hasClearAccess ? 'liquid-tile-active' : 'liquid-tile'
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div
                     className={`relative h-10 w-10 rounded-[13px] flex items-center justify-center shrink-0 overflow-hidden ${
-                      clearAccount ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
+                      clearAccount && hasClearAccess ? 'crimson-orb-btn-active' : 'crimson-orb-btn'
                     }`}
                   >
                     <div
@@ -2416,7 +2570,7 @@ const SessionStudioTab: React.FC<{
                       }`}
                     >
                       <Eraser
-                        className={`h-4 w-4 ${clearAccount ? 'text-white' : 'text-slate-300'}`}
+                        className={`h-4 w-4 ${clearAccount && hasClearAccess ? 'text-white' : 'text-slate-300'}`}
                       />
                     </div>
                     {clearAnimKey > 0 ? (
@@ -2430,50 +2584,80 @@ const SessionStudioTab: React.FC<{
                   <div className="min-w-0">
                     <div className="text-xs sm:text-sm font-semibold text-white">Очистить аккаунт</div>
                     <div className="text-[11px] text-slate-400 truncate">
-                      {hasClearAccess
+                      {clearUnlimited
                         ? 'Удалит чаты, контакты и ЧС до сборки'
-                        : 'Требуется доп. подписка на очистку'}
+                        : clearQuota > 0
+                          ? `Осталось использований: ${clearQuota} шт.`
+                          : canBuyAddon('clear')
+                            ? 'Нет доступа — можно купить за Stars'
+                            : 'Выдаётся администратором'}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <span
-                    className={`text-[11px] font-mono font-medium ${
-                      clearAccount ? 'text-white' : 'text-slate-400'
-                    }`}
-                  >
-                    {clearAccount ? 'Вкл' : 'Выкл'}
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={clearAccount}
-                    aria-label="Очистить аккаунт"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleToggleClearAccount();
-                    }}
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
-                      clearAccount
-                        ? 'toggle-switch-track-on'
-                        : 'toggle-switch-track'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
-                        clearAccount ? 'translate-x-5' : 'translate-x-0.5'
-                      }`}
-                    />
-                  </button>
+                  {!hasClearAccess && canBuyAddon('clear') ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        hapticImpact('light');
+                        setOpenBuyAddon((prev) => (prev === 'clear' ? null : 'clear'));
+                      }}
+                      className="rounded-xl px-2.5 py-1.5 text-[11px] font-semibold bg-amber-500/20 border border-amber-400/40 text-amber-200 hover:bg-amber-500/30 inline-flex items-center gap-1 min-h-[32px] whitespace-nowrap"
+                    >
+                      <Star className="h-3 w-3 fill-amber-300/40" />
+                      Купить
+                    </button>
+                  ) : (
+                    <>
+                      {!clearUnlimited && canBuyAddon('clear') ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            hapticImpact('light');
+                            setOpenBuyAddon((prev) => (prev === 'clear' ? null : 'clear'));
+                          }}
+                          className="rounded-lg px-2 py-1 text-[10px] font-mono bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25"
+                          title="Докупить использования"
+                        >
+                          +⭐
+                        </button>
+                      ) : null}
+                      <span
+                        className={`text-[11px] font-mono font-medium ${
+                          clearAccount && hasClearAccess ? 'text-white' : 'text-slate-400'
+                        }`}
+                      >
+                        {clearAccount && hasClearAccess ? 'Вкл' : 'Выкл'}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(clearAccount && hasClearAccess)}
+                        aria-label="Очистить аккаунт"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleClearAccount();
+                        }}
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                          clearAccount && hasClearAccess
+                            ? 'toggle-switch-track-on'
+                            : 'toggle-switch-track'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                            clearAccount && hasClearAccess ? 'translate-x-5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
-
-              {clearAccount && !hasClearAccess ? (
-                <div className="text-xs text-amber-300/90 px-1">
-                  Нет подписки на очистку — будут созданы только файлы.
-                </div>
-              ) : null}
+              {renderAddonBuyPanel('clear', 'Очистка аккаунта')}
 
               {/* Автоматически создать Ключ доступа (Passkey) при входе */}
               <div
@@ -2512,46 +2696,82 @@ const SessionStudioTab: React.FC<{
                       Создать Passkey при входе
                     </div>
                     <div className="text-[11px] text-slate-400 truncate">
-                      {!hasPasskeyEligible
-                        ? 'Нужна подписка на время и доступ Passkey'
-                        : passkeySlotsRemaining <= 0
-                          ? `Слоты заполнены (${passkeySlotsUsed}/${passkeySlotsLimit})`
-                          : access.is_owner
-                            ? 'Автоматически создаст Ключ доступа'
-                            : `Свободно слотов: ${passkeySlotsRemaining} из ${passkeySlotsLimit}`}
+                      {!hasPasskeyEligible || passkeySlotsRemaining <= 0
+                        ? canBuyAddon('passkey')
+                          ? 'Нет доступа — можно купить за Stars'
+                          : passkeySlotsRemaining <= 0 && hasPasskeyEligible
+                            ? `Лимит исчерпан (${passkeySlotsUsed}/${passkeySlotsLimit})`
+                            : 'Выдаётся администратором'
+                        : access.is_owner
+                          ? 'Автоматически создаст Ключ доступа'
+                          : passkeyUnlimited
+                            ? `Свободно слотов: ${passkeySlotsRemaining} из ${passkeySlotsLimit}`
+                            : `Осталось использований: ${passkeyQuota} шт.`}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <span
-                    className={`text-[11px] font-mono font-medium ${
-                      activeAutoPasskey ? 'text-white' : 'text-slate-400'
-                    }`}
-                  >
-                    {activeAutoPasskey ? 'Вкл' : 'Выкл'}
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={activeAutoPasskey}
-                    aria-label="Создать Passkey при входе"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleToggleAutoPasskey();
-                    }}
-                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
-                      activeAutoPasskey ? 'toggle-switch-track-on' : 'toggle-switch-track'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
-                        activeAutoPasskey ? 'translate-x-5' : 'translate-x-0.5'
-                      }`}
-                    />
-                  </button>
+                  {(!hasPasskeyEligible || passkeySlotsRemaining <= 0) && canBuyAddon('passkey') ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        hapticImpact('light');
+                        setOpenBuyAddon((prev) => (prev === 'passkey' ? null : 'passkey'));
+                      }}
+                      className="rounded-xl px-2.5 py-1.5 text-[11px] font-semibold bg-amber-500/20 border border-amber-400/40 text-amber-200 hover:bg-amber-500/30 inline-flex items-center gap-1 min-h-[32px] whitespace-nowrap"
+                    >
+                      <Star className="h-3 w-3 fill-amber-300/40" />
+                      {hasPasskeyEligible ? 'Докупить' : 'Купить'}
+                    </button>
+                  ) : (
+                    <>
+                      {!passkeyUnlimited && canBuyAddon('passkey') ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            hapticImpact('light');
+                            setOpenBuyAddon((prev) => (prev === 'passkey' ? null : 'passkey'));
+                          }}
+                          className="rounded-lg px-2 py-1 text-[10px] font-mono bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25"
+                          title="Докупить использования"
+                        >
+                          +⭐
+                        </button>
+                      ) : null}
+                      <span
+                        className={`text-[11px] font-mono font-medium ${
+                          activeAutoPasskey ? 'text-white' : 'text-slate-400'
+                        }`}
+                      >
+                        {activeAutoPasskey ? 'Вкл' : 'Выкл'}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={activeAutoPasskey}
+                        aria-label="Создать Passkey при входе"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleAutoPasskey();
+                        }}
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                          activeAutoPasskey ? 'toggle-switch-track-on' : 'toggle-switch-track'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                            activeAutoPasskey ? 'translate-x-5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
+              {renderAddonBuyPanel('passkey', 'Создание Passkey')}
 
               {activeAutoPasskey ? (
                 <div className="rounded-xl px-3.5 py-2.5 text-[11px] sm:text-xs bg-amber-500/10 border border-amber-500/30 text-amber-100/95 flex items-start gap-2 leading-relaxed">
@@ -2575,7 +2795,11 @@ const SessionStudioTab: React.FC<{
                 <div
                   onClick={() => {
                     hapticImpact('light');
-                    setAutosetupExpanded((prev) => !prev);
+                    if (!hasAutosetupAccess && canBuyAddon('autosetup')) {
+                      setOpenBuyAddon((prev) => (prev === 'autosetup' ? null : 'autosetup'));
+                    } else {
+                      setAutosetupExpanded((prev) => !prev);
+                    }
                   }}
                   role="button"
                   tabIndex={0}
@@ -2584,7 +2808,11 @@ const SessionStudioTab: React.FC<{
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       hapticImpact('light');
-                      setAutosetupExpanded((prev) => !prev);
+                      if (!hasAutosetupAccess && canBuyAddon('autosetup')) {
+                        setOpenBuyAddon((prev) => (prev === 'autosetup' ? null : 'autosetup'));
+                      } else {
+                        setAutosetupExpanded((prev) => !prev);
+                      }
                     }
                   }}
                   className="w-full p-3 cursor-pointer flex items-center justify-between gap-3 select-none"
@@ -2616,13 +2844,18 @@ const SessionStudioTab: React.FC<{
                     <div className="min-w-0">
                       <div className="text-xs sm:text-sm font-semibold text-white">Автонастройка</div>
                       <div className="text-[11px] text-slate-400 truncate">
-                        {!hasClearAccess
-                          ? 'Доступно с подпиской на очистку'
+                        {!hasAutosetupAccess
+                          ? canBuyAddon('autosetup')
+                            ? 'Нет доступа — можно купить за Stars'
+                            : 'Выдаётся администратором'
                           : !isAutosetupActive
-                            ? '2FA и приватность без изменений'
+                            ? autosetupUnlimited
+                              ? '2FA и приватность без изменений'
+                              : `Осталось использований: ${autosetupQuota} шт.`
                             : [
                                 twoFaMode === 'set' ? 'Установить 2FA' : twoFaMode === 'disable' ? 'Отключить 2FA' : '',
                                 privacyNobody ? 'Приватность: Никто' : '',
+                                !autosetupUnlimited ? `${autosetupQuota} шт.` : '',
                               ]
                                 .filter(Boolean)
                                 .join(' · ')}
@@ -2631,48 +2864,79 @@ const SessionStudioTab: React.FC<{
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`text-[11px] font-mono font-medium ${
-                        isAutosetupActive ? 'text-white' : 'text-slate-400'
-                      }`}
-                    >
-                      {isAutosetupActive ? 'Вкл' : 'Выкл'}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={isAutosetupActive}
-                      aria-label="Автонастройка входа"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleToggleAutosetupMaster();
-                      }}
-                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
-                        isAutosetupActive
-                          ? 'toggle-switch-track-on'
-                          : 'toggle-switch-track'
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
-                          isAutosetupActive ? 'translate-x-5' : 'translate-x-0.5'
-                        }`}
-                      />
-                    </button>
-                    <ChevronRight
-                      className={`h-4 w-4 text-slate-400 shrink-0 transition-transform duration-150 ${
-                        autosetupExpanded ? 'rotate-90 text-sky-400' : ''
-                      }`}
-                    />
+                    {!hasAutosetupAccess && canBuyAddon('autosetup') ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          hapticImpact('light');
+                          setOpenBuyAddon((prev) => (prev === 'autosetup' ? null : 'autosetup'));
+                        }}
+                        className="rounded-xl px-2.5 py-1.5 text-[11px] font-semibold bg-amber-500/20 border border-amber-400/40 text-amber-200 hover:bg-amber-500/30 inline-flex items-center gap-1 min-h-[32px] whitespace-nowrap"
+                      >
+                        <Star className="h-3 w-3 fill-amber-300/40" />
+                        Купить
+                      </button>
+                    ) : (
+                      <>
+                        {!autosetupUnlimited && canBuyAddon('autosetup') ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              hapticImpact('light');
+                              setOpenBuyAddon((prev) => (prev === 'autosetup' ? null : 'autosetup'));
+                            }}
+                            className="rounded-lg px-2 py-1 text-[10px] font-mono bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25"
+                            title="Докупить использования"
+                          >
+                            +⭐
+                          </button>
+                        ) : null}
+                        <span
+                          className={`text-[11px] font-mono font-medium ${
+                            isAutosetupActive ? 'text-white' : 'text-slate-400'
+                          }`}
+                        >
+                          {isAutosetupActive ? 'Вкл' : 'Выкл'}
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isAutosetupActive}
+                          aria-label="Автонастройка входа"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleAutosetupMaster();
+                          }}
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                            isAutosetupActive
+                              ? 'toggle-switch-track-on'
+                              : 'toggle-switch-track'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                              isAutosetupActive ? 'translate-x-5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                        <ChevronRight
+                          className={`h-4 w-4 text-slate-400 shrink-0 transition-transform duration-150 ${
+                            autosetupExpanded ? 'rotate-90 text-sky-400' : ''
+                          }`}
+                        />
+                      </>
+                    )}
                   </div>
                 </div>
 
                 {autosetupExpanded ? (
                   <div className="px-3 pb-3 pt-2 border-t border-white/[0.08] space-y-3">
-                    {!hasClearAccess ? (
+                    {!hasAutosetupAccess ? (
                       <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-500/10 border border-amber-500/25 text-amber-200 flex items-center gap-2">
                         <Lock className="h-4 w-4 text-amber-300 shrink-0" />
-                        <span>Требуется дополнительная подписка на очистку аккаунта.</span>
+                        <span>Требуется доступ к автонастройке.</span>
                       </div>
                     ) : (
                       <>
@@ -2858,6 +3122,10 @@ const SessionStudioTab: React.FC<{
                   </div>
                 ) : null}
               </div>
+              {renderAddonBuyPanel('autosetup', 'Автонастройка')}
+                  </>
+                );
+              })()}
             </div>
 
             {!(proxy.configured && proxy.enabled) ? (
@@ -5348,6 +5616,7 @@ type AdminSection =
   | 'licenses'
   | 'online'
   | 'stars'
+  | 'addons'
   | 'tickets'
   | 'proxies'
   | 'errors'
@@ -5411,8 +5680,19 @@ const AdminTab: React.FC<{
   const [editClearAccess, setEditClearAccess] = useState(false);
   const [editClearDurMode, setEditClearDurMode] = useState<'keep' | 'clear' | 'set'>('keep');
   const [editClearDuration, setEditClearDuration] = useState('');
+  const [editClearQuotaAction, setEditClearQuotaAction] = useState<'keep' | 'add' | 'sub' | 'set' | 'clear'>('keep');
+  const [editClearQuotaAmount, setEditClearQuotaAmount] = useState('0');
+
+  const [editAutoAccess, setEditAutoAccess] = useState(false);
+  const [editAutoDurMode, setEditAutoDurMode] = useState<'keep' | 'clear' | 'set'>('keep');
+  const [editAutoDuration, setEditAutoDuration] = useState('');
+  const [editAutoQuotaAction, setEditAutoQuotaAction] = useState<'keep' | 'add' | 'sub' | 'set' | 'clear'>('keep');
+  const [editAutoQuotaAmount, setEditAutoQuotaAmount] = useState('0');
+
   const [editPasskeyAccess, setEditPasskeyAccess] = useState(false);
   const [editPasskeySlots, setEditPasskeySlots] = useState('1');
+  const [editPasskeyQuotaAction, setEditPasskeyQuotaAction] = useState<'keep' | 'add' | 'sub' | 'set' | 'clear'>('keep');
+  const [editPasskeyQuotaAmount, setEditPasskeyQuotaAmount] = useState('0');
   const [editConfirmDelete, setEditConfirmDelete] = useState(false);
 
   const [starsEnabledDraft, setStarsEnabledDraft] = useState(true);
@@ -5423,6 +5703,9 @@ const AdminTab: React.FC<{
   ]);
   const [starsBusy, setStarsBusy] = useState(false);
   const starsDraftDirtyRef = useRef(false);
+  const [addonsDraft, setAddonsDraft] = useState<AddonsPricingConfig>(() => cloneDefaultAddonsPricing());
+  const [addonsBusy, setAddonsBusy] = useState(false);
+  const addonsDraftDirtyRef = useRef(false);
   const uiSettingsRef = useRef(uiSettings);
   uiSettingsRef.current = uiSettings;
 
@@ -5539,8 +5822,16 @@ const AdminTab: React.FC<{
             ever_had_quota: false,
             converted_count: 14,
             clear_active: true,
+            clear_unlimited: true,
             clear_expires_at: null,
+            clear_quota: 0,
+            autosetup_active: true,
+            autosetup_unlimited: true,
+            autosetup_expires_at: null,
+            autosetup_quota: 0,
             passkey_access: true,
+            passkey_unlimited: true,
+            passkey_quota: 0,
             passkey_eligible: true,
             passkey_slots: 3,
             passkey_used: 1,
@@ -5560,9 +5851,17 @@ const AdminTab: React.FC<{
             quota_burned: false,
             ever_had_quota: true,
             converted_count: 12,
-            clear_active: false,
+            clear_active: true,
+            clear_unlimited: false,
             clear_expires_at: null,
+            clear_quota: 3,
+            autosetup_active: false,
+            autosetup_unlimited: false,
+            autosetup_expires_at: null,
+            autosetup_quota: 0,
             passkey_access: false,
+            passkey_unlimited: false,
+            passkey_quota: 0,
             passkey_eligible: false,
             passkey_slots: 0,
             passkey_used: 0,
@@ -5628,6 +5927,7 @@ const AdminTab: React.FC<{
             { id: 'pkg_10', conversions_count: 10, stars_price: 12, label: 'Популярный', enabled: true },
             { id: 'pkg_15', conversions_count: 15, stars_price: 15, label: 'Выгодный', enabled: true },
           ],
+          addons: cloneDefaultAddonsPricing(),
           updated_at: Date.now() / 1000,
         },
         stars_stats: {
@@ -5690,6 +5990,9 @@ const AdminTab: React.FC<{
         if (!starsDraftDirtyRef.current) {
           setStarsEnabledDraft(Boolean(data.stars_settings.enabled));
           setStarsPackagesDraft(getNormalizedStarsPackages(data.stars_settings));
+        }
+        if (!addonsDraftDirtyRef.current && data.stars_settings.addons) {
+          setAddonsDraft(normalizeAddonsPricing(data.stars_settings.addons));
         }
       }
     } catch (err) {
@@ -5812,11 +6115,20 @@ const AdminTab: React.FC<{
     setEditQuotaAmount(String(foundLic?.quota_remaining ?? 0));
     setEditQuotaDurMode('keep');
     setEditQuotaDuration('');
-    setEditClearAccess(Boolean(foundLic?.clear_active));
+    setEditClearAccess(Boolean(foundLic?.clear_unlimited));
     setEditClearDurMode('keep');
     setEditClearDuration('');
-    setEditPasskeyAccess(Boolean(foundLic?.passkey_access));
+    setEditClearQuotaAction('keep');
+    setEditClearQuotaAmount('0');
+    setEditAutoAccess(Boolean(foundLic?.autosetup_unlimited));
+    setEditAutoDurMode('keep');
+    setEditAutoDuration('');
+    setEditAutoQuotaAction('keep');
+    setEditAutoQuotaAmount('0');
+    setEditPasskeyAccess(Boolean(foundLic?.passkey_unlimited));
     setEditPasskeySlots(String(Math.max(1, foundLic?.passkey_slots ?? 1)));
+    setEditPasskeyQuotaAction('keep');
+    setEditPasskeyQuotaAmount('0');
     setEditConfirmDelete(false);
   };
 
@@ -5873,9 +6185,42 @@ const AdminTab: React.FC<{
                 ? nowSec + 86400 * 30
                 : base.clear_expires_at ?? null;
 
+          const applyQuotaDelta = (
+            cur: number,
+            action: 'keep' | 'add' | 'sub' | 'set' | 'clear',
+            rawAmt: string
+          ) => {
+            const val = Math.max(0, Number.parseInt(rawAmt || '0', 10) || 0);
+            if (action === 'clear') return 0;
+            if (action === 'set') return val;
+            if (action === 'add') return cur + val;
+            if (action === 'sub') return Math.max(0, cur - val);
+            return cur;
+          };
+          const nextClearQ = applyQuotaDelta(base.clear_quota ?? 0, editClearQuotaAction, editClearQuotaAmount);
+          const nextAutoQ = applyQuotaDelta(base.autosetup_quota ?? 0, editAutoQuotaAction, editAutoQuotaAmount);
+          const nextPkQ = applyQuotaDelta(base.passkey_quota ?? 0, editPasskeyQuotaAction, editPasskeyQuotaAmount);
+
+          const nextAutoExp = !editAutoAccess
+            ? null
+            : editAutoDurMode === 'clear'
+              ? null
+              : editAutoDurMode === 'set' && editAutoDuration.trim()
+                ? nowSec + 86400 * 30
+                : base.autosetup_expires_at ?? null;
+
           return {
             ...base,
-            is_active: Boolean(nextSubActive || nextQuotaRem > 0 || editClearAccess),
+            is_active: Boolean(
+              nextSubActive ||
+                nextQuotaRem > 0 ||
+                editClearAccess ||
+                nextClearQ > 0 ||
+                editAutoAccess ||
+                nextAutoQ > 0 ||
+                editPasskeyAccess ||
+                nextPkQ > 0
+            ),
             sub_active: nextSubActive,
             expires_at: nextExp,
             sub_remaining_seconds: nextSubRem,
@@ -5884,11 +6229,19 @@ const AdminTab: React.FC<{
             quota_expires_at: nextQuotaExp,
             quota_remaining_seconds: nextQuotaExp ? Math.max(0, Math.round(nextQuotaExp - nowSec)) : null,
             ever_had_quota: base.ever_had_quota || nextQuotaRem > 0,
-            clear_active: editClearAccess,
+            clear_active: editClearAccess || nextClearQ > 0,
+            clear_unlimited: editClearAccess,
             clear_expires_at: nextClearExp,
-            passkey_access: editPasskeyAccess,
-            passkey_eligible: Boolean(nextSubActive && editPasskeyAccess),
-            passkey_slots: editPasskeyAccess ? cleanPkSlots : 0,
+            clear_quota: nextClearQ,
+            autosetup_active: editAutoAccess || nextAutoQ > 0,
+            autosetup_unlimited: editAutoAccess,
+            autosetup_expires_at: nextAutoExp,
+            autosetup_quota: nextAutoQ,
+            passkey_access: editPasskeyAccess || nextPkQ > 0,
+            passkey_unlimited: editPasskeyAccess,
+            passkey_quota: nextPkQ,
+            passkey_eligible: Boolean((nextSubActive || nextQuotaRem > 0) && (editPasskeyAccess || nextPkQ > 0)),
+            passkey_slots: editPasskeyAccess ? cleanPkSlots : nextPkQ,
           };
         };
 
@@ -5919,8 +6272,16 @@ const AdminTab: React.FC<{
             ever_had_quota: false,
             converted_count: 0,
             clear_active: false,
+            clear_unlimited: false,
             clear_expires_at: null,
+            clear_quota: 0,
+            autosetup_active: false,
+            autosetup_unlimited: false,
+            autosetup_expires_at: null,
+            autosetup_quota: 0,
             passkey_access: false,
+            passkey_unlimited: false,
+            passkey_quota: 0,
             passkey_eligible: false,
             passkey_slots: 0,
             passkey_used: 0,
@@ -5958,8 +6319,17 @@ const AdminTab: React.FC<{
           clear_access: editClearAccess,
           clear_duration_mode: editClearDurMode,
           clear_duration: editClearDuration.trim(),
+          clear_quota_action: editClearQuotaAction,
+          clear_quota_amount: Math.max(0, Number.parseInt(editClearQuotaAmount || '0', 10) || 0),
+          autosetup_access: editAutoAccess,
+          autosetup_duration_mode: editAutoDurMode,
+          autosetup_duration: editAutoDuration.trim(),
+          autosetup_quota_action: editAutoQuotaAction,
+          autosetup_quota_amount: Math.max(0, Number.parseInt(editAutoQuotaAmount || '0', 10) || 0),
           passkey_access: editPasskeyAccess,
           passkey_slots: cleanPkSlots,
+          passkey_quota_action: editPasskeyQuotaAction,
+          passkey_quota_amount: Math.max(0, Number.parseInt(editPasskeyQuotaAmount || '0', 10) || 0),
         }),
       });
       hapticNotify('success');
@@ -6620,52 +6990,161 @@ const AdminTab: React.FC<{
     }
     const primary = cleanedPkgs.find((p) => p.enabled) ?? cleanedPkgs[0];
 
-    if (!inTelegram) {
-      const nextOffer: StarsOffer = {
-        enabled: starsEnabledDraft,
-        stars_price: primary?.stars_price ?? 7,
-        conversions_count: primary?.conversions_count ?? 5,
-        packages: cleanedPkgs,
-        updated_at: Date.now() / 1000,
+      if (!inTelegram) {
+        const nextOffer: StarsOffer = {
+          enabled: starsEnabledDraft,
+          stars_price: primary?.stars_price ?? 7,
+          conversions_count: primary?.conversions_count ?? 5,
+          packages: cleanedPkgs,
+          addons: addonsDraft,
+          updated_at: Date.now() / 1000,
+        };
+        setOverview((prev) => (prev ? { ...prev, stars_settings: nextOffer } : prev));
+        setStarsPackagesDraft(cleanedPkgs);
+        starsDraftDirtyRef.current = false;
+        onStarsOfferUpdate?.(nextOffer);
+        hapticNotify('success');
+        onNotice(
+          `Preview: сохранено пакетов Stars: ${cleanedPkgs.length} (${starsEnabledDraft ? 'приём включён' : 'выключен'}).`
+        );
+        return;
+      }
+
+      setStarsBusy(true);
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          stars_settings: StarsOffer;
+          stars_stats?: StarsStats;
+        }>('/api/webapp/admin/stars/settings', {
+          method: 'POST',
+          body: JSON.stringify({
+            enabled: starsEnabledDraft,
+            packages: cleanedPkgs,
+          }),
+        });
+        starsDraftDirtyRef.current = false;
+        onStarsOfferUpdate?.(res.stars_settings);
+        setStarsEnabledDraft(Boolean(res.stars_settings.enabled));
+        setStarsPackagesDraft(getNormalizedStarsPackages(res.stars_settings));
+        hapticNotify('success');
+        onNotice(
+          `Настройки Stars сохранены (${getNormalizedStarsPackages(res.stars_settings).length} пакетов).`
+        );
+        await loadOverview();
+      } catch (err) {
+        hapticNotify('error');
+        onError(err instanceof Error ? err.message : 'Не удалось сохранить настройки Stars.');
+      } finally {
+        setStarsBusy(false);
+      }
+    };
+
+  const handleUpdateAddonField = (
+    key: AddonFeatureKey,
+    patch: Partial<AddonFeaturePricing>
+  ) => {
+    addonsDraftDirtyRef.current = true;
+    setAddonsDraft((prev) => ({
+      ...prev,
+      [key]: { ...prev[key], ...patch },
+    }));
+  };
+
+  const handleAddAddonPackage = (key: AddonFeatureKey) => {
+    addonsDraftDirtyRef.current = true;
+    setAddonsDraft((prev) => {
+      if (prev[key].packages.length >= 20) {
+        onError('Можно добавить максимум 20 пакетов на функцию.');
+        return prev;
+      }
+      const nextIdx = prev[key].packages.length + 1;
+      return {
+        ...prev,
+        [key]: {
+          ...prev[key],
+          packages: [
+            ...prev[key].packages,
+            {
+              id: `${key}_pkg_${Date.now().toString(36)}_${nextIdx}`,
+              uses_count: 5,
+              stars_price: 30,
+              label: '',
+              enabled: true,
+            },
+          ],
+        },
       };
-      setOverview((prev) => (prev ? { ...prev, stars_settings: nextOffer } : prev));
-      setStarsPackagesDraft(cleanedPkgs);
-      starsDraftDirtyRef.current = false;
-      onStarsOfferUpdate?.(nextOffer);
-      hapticNotify('success');
-      onNotice(
-        `Preview: сохранено пакетов Stars: ${cleanedPkgs.length} (${starsEnabledDraft ? 'приём включён' : 'выключен'}).`
+    });
+  };
+
+  const handleUpdateAddonPackage = (
+    key: AddonFeatureKey,
+    pkgId: string,
+    patch: Partial<AddonPackageItem>
+  ) => {
+    addonsDraftDirtyRef.current = true;
+    setAddonsDraft((prev) => ({
+      ...prev,
+      [key]: {
+        ...prev[key],
+        packages: prev[key].packages.map((p) => (p.id === pkgId ? { ...p, ...patch } : p)),
+      },
+    }));
+  };
+
+  const handleRemoveAddonPackage = (key: AddonFeatureKey, pkgId: string) => {
+    addonsDraftDirtyRef.current = true;
+    setAddonsDraft((prev) => ({
+      ...prev,
+      [key]: {
+        ...prev[key],
+        packages: prev[key].packages.filter((p) => p.id !== pkgId),
+      },
+    }));
+  };
+
+  const handleSaveAddonsSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = normalizeAddonsPricing(addonsDraft);
+    if (!inTelegram) {
+      addonsDraftDirtyRef.current = false;
+      setAddonsDraft(cleaned);
+      setOverview((prev) =>
+        prev && prev.stars_settings
+          ? { ...prev, stars_settings: { ...prev.stars_settings, addons: cleaned } }
+          : prev
       );
+      if (overview?.stars_settings) {
+        onStarsOfferUpdate?.({ ...overview.stars_settings, addons: cleaned });
+      }
+      hapticNotify('success');
+      onNotice('Preview: прайс дополнительных функций сохранён.');
       return;
     }
 
-    setStarsBusy(true);
+    setAddonsBusy(true);
     try {
       const res = await apiFetch<{
         ok: boolean;
         stars_settings: StarsOffer;
-        stars_stats?: StarsStats;
-      }>('/api/webapp/admin/stars/settings', {
+        addons: AddonsPricingConfig;
+      }>('/api/webapp/admin/addons/settings', {
         method: 'POST',
-        body: JSON.stringify({
-          enabled: starsEnabledDraft,
-          packages: cleanedPkgs,
-        }),
+        body: JSON.stringify({ addons: cleaned }),
       });
-      starsDraftDirtyRef.current = false;
+      addonsDraftDirtyRef.current = false;
+      const savedAddons = normalizeAddonsPricing(res.addons ?? res.stars_settings.addons);
+      setAddonsDraft(savedAddons);
       onStarsOfferUpdate?.(res.stars_settings);
-      setStarsEnabledDraft(Boolean(res.stars_settings.enabled));
-      setStarsPackagesDraft(getNormalizedStarsPackages(res.stars_settings));
       hapticNotify('success');
-      onNotice(
-        `Настройки Stars сохранены (${getNormalizedStarsPackages(res.stars_settings).length} пакетов).`
-      );
+      onNotice('Прайс и статусы дополнительных функций сохранены.');
       await loadOverview();
     } catch (err) {
       hapticNotify('error');
-      onError(err instanceof Error ? err.message : 'Не удалось сохранить настройки Stars.');
+      onError(err instanceof Error ? err.message : 'Не удалось сохранить прайс доп. функций.');
     } finally {
-      setStarsBusy(false);
+      setAddonsBusy(false);
     }
   };
 
@@ -6762,12 +7241,13 @@ const AdminTab: React.FC<{
 
       {/* Онлайн-пользователи вынесены в отдельную вкладку «Онлайн» */}
 
-      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-1.5">
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-10 gap-1.5">
         {(
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
             { id: 'online', label: 'Онлайн', icon: Activity },
             { id: 'stars', label: 'Stars ⭐', icon: Star },
+            { id: 'addons', label: 'Прайс', icon: Sparkles },
             { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
             { id: 'proxies', label: 'Прокси', icon: Globe },
             { id: 'errors', label: 'Ошибки', icon: Bug },
@@ -7036,12 +7516,17 @@ const AdminTab: React.FC<{
                           <span className="text-sm font-medium text-white font-mono truncate">{item.label}</span>
                           {item.clear_active ? (
                             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30">
-                              ОЧИСТКА
+                              ОЧИСТКА{item.clear_unlimited ? ' ∞' : ` ${item.clear_quota ?? 0}`}
+                            </span>
+                          ) : null}
+                          {item.autosetup_active ? (
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                              АВТО{item.autosetup_unlimited ? ' ∞' : ` ${item.autosetup_quota ?? 0}`}
                             </span>
                           ) : null}
                           {item.passkey_access ? (
                             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-400/30 tabular-nums">
-                              PASSKEY {item.passkey_used ?? 0}/{item.passkey_slots ?? 1}
+                              PASSKEY {item.passkey_unlimited ? `${item.passkey_used ?? 0}/${item.passkey_slots ?? 1}` : `${item.passkey_quota ?? 0} шт.`}
                             </span>
                           ) : null}
                         </div>
@@ -8687,7 +9172,11 @@ const AdminTab: React.FC<{
                           {pay.stars_paid} ⭐
                         </div>
                         <div className="text-[11px] font-mono text-emerald-300 tabular-nums">
-                          +{pay.conversions_granted} конв.
+                          {pay.kind === 'addon'
+                            ? pay.mode === 'unlimited'
+                              ? `∞ ${pay.feature_key === 'clear' ? 'Очистка' : pay.feature_key === 'passkey' ? 'Passkey' : 'Автонастройка'}`
+                              : `+${pay.amount_granted ?? 1} шт. ${pay.feature_key === 'clear' ? 'Очистка' : pay.feature_key === 'passkey' ? 'Passkey' : 'Автонастройка'}`
+                            : `+${pay.conversions_granted} конв.`}
                         </div>
                       </div>
                     </div>
@@ -8697,6 +9186,220 @@ const AdminTab: React.FC<{
             </div>
           </div>
         </div>
+      ) : null}
+
+      {section === 'addons' ? (
+        <form onSubmit={handleSaveAddonsSettings} className="space-y-4">
+          <div className="liquid-glass rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white inline-flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-amber-300" />
+                Доп. функции / Прайс (Telegram Stars)
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Включение самостоятельной покупки, цена безлимита, фиксированная цена за 1 шт. и пакетные предложения для каждой функции.
+              </p>
+            </div>
+            <button
+              type="submit"
+              disabled={addonsBusy}
+              className="liquid-btn-primary rounded-xl px-4 py-2.5 text-xs font-semibold inline-flex items-center gap-2 min-h-[42px]"
+            >
+              {addonsBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+              Сохранить прайс
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+            {(
+              [
+                { key: 'clear' as const, title: 'Очистка аккаунта', icon: Eraser, accent: 'text-sky-300' },
+                { key: 'passkey' as const, title: 'Создание Passkey', icon: Fingerprint, accent: 'text-rose-300' },
+                { key: 'autosetup' as const, title: 'Автонастройка', icon: ShieldCheck, accent: 'text-emerald-300' },
+              ]
+            ).map(({ key, title, icon: Icon, accent }) => {
+              const cfg = addonsDraft[key];
+              return (
+                <div key={key} className="liquid-glass rounded-2xl p-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Icon className={`h-4 w-4 shrink-0 ${accent}`} />
+                      <h4 className="font-display text-sm font-semibold text-white truncate">{title}</h4>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateAddonField(key, { enabled: !cfg.enabled })}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-semibold border shrink-0 ${
+                        cfg.enabled
+                          ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                          : 'bg-slate-700/50 border-white/10 text-slate-400'
+                      }`}
+                    >
+                      {cfg.enabled ? 'ПРОДАЖА ВКЛ' : 'ТОЛЬКО АДМИН'}
+                    </button>
+                  </div>
+
+                  {/* Безлимитный доступ */}
+                  <div className="liquid-tile rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-white">Безлимит (на срок лицензии)</span>
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateAddonField(key, { unlimited_enabled: !cfg.unlimited_enabled })}
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                          cfg.unlimited_enabled
+                            ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                            : 'bg-slate-700/50 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        {cfg.unlimited_enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={cfg.unlimited_price}
+                        onChange={(e) =>
+                          handleUpdateAddonField(key, {
+                            unlimited_price: Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1),
+                          })
+                        }
+                        className="liquid-input flex-1 rounded-lg px-3 py-1.5 text-xs font-mono min-h-[36px]"
+                        aria-label={`Цена безлимита для ${title}`}
+                      />
+                      <span className="text-xs font-mono text-amber-300 shrink-0">Stars ⭐</span>
+                    </div>
+                  </div>
+
+                  {/* Фиксированная цена за 1 использование */}
+                  <div className="liquid-tile rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-white">Цена за 1 использование</span>
+                      <button
+                        type="button"
+                        onClick={() => handleUpdateAddonField(key, { unit_enabled: !cfg.unit_enabled })}
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                          cfg.unit_enabled
+                            ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                            : 'bg-slate-700/50 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        {cfg.unit_enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={cfg.unit_price}
+                        onChange={(e) =>
+                          handleUpdateAddonField(key, {
+                            unit_price: Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1),
+                          })
+                        }
+                        className="liquid-input flex-1 rounded-lg px-3 py-1.5 text-xs font-mono min-h-[36px]"
+                        aria-label={`Цена за 1 шт. для ${title}`}
+                      />
+                      <span className="text-xs font-mono text-amber-300 shrink-0">Stars ⭐</span>
+                    </div>
+                  </div>
+
+                  {/* Пакеты использований */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">Пакеты использований</span>
+                      <button
+                        type="button"
+                        onClick={() => handleAddAddonPackage(key)}
+                        className="liquid-btn-ghost rounded-lg px-2.5 py-1 text-[11px] inline-flex items-center gap-1 min-h-[30px]"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Добавить
+                      </button>
+                    </div>
+                    {cfg.packages.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 text-center py-2">
+                        Пакетов нет — нажмите «Добавить».
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {cfg.packages.map((pkg) => (
+                          <div key={pkg.id} className="liquid-tile rounded-xl p-2.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateAddonPackage(key, pkg.id, { enabled: !pkg.enabled })}
+                                className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                                  pkg.enabled
+                                    ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                                    : 'bg-slate-700/50 border-white/10 text-slate-400'
+                                }`}
+                              >
+                                {pkg.enabled ? 'АКТИВЕН' : 'СКРЫТ'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveAddonPackage(key, pkg.id)}
+                                className="text-slate-400 hover:text-rose-400 p-1"
+                                aria-label="Удалить пакет"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <label className="block space-y-0.5">
+                                <span className="text-[10px] text-slate-400">Кол-во шт.</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={100000}
+                                  value={pkg.uses_count}
+                                  onChange={(e) =>
+                                    handleUpdateAddonPackage(key, pkg.id, {
+                                      uses_count: Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1),
+                                    })
+                                  }
+                                  className="liquid-input w-full rounded-lg px-2 py-1 text-xs font-mono min-h-[34px]"
+                                />
+                              </label>
+                              <label className="block space-y-0.5">
+                                <span className="text-[10px] text-slate-400">Цена ⭐</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={100000}
+                                  value={pkg.stars_price}
+                                  onChange={(e) =>
+                                    handleUpdateAddonPackage(key, pkg.id, {
+                                      stars_price: Math.max(1, Number.parseInt(e.target.value || '1', 10) || 1),
+                                    })
+                                  }
+                                  className="liquid-input w-full rounded-lg px-2 py-1 text-xs font-mono min-h-[34px]"
+                                />
+                              </label>
+                            </div>
+                            <input
+                              type="text"
+                              placeholder="Подпись (например: Выгодно)"
+                              value={pkg.label ?? ''}
+                              onChange={(e) =>
+                                handleUpdateAddonPackage(key, pkg.id, { label: e.target.value })
+                              }
+                              className="liquid-input w-full rounded-lg px-2 py-1 text-[11px] min-h-[32px]"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </form>
       ) : null}
 
       {editingLicense ? (
@@ -8868,13 +9571,17 @@ const AdminTab: React.FC<{
               ) : null}
             </div>
 
-            {/* Очистка и Passkey */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {/* Независимое управление доп. функциями (безлимит + лимит использований) */}
+            <div className="space-y-2.5">
+              {/* Очистка */}
               <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
                     <Eraser className="h-3.5 w-3.5 text-sky-400" />
-                    Очистка / 2FA
+                    Очистка аккаунта
+                    <span className="text-[10px] font-mono text-slate-400">
+                      (баланс: {editingLicense.current?.clear_quota ?? 0} шт.)
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -8885,15 +9592,15 @@ const AdminTab: React.FC<{
                         : 'bg-slate-700/50 border-white/10 text-slate-400'
                     }`}
                   >
-                    {editClearAccess ? 'ВКЛ' : 'ВЫКЛ'}
+                    {editClearAccess ? 'БЕЗЛИМИТ ВКЛ' : 'БЕЗЛИМИТ ВЫКЛ'}
                   </button>
                 </div>
                 {editClearAccess ? (
-                  <div className="space-y-1.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                     <select
                       value={editClearDurMode}
                       onChange={(e) => setEditClearDurMode(e.target.value as 'keep' | 'clear' | 'set')}
-                      className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-[11px] min-h-[36px]"
+                      className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-[11px] min-h-[34px]"
                     >
                       <option value="keep">Срок без изменений</option>
                       <option value="clear">Бессрочно</option>
@@ -8902,21 +9609,123 @@ const AdminTab: React.FC<{
                     {editClearDurMode === 'set' ? (
                       <input
                         type="text"
-                        placeholder="Например: 14d, 1m"
+                        placeholder="14d, 1m"
                         value={editClearDuration}
                         onChange={(e) => setEditClearDuration(e.target.value)}
-                        className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[36px]"
+                        className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[34px]"
                       />
                     ) : null}
                   </div>
                 ) : null}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={editClearQuotaAction}
+                    onChange={(e) =>
+                      setEditClearQuotaAction(e.target.value as 'keep' | 'add' | 'sub' | 'set' | 'clear')
+                    }
+                    className="liquid-input rounded-lg px-2.5 py-1.5 text-[11px] min-h-[34px]"
+                  >
+                    <option value="keep">Штуки: без изменений</option>
+                    <option value="add">Начислить (+)</option>
+                    <option value="sub">Списать (−)</option>
+                    <option value="set">Задать (=)</option>
+                    <option value="clear">Обнулить (0)</option>
+                  </select>
+                  {editClearQuotaAction !== 'keep' && editClearQuotaAction !== 'clear' ? (
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={editClearQuotaAmount}
+                      onChange={(e) => setEditClearQuotaAmount(e.target.value)}
+                      placeholder="Кол-во"
+                      className="liquid-input rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[34px]"
+                    />
+                  ) : null}
+                </div>
               </div>
 
+              {/* Автонастройка */}
+              <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                    Автонастройка (2FA / Приватность)
+                    <span className="text-[10px] font-mono text-slate-400">
+                      (баланс: {editingLicense.current?.autosetup_quota ?? 0} шт.)
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditAutoAccess((v) => !v)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-semibold border ${
+                      editAutoAccess
+                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                        : 'bg-slate-700/50 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    {editAutoAccess ? 'БЕЗЛИМИТ ВКЛ' : 'БЕЗЛИМИТ ВЫКЛ'}
+                  </button>
+                </div>
+                {editAutoAccess ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <select
+                      value={editAutoDurMode}
+                      onChange={(e) => setEditAutoDurMode(e.target.value as 'keep' | 'clear' | 'set')}
+                      className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-[11px] min-h-[34px]"
+                    >
+                      <option value="keep">Срок без изменений</option>
+                      <option value="clear">Бессрочно</option>
+                      <option value="set">Задать срок</option>
+                    </select>
+                    {editAutoDurMode === 'set' ? (
+                      <input
+                        type="text"
+                        placeholder="14d, 1m"
+                        value={editAutoDuration}
+                        onChange={(e) => setEditAutoDuration(e.target.value)}
+                        className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[34px]"
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={editAutoQuotaAction}
+                    onChange={(e) =>
+                      setEditAutoQuotaAction(e.target.value as 'keep' | 'add' | 'sub' | 'set' | 'clear')
+                    }
+                    className="liquid-input rounded-lg px-2.5 py-1.5 text-[11px] min-h-[34px]"
+                  >
+                    <option value="keep">Штуки: без изменений</option>
+                    <option value="add">Начислить (+)</option>
+                    <option value="sub">Списать (−)</option>
+                    <option value="set">Задать (=)</option>
+                    <option value="clear">Обнулить (0)</option>
+                  </select>
+                  {editAutoQuotaAction !== 'keep' && editAutoQuotaAction !== 'clear' ? (
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={editAutoQuotaAmount}
+                      onChange={(e) => setEditAutoQuotaAmount(e.target.value)}
+                      placeholder="Кол-во"
+                      className="liquid-input rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[34px]"
+                    />
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Passkey */}
               <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
                     <Fingerprint className="h-3.5 w-3.5 text-rose-400" />
                     Passkey
+                    <span className="text-[10px] font-mono text-slate-400">
+                      (баланс: {editingLicense.current?.passkey_quota ?? 0} шт.)
+                    </span>
                   </span>
                   <button
                     type="button"
@@ -8927,17 +9736,18 @@ const AdminTab: React.FC<{
                         : 'bg-slate-700/50 border-white/10 text-slate-400'
                     }`}
                   >
-                    {editPasskeyAccess ? 'ВКЛ' : 'ВЫКЛ'}
+                    {editPasskeyAccess ? 'БЕЗЛИМИТ ВКЛ' : 'БЕЗЛИМИТ ВЫКЛ'}
                   </button>
                 </div>
                 {editPasskeyAccess ? (
                   <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-slate-400 shrink-0">Слоты:</span>
                     <button
                       type="button"
                       onClick={() =>
                         setEditPasskeySlots((v) => String(Math.max(1, (Number.parseInt(v || '1', 10) || 1) - 1)))
                       }
-                      className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[36px]"
+                      className="liquid-btn-ghost rounded-lg px-2.5 py-1 text-xs font-mono min-h-[34px]"
                     >
                       −
                     </button>
@@ -8947,7 +9757,7 @@ const AdminTab: React.FC<{
                       max={1000}
                       value={editPasskeySlots}
                       onChange={(e) => setEditPasskeySlots(e.target.value)}
-                      className="liquid-input flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono text-center min-h-[36px]"
+                      className="liquid-input flex-1 rounded-lg px-2.5 py-1 text-xs font-mono text-center min-h-[34px]"
                       aria-label="Слоты Passkey"
                     />
                     <button
@@ -8955,12 +9765,38 @@ const AdminTab: React.FC<{
                       onClick={() =>
                         setEditPasskeySlots((v) => String(Math.min(1000, (Number.parseInt(v || '1', 10) || 1) + 1)))
                       }
-                      className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[36px]"
+                      className="liquid-btn-ghost rounded-lg px-2.5 py-1 text-xs font-mono min-h-[34px]"
                     >
                       +
                     </button>
                   </div>
                 ) : null}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={editPasskeyQuotaAction}
+                    onChange={(e) =>
+                      setEditPasskeyQuotaAction(e.target.value as 'keep' | 'add' | 'sub' | 'set' | 'clear')
+                    }
+                    className="liquid-input rounded-lg px-2.5 py-1.5 text-[11px] min-h-[34px]"
+                  >
+                    <option value="keep">Штуки: без изменений</option>
+                    <option value="add">Начислить (+)</option>
+                    <option value="sub">Списать (−)</option>
+                    <option value="set">Задать (=)</option>
+                    <option value="clear">Обнулить (0)</option>
+                  </select>
+                  {editPasskeyQuotaAction !== 'keep' && editPasskeyQuotaAction !== 'clear' ? (
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={editPasskeyQuotaAmount}
+                      onChange={(e) => setEditPasskeyQuotaAmount(e.target.value)}
+                      placeholder="Кол-во"
+                      className="liquid-input rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[34px]"
+                    />
+                  ) : null}
+                </div>
               </div>
             </div>
 
@@ -9076,8 +9912,17 @@ const DEFAULT_ACCESS: AccessSummary = {
   converted_count: 0,
   denial_message: '',
   clear_access: false,
+  clear_unlimited: false,
   clear_expires_at: null,
+  clear_quota: 0,
+  autosetup_access: false,
+  autosetup_unlimited: false,
+  autosetup_expires_at: null,
+  autosetup_quota: 0,
   passkey_access: false,
+  passkey_unlimited: false,
+  passkey_expires_at: null,
+  passkey_quota: 0,
   passkey_eligible: false,
   passkey_slots: 0,
   passkey_used: 0,
@@ -9104,6 +9949,86 @@ const DEFAULT_USER_AUTOSETTINGS: UserAutosettings = {
   updated_at: null,
 };
 
+const DEFAULT_ADDONS_PRICING: AddonsPricingConfig = {
+  clear: {
+    enabled: true,
+    unlimited_enabled: true,
+    unlimited_price: 150,
+    unit_enabled: true,
+    unit_price: 8,
+    packages: [
+      { id: 'clear_5', uses_count: 5, stars_price: 30, label: 'Старт', enabled: true },
+      { id: 'clear_20', uses_count: 20, stars_price: 100, label: 'Выгодно', enabled: true },
+    ],
+  },
+  passkey: {
+    enabled: true,
+    unlimited_enabled: true,
+    unlimited_price: 200,
+    unit_enabled: true,
+    unit_price: 15,
+    packages: [
+      { id: 'pk_3', uses_count: 3, stars_price: 35, label: 'Старт', enabled: true },
+      { id: 'pk_10', uses_count: 10, stars_price: 90, label: 'Про', enabled: true },
+    ],
+  },
+  autosetup: {
+    enabled: true,
+    unlimited_enabled: true,
+    unlimited_price: 150,
+    unit_enabled: true,
+    unit_price: 8,
+    packages: [
+      { id: 'auto_5', uses_count: 5, stars_price: 30, label: 'Старт', enabled: true },
+      { id: 'auto_20', uses_count: 20, stars_price: 100, label: 'Выгодно', enabled: true },
+    ],
+  },
+};
+
+function cloneDefaultAddonsPricing(): AddonsPricingConfig {
+  return {
+    clear: {
+      ...DEFAULT_ADDONS_PRICING.clear,
+      packages: DEFAULT_ADDONS_PRICING.clear.packages.map((p) => ({ ...p })),
+    },
+    passkey: {
+      ...DEFAULT_ADDONS_PRICING.passkey,
+      packages: DEFAULT_ADDONS_PRICING.passkey.packages.map((p) => ({ ...p })),
+    },
+    autosetup: {
+      ...DEFAULT_ADDONS_PRICING.autosetup,
+      packages: DEFAULT_ADDONS_PRICING.autosetup.packages.map((p) => ({ ...p })),
+    },
+  };
+}
+
+function normalizeAddonsPricing(raw?: Partial<AddonsPricingConfig> | null): AddonsPricingConfig {
+  const base = cloneDefaultAddonsPricing();
+  if (!raw || typeof raw !== 'object') return base;
+  (['clear', 'passkey', 'autosetup'] as AddonFeatureKey[]).forEach((k) => {
+    const src = raw[k];
+    if (!src || typeof src !== 'object') return;
+    base[k] = {
+      enabled: src.enabled !== undefined ? Boolean(src.enabled) : base[k].enabled,
+      unlimited_enabled:
+        src.unlimited_enabled !== undefined ? Boolean(src.unlimited_enabled) : base[k].unlimited_enabled,
+      unlimited_price: Math.max(1, Number(src.unlimited_price ?? base[k].unlimited_price) || base[k].unlimited_price),
+      unit_enabled: src.unit_enabled !== undefined ? Boolean(src.unit_enabled) : base[k].unit_enabled,
+      unit_price: Math.max(1, Number(src.unit_price ?? base[k].unit_price) || base[k].unit_price),
+      packages: Array.isArray(src.packages)
+        ? src.packages.slice(0, 20).map((p, idx) => ({
+            id: String(p.id || `${k}_pkg_${idx + 1}`),
+            uses_count: Math.max(1, Number(p.uses_count) || 1),
+            stars_price: Math.max(1, Number(p.stars_price) || 1),
+            label: String(p.label ?? '').slice(0, 32),
+            enabled: Boolean(p.enabled ?? true),
+          }))
+        : base[k].packages,
+    };
+  });
+  return base;
+}
+
 const DEFAULT_STARS_OFFER: StarsOffer = {
   enabled: true,
   stars_price: 7,
@@ -9113,6 +10038,7 @@ const DEFAULT_STARS_OFFER: StarsOffer = {
     { id: 'pkg_10', conversions_count: 10, stars_price: 12, label: 'Популярный', enabled: true },
     { id: 'pkg_15', conversions_count: 15, stars_price: 15, label: 'Выгодный', enabled: true },
   ],
+  addons: cloneDefaultAddonsPricing(),
   updated_at: null,
 };
 
@@ -9163,8 +10089,17 @@ const PREVIEW_INITIAL_BOOTSTRAP: BootstrapResponse = {
     converted_count: 14,
     denial_message: '',
     clear_access: true,
+    clear_unlimited: true,
     clear_expires_at: null,
+    clear_quota: 0,
+    autosetup_access: true,
+    autosetup_unlimited: true,
+    autosetup_expires_at: null,
+    autosetup_quota: 0,
     passkey_access: true,
+    passkey_unlimited: true,
+    passkey_expires_at: null,
+    passkey_quota: 0,
     passkey_eligible: true,
     passkey_slots: 999,
     passkey_used: 1,
@@ -9270,6 +10205,7 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [starsBusy, setStarsBusy] = useState(false);
   const [buyingPackageId, setBuyingPackageId] = useState<string | null>(null);
+  const [buyingAddonKey, setBuyingAddonKey] = useState<string | null>(null);
   const [leaderboardBusy, setLeaderboardBusy] = useState(false);
   const [previewLocked, setPreviewLocked] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
@@ -9277,6 +10213,8 @@ export function App() {
     readDismissedAnnouncements()
   );
   const [previewDemoSignal, setPreviewDemoSignal] = useState(0);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloadingName, setDownloadingName] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
@@ -9549,6 +10487,128 @@ export function App() {
       }
     },
     [enabledStarsPackages, handleStarsOfferUpdate, inTelegram, loadBootstrap, showError, showNotice, starsOffer]
+  );
+
+  const handleBuyAddon = useCallback(
+    async (featureKey: AddonFeatureKey, mode: 'unlimited' | 'unit' | 'pkg', packageId?: string) => {
+      const addons = normalizeAddonsPricing(starsOffer.addons);
+      const cfg = addons[featureKey];
+      const titleMap: Record<AddonFeatureKey, string> = {
+        clear: 'Очистить аккаунт',
+        passkey: 'Создать Passkey при входе',
+        autosetup: 'Автонастройка',
+      };
+      const featureTitle = titleMap[featureKey];
+
+      if (!cfg.enabled) {
+        showError(`Покупка функции «${featureTitle}» временно отключена. Её может выдать только администратор.`);
+        return;
+      }
+
+      let previewDesc = '';
+      if (mode === 'unlimited') {
+        if (!cfg.unlimited_enabled) {
+          showError(`Безлимитный тариф для «${featureTitle}» отключён.`);
+          return;
+        }
+        previewDesc = `${cfg.unlimited_price} ⭐ за безлимит`;
+      } else if (mode === 'unit') {
+        if (!cfg.unit_enabled) {
+          showError(`Поштучная покупка для «${featureTitle}» отключена.`);
+          return;
+        }
+        previewDesc = `${cfg.unit_price} ⭐ за 1 исп.`;
+      } else {
+        const pkg = cfg.packages.find((p) => p.id === packageId && p.enabled);
+        if (!pkg) {
+          showError('Выбранный пакет недоступен.');
+          return;
+        }
+        previewDesc = `${pkg.stars_price} ⭐ за ${pkg.uses_count} исп.`;
+      }
+
+      if (!inTelegram) {
+        hapticNotify('success');
+        showNotice(`Preview: откроется счёт Telegram Stars на «${featureTitle}» (${previewDesc}).`);
+        return;
+      }
+
+      setBuyingAddonKey(featureKey);
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          invoice_url: string;
+          stars_offer?: StarsOffer;
+          purchased?: {
+            feature_key: AddonFeatureKey;
+            mode: 'unlimited' | 'unit' | 'pkg';
+            amount: number;
+            stars_price: number;
+          };
+        }>('/api/webapp/stars/create-addon-invoice', {
+          method: 'POST',
+          body: JSON.stringify({
+            feature_key: featureKey,
+            mode,
+            package_id: packageId || undefined,
+          }),
+        });
+        if (res.stars_offer) {
+          handleStarsOfferUpdate(res.stars_offer);
+        }
+        const paidLabel =
+          res.purchased?.mode === 'unlimited'
+            ? 'безлимит'
+            : `+${res.purchased?.amount ?? 1} исп.`;
+        const tg = getTelegramWebApp();
+        if (tg?.openInvoice) {
+          tg.openInvoice(res.invoice_url, async (status) => {
+            if (status === 'paid') {
+              hapticNotify('success');
+              showNotice(`Оплата Stars прошла! Выдаём «${featureTitle}» (${paidLabel})...`);
+              for (const delayMs of [400, 1200, 2200]) {
+                await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+                try {
+                  const fresh = await apiFetch<BootstrapResponse>('/api/webapp/bootstrap');
+                  setBootstrap(fresh);
+                  const acc = fresh.access;
+                  const unlocked =
+                    featureKey === 'clear'
+                      ? Boolean(acc.clear_unlimited || (acc.clear_quota ?? 0) > 0 || acc.clear_access)
+                      : featureKey === 'passkey'
+                        ? Boolean(acc.passkey_unlimited || (acc.passkey_quota ?? 0) > 0 || acc.passkey_access)
+                        : Boolean(acc.autosetup_unlimited || (acc.autosetup_quota ?? 0) > 0 || acc.autosetup_access);
+                  if (unlocked) {
+                    showNotice(`Функция «${featureTitle}» (${paidLabel}) активирована!`);
+                    return;
+                  }
+                } catch {
+                  // Retry polling
+                }
+              }
+              await loadBootstrap();
+            } else if (status === 'cancelled') {
+              showNotice('Оплата Stars отменена.');
+            } else if (status === 'failed') {
+              hapticNotify('error');
+              showError('Не удалось провести оплату Stars. Попробуйте ещё раз.');
+            } else if (status === 'pending') {
+              showNotice('Платёж обрабатывается Telegram. Нажмите «Обновить» через пару секунд.');
+            }
+          });
+        } else if (tg?.openTelegramLink) {
+          tg.openTelegramLink(res.invoice_url);
+        } else {
+          window.location.href = res.invoice_url;
+        }
+      } catch (err) {
+        hapticNotify('error');
+        showError(err instanceof Error ? err.message : 'Не удалось открыть оплату Telegram Stars.');
+      } finally {
+        setBuyingAddonKey(null);
+      }
+    },
+    [handleStarsOfferUpdate, inTelegram, loadBootstrap, showError, showNotice, starsOffer.addons]
   );
 
   const handleDismissAnnouncement = useCallback((ann: AnnouncementItem) => {
@@ -9908,6 +10968,18 @@ export function App() {
                   >
                     {previewLocked ? 'Вернуть доступ' : 'Экран без лицензии'}
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      hapticImpact('light');
+                      setDownloadsOpen(true);
+                    }}
+                    className="liquid-btn-primary rounded-xl px-3 py-1.5 text-xs whitespace-nowrap min-h-[34px] inline-flex items-center gap-1.5"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Скачать файлы
+                  </button>
                 </div>
               </div>
             ) : null}
@@ -10118,6 +11190,9 @@ export function App() {
                     onOpenProxyTab={() => setActiveTab('settings')}
                     onAccessUpdate={handleAccessUpdate}
                     onCleaningStateChange={setActiveClearJob}
+                    starsOffer={starsOffer}
+                    buyingAddonKey={buyingAddonKey}
+                    onBuyAddon={handleBuyAddon}
                     leaderboard={leaderboard}
                     leaderboardBusy={leaderboardBusy}
                     onToggleLeaderboardVisibility={handleToggleLeaderboardVisibility}
@@ -10374,6 +11449,181 @@ export function App() {
                 </button>
               ) : null}
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {!inTelegram && downloadsOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md"
+          onClick={() => setDownloadsOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Скачать обновлённые файлы"
+        >
+          <div
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto crimson-menu-panel rounded-[26px] p-4 sm:p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-rose-500/15 pb-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Download className="h-4 w-4 text-rose-400 shrink-0" />
+                  <h3 className="font-display text-base font-semibold text-white">
+                    Скачать обновлённые файлы
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  Готовые файлы для замены в вашем проекте (бот + Mini App)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDownloadsOpen(false)}
+                aria-label="Закрыть окно"
+                className="crimson-orb-btn rounded-[11px] h-9 w-9 inline-flex items-center justify-center shrink-0"
+              >
+                <X className="h-4 w-4 text-white" />
+              </button>
+            </div>
+
+            {(() => {
+              const handleDirectDownload = async (filename: string, url: string) => {
+                setDownloadingName(filename);
+                try {
+                  const res = await fetch(url, { cache: 'no-store' });
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                  const rawBlob = await res.blob();
+                  const blob = new Blob([rawBlob], { type: 'application/octet-stream' });
+                  const blobUrl = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = blobUrl;
+                  a.download = filename;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+                  hapticNotify('success');
+                  showNotice(`Скачивание файла ${filename} началось.`);
+                } catch {
+                  hapticNotify('error');
+                  showError(`Не удалось скачать ${filename}. Попробуйте ещё раз.`);
+                } finally {
+                  setDownloadingName(null);
+                }
+              };
+
+              const downloadItems = [
+                {
+                  name: 'main.py',
+                  desc: 'Бэкенд бота, продажа доп. функций за Stars, прайс и очистка',
+                  size: 819770,
+                  url: '/downloads/main.py',
+                  icon: FileCode2,
+                },
+                {
+                  name: 'app.tsx',
+                  desc: 'Mini App: покупка доп. функций, раздел Прайс и управление лимитами',
+                  size: 507509,
+                  url: '/downloads/app.tsx',
+                  icon: FileCode2,
+                },
+                {
+                  name: 'app.txt',
+                  desc: 'Копия app.tsx в формате .txt (если нужен текстовый формат)',
+                  size: 507509,
+                  url: '/downloads/app.txt',
+                  icon: FileCode2,
+                },
+                {
+                  name: 'app.css',
+                  desc: 'Стили Blood Crimson и анимация короны лидера #1',
+                  size: 18985,
+                  url: '/downloads/app.css',
+                  icon: Palette,
+                },
+                {
+                  name: 'index.html',
+                  desc: 'Входной HTML с подключением /app.tsx и метаданными',
+                  size: 2014,
+                  url: '/downloads/index.html',
+                  icon: Globe,
+                },
+                {
+                  name: 'metadata.json',
+                  desc: 'Название и описание приложения',
+                  size: 428,
+                  url: '/downloads/metadata.json',
+                  icon: Database,
+                },
+              ];
+
+              return (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    disabled={downloadingName !== null}
+                    onClick={() =>
+                      void handleDirectDownload(
+                        'obsidian_updated_files.zip',
+                        '/downloads/obsidian_updated_files.zip'
+                      )
+                    }
+                    className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[46px]"
+                  >
+                    {downloadingName === 'obsidian_updated_files.zip' ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <FileArchive className="h-4 w-4" />
+                    )}
+                    Скачать всё одним архивом (.zip · {formatBytes(342043)})
+                  </button>
+
+                  <div className="space-y-2">
+                    {downloadItems.map((item) => {
+                      const Icon = item.icon;
+                      const busy = downloadingName === item.name;
+                      return (
+                        <div
+                          key={item.name}
+                          className="liquid-tile rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <Icon className="h-4 w-4 text-rose-300 shrink-0 mt-0.5" />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs sm:text-sm font-semibold text-white">
+                                  {item.name}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                                  {formatBytes(item.size)}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                                {item.desc}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={downloadingName !== null}
+                            onClick={() => void handleDirectDownload(item.name, item.url)}
+                            className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs font-medium inline-flex items-center gap-1.5 min-h-[38px] shrink-0 whitespace-nowrap"
+                          >
+                            {busy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5 text-rose-300" />
+                            )}
+                            Скачать
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       ) : null}
