@@ -1861,8 +1861,12 @@ def get_passkey_quota_for_record(rec: Optional[Dict[str, Any]]) -> int:
         return 0
 
 
-def has_passkey_license_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+def has_passkey_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
     return has_passkey_unlimited_record(rec, now) or get_passkey_quota_for_record(rec) > 0
+
+
+def has_passkey_license_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
+    return has_passkey_access_record(rec, now)
 
 
 def get_passkey_slots_for_record(rec: Optional[Dict[str, Any]]) -> int:
@@ -2407,15 +2411,33 @@ def bind_user_identity(
                 record["quota_burned"] = False
 
             if existing_by_id.get("clear_access"):
+                had_clear = bool(record.get("clear_access", False))
                 record["clear_access"] = True
                 if existing_by_id.get("clear_granted_at"):
                     record["clear_granted_at"] = record.get("clear_granted_at") or existing_by_id.get("clear_granted_at")
                 other_c_exp = existing_by_id.get("clear_expires_at")
                 cur_c_exp = record.get("clear_expires_at")
-                if other_c_exp is None or (cur_c_exp is not None and other_c_exp > cur_c_exp):
+                if not had_clear or other_c_exp is None or (cur_c_exp is not None and other_c_exp > cur_c_exp):
                     record["clear_expires_at"] = other_c_exp
+            other_c_quota = get_clear_quota_for_record(existing_by_id)
+            if other_c_quota > 0:
+                record["clear_quota"] = get_clear_quota_for_record(record) + other_c_quota
+
+            if existing_by_id.get("autosetup_access"):
+                had_auto = bool(record.get("autosetup_access", False))
+                record["autosetup_access"] = True
+                if existing_by_id.get("autosetup_granted_at"):
+                    record["autosetup_granted_at"] = record.get("autosetup_granted_at") or existing_by_id.get("autosetup_granted_at")
+                other_a_exp = existing_by_id.get("autosetup_expires_at")
+                cur_a_exp = record.get("autosetup_expires_at")
+                if not had_auto or other_a_exp is None or (cur_a_exp is not None and other_a_exp > cur_a_exp):
+                    record["autosetup_expires_at"] = other_a_exp
+            other_a_quota = get_autosetup_quota_for_record(existing_by_id)
+            if other_a_quota > 0:
+                record["autosetup_quota"] = get_autosetup_quota_for_record(record) + other_a_quota
 
             if existing_by_id.get("passkey_access"):
+                had_pk = bool(record.get("passkey_access", False))
                 record["passkey_access"] = True
                 record["passkey_slots"] = max(
                     get_passkey_slots_for_record(record),
@@ -2423,6 +2445,13 @@ def bind_user_identity(
                 )
                 if existing_by_id.get("passkey_granted_at"):
                     record["passkey_granted_at"] = record.get("passkey_granted_at") or existing_by_id.get("passkey_granted_at")
+                other_p_exp = existing_by_id.get("passkey_expires_at")
+                cur_p_exp = record.get("passkey_expires_at")
+                if not had_pk or other_p_exp is None or (cur_p_exp is not None and other_p_exp > cur_p_exp):
+                    record["passkey_expires_at"] = other_p_exp
+            other_p_quota = get_passkey_quota_for_record(existing_by_id)
+            if other_p_quota > 0:
+                record["passkey_quota"] = get_passkey_quota_for_record(record) + other_p_quota
 
             licenses_db.remove(existing_by_id)
         record["user_id"] = user_id
