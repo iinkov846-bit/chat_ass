@@ -241,13 +241,22 @@ ui_settings_db: Dict[str, Any] = {
     "clear_rgb_mode": "gradient",
     "updated_at": 0.0,
 }
+DEFAULT_STARS_PACKAGES: List[Dict[str, Any]] = [
+    {"id": "pkg_5", "conversions_count": 5, "stars_price": 7, "label": "Старт", "enabled": True},
+    {"id": "pkg_10", "conversions_count": 10, "stars_price": 12, "label": "Популярный", "enabled": True},
+    {"id": "pkg_15", "conversions_count": 15, "stars_price": 15, "label": "Выгодный", "enabled": True},
+]
 DEFAULT_STARS_SETTINGS: Dict[str, Any] = {
     "enabled": True,
-    "stars_price": 50,
+    "stars_price": 7,
     "conversions_count": 5,
+    "packages": [dict(p) for p in DEFAULT_STARS_PACKAGES],
     "updated_at": 0.0,
 }
-stars_settings_db: Dict[str, Any] = dict(DEFAULT_STARS_SETTINGS)
+stars_settings_db: Dict[str, Any] = {
+    **DEFAULT_STARS_SETTINGS,
+    "packages": [dict(p) for p in DEFAULT_STARS_PACKAGES],
+}
 stars_payments_db: List[Dict[str, Any]] = []
 
 # Временное хранилище активных клиентов Telethon:
@@ -270,6 +279,13 @@ AUTH_SEND_COOLDOWN_SEC = 10
 ONLINE_TTL_SEC = 120.0
 CREATING_TDATA_TTL_SEC = 45.0
 online_users_state: Dict[int, Dict[str, Any]] = {}
+
+# Дневной топ-5 конвертаций строго в памяти (без записи в БД, сбрасывается каждые сутки по UTC)
+daily_conversions_state: Dict[str, Any] = {
+    "day_key": "",
+    "users": {},
+}
+leaderboard_hidden_users: set[int] = set()
 
 _CURRENT_AUTH_LOG_BUFFER: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
     "auth_log_buffer", default=None
@@ -577,20 +593,90 @@ def format_conversions_word(count: int) -> str:
     return "конвертаций"
 
 
+def _normalize_stars_package_item(item: Any, fallback_idx: int = 1) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    try:
+        price = int(item.get("stars_price") or 0)
+    except (TypeError, ValueError):
+        return None
+    try:
+        count = int(item.get("conversions_count") or 0)
+    except (TypeError, ValueError):
+        return None
+    if price < 1 or count < 1:
+        return None
+    price = max(1, min(100000, price))
+    count = max(1, min(100000, count))
+    raw_id = str(item.get("id") or "").strip()
+    pkg_id = re.sub(r"[^a-zA-Z0-9_-]", "", raw_id)[:32] or f"pkg_{count}_{price}_{fallback_idx}"
+    label = str(item.get("label") or "").strip()[:32]
+    enabled = bool(item.get("enabled", True))
+    return {
+        "id": pkg_id,
+        "conversions_count": count,
+        "stars_price": price,
+        "label": label,
+        "enabled": enabled,
+    }
+
+
 def normalize_stars_settings(raw: Any) -> Dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
     enabled = bool(data.get("enabled", True))
-    try:
-        stars_price = int(data.get("stars_price") or DEFAULT_STARS_SETTINGS["stars_price"])
-    except (TypeError, ValueError):
-        stars_price = int(DEFAULT_STARS_SETTINGS["stars_price"])
-    stars_price = max(1, min(100000, stars_price))
 
-    try:
-        conversions_count = int(data.get("conversions_count") or DEFAULT_STARS_SETTINGS["conversions_count"])
-    except (TypeError, ValueError):
-        conversions_count = int(DEFAULT_STARS_SETTINGS["conversions_count"])
-    conversions_count = max(1, min(100000, conversions_count))
+    raw_packages = data.get("packages")
+    packages: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if isinstance(raw_packages, list):
+        for idx, item in enumerate(raw_packages[:20], start=1):
+            norm = _normalize_stars_package_item(item, idx)
+            if norm is None:
+                continue
+            base_id = norm["id"]
+            unique_id = base_id
+            suffix = 2
+            while unique_id in seen_ids:
+                unique_id = f"{base_id[:28]}_{suffix}"
+                suffix += 1
+            norm["id"] = unique_id
+            seen_ids.add(unique_id)
+            packages.append(norm)
+    else:
+        # Автоматическая миграция со старого одиночного формата stars_settings.json
+        legacy_price = data.get("stars_price")
+        legacy_count = data.get("conversions_count")
+        if legacy_price is not None and legacy_count is not None:
+            try:
+                lp = max(1, min(100000, int(legacy_price)))
+                lc = max(1, min(100000, int(legacy_count)))
+                packages.append(
+                    {
+                        "id": f"pkg_{lc}",
+                        "conversions_count": lc,
+                        "stars_price": lp,
+                        "label": "Базовый",
+                        "enabled": True,
+                    }
+                )
+            except (TypeError, ValueError):
+                packages = [dict(p) for p in DEFAULT_STARS_PACKAGES]
+        else:
+            packages = [dict(p) for p in DEFAULT_STARS_PACKAGES]
+
+    primary = next((p for p in packages if p.get("enabled")), packages[0] if packages else None)
+    if primary is not None:
+        stars_price = int(primary["stars_price"])
+        conversions_count = int(primary["conversions_count"])
+    else:
+        try:
+            stars_price = max(1, min(100000, int(data.get("stars_price") or DEFAULT_STARS_SETTINGS["stars_price"])))
+        except (TypeError, ValueError):
+            stars_price = int(DEFAULT_STARS_SETTINGS["stars_price"])
+        try:
+            conversions_count = max(1, min(100000, int(data.get("conversions_count") or DEFAULT_STARS_SETTINGS["conversions_count"])))
+        except (TypeError, ValueError):
+            conversions_count = int(DEFAULT_STARS_SETTINGS["conversions_count"])
 
     try:
         updated_at = float(data.get("updated_at") or 0.0)
@@ -601,6 +687,7 @@ def normalize_stars_settings(raw: Any) -> Dict[str, Any]:
         "enabled": enabled,
         "stars_price": stars_price,
         "conversions_count": conversions_count,
+        "packages": packages,
         "updated_at": updated_at,
     }
 
@@ -719,8 +806,28 @@ def serialize_stars_offer() -> Dict[str, Any]:
         "enabled": cfg["enabled"],
         "stars_price": cfg["stars_price"],
         "conversions_count": cfg["conversions_count"],
+        "packages": [dict(p) for p in cfg.get("packages", [])],
         "updated_at": cfg["updated_at"],
     }
+
+
+def get_enabled_stars_packages() -> List[Dict[str, Any]]:
+    offer = serialize_stars_offer()
+    if not offer["enabled"]:
+        return []
+    return [p for p in offer.get("packages", []) if p.get("enabled")]
+
+
+def find_stars_package(package_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    enabled_pkgs = get_enabled_stars_packages()
+    if not enabled_pkgs:
+        return None
+    if package_id:
+        pid = str(package_id).strip()
+        for p in enabled_pkgs:
+            if str(p.get("id")) == pid:
+                return p
+    return enabled_pkgs[0]
 
 
 def get_stars_stats() -> Dict[str, Any]:
@@ -928,6 +1035,92 @@ def get_online_stats_snapshot() -> Dict[str, Any]:
         "online_miniapp": sum(1 for u in online_users_out if u["in_miniapp"]),
         "online_creating_tdata": sum(1 for u in online_users_out if u["creating_tdata"]),
         "online_users": online_users_out[:30],
+    }
+
+
+def _get_current_day_key() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _ensure_daily_leaderboard_fresh() -> str:
+    day_key = _get_current_day_key()
+    if daily_conversions_state.get("day_key") != day_key:
+        daily_conversions_state["day_key"] = day_key
+        daily_conversions_state["users"] = {}
+    return day_key
+
+
+def _resolve_display_name(
+    user_id: int,
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+) -> str:
+    clean_name = str(full_name or "").strip()[:48]
+    if clean_name:
+        return clean_name
+    st = online_users_state.get(user_id) or {}
+    if st.get("full_name"):
+        return str(st["full_name"]).strip()[:48]
+    known = known_users_db.get(str(user_id)) or {}
+    if known.get("full_name"):
+        return str(known["full_name"]).strip()[:48]
+    clean_uname = str(username or st.get("username") or known.get("username") or "").strip().lstrip("@")
+    if clean_uname:
+        return f"@{clean_uname}"[:48]
+    return f"User #{user_id}"
+
+
+def record_daily_conversion(
+    user_id: int,
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+    count: int = 1,
+) -> None:
+    if user_id <= 0 or count <= 0:
+        return
+    _ensure_daily_leaderboard_fresh()
+    users_map: Dict[int, Dict[str, Any]] = daily_conversions_state["users"]
+    prev = users_map.get(int(user_id)) or {}
+    display_name = _resolve_display_name(int(user_id), username=username, full_name=full_name)
+    users_map[int(user_id)] = {
+        "count": int(prev.get("count") or 0) + int(count),
+        "name": display_name or prev.get("name") or f"User #{user_id}",
+        "username": (str(username).strip().lstrip("@") if username else prev.get("username")),
+        "updated_at": time.time(),
+    }
+
+
+def serialize_daily_leaderboard(viewer_uid: Optional[int] = None) -> Dict[str, Any]:
+    day_key = _ensure_daily_leaderboard_fresh()
+    users_map: Dict[int, Dict[str, Any]] = daily_conversions_state["users"]
+    sorted_items = sorted(
+        users_map.items(),
+        key=lambda kv: (-int(kv[1].get("count") or 0), float(kv[1].get("updated_at") or 0.0)),
+    )
+    top_out: List[Dict[str, Any]] = []
+    for rank, (uid, info) in enumerate(sorted_items[:5], start=1):
+        is_hidden = int(uid) in leaderboard_hidden_users
+        is_me = viewer_uid is not None and int(uid) == int(viewer_uid)
+        display_name = "Скрытый пользователь" if is_hidden else (
+            str(info.get("name") or "").strip()
+            or _resolve_display_name(int(uid), info.get("username"))
+        )
+        top_out.append(
+            {
+                "rank": rank,
+                "name": display_name,
+                "is_hidden": is_hidden,
+                "is_me": is_me,
+                "conversions": int(info.get("count") or 0),
+            }
+        )
+    my_entry = users_map.get(int(viewer_uid)) if viewer_uid is not None else None
+    return {
+        "total_users": len(get_broadcast_recipient_ids()),
+        "day_key": day_key,
+        "my_hidden": (int(viewer_uid) in leaderboard_hidden_users) if viewer_uid is not None else False,
+        "my_conversions_today": int((my_entry or {}).get("count") or 0),
+        "top": top_out,
     }
 
 
@@ -1906,17 +2099,29 @@ def build_no_access_text(user_id: int) -> str:
 
 
 def append_stars_offer_hint(text: str) -> str:
-    offer = serialize_stars_offer()
-    if not offer["enabled"]:
+    pkgs = get_enabled_stars_packages()
+    if not pkgs:
         return text
-    cnt = offer["conversions_count"]
-    price = offer["stars_price"]
-    word = format_conversions_word(cnt)
-    return (
-        f"{text}\n\n"
-        f"⭐ <b>Быстрая покупка за Telegram Stars:</b>\n"
-        f"Вы можете прямо сейчас купить <b>{cnt}</b> {word} за <b>{price} ⭐</b> — нажмите кнопку ниже."
-    )
+    if len(pkgs) == 1:
+        cnt = int(pkgs[0]["conversions_count"])
+        price = int(pkgs[0]["stars_price"])
+        word = format_conversions_word(cnt)
+        return (
+            f"{text}\n\n"
+            f"⭐ <b>Быстрая покупка за Telegram Stars:</b>\n"
+            f"Вы можете прямо сейчас купить <b>{cnt}</b> {word} за <b>{price} ⭐</b> — нажмите кнопку ниже."
+        )
+    lines = [
+        f"{text}\n\n⭐ <b>Быстрая покупка за Telegram Stars:</b>",
+    ]
+    for p in pkgs:
+        cnt = int(p["conversions_count"])
+        price = int(p["stars_price"])
+        word = format_conversions_word(cnt)
+        lbl = f" ({html.escape(str(p['label']))})" if p.get("label") else ""
+        lines.append(f"• <b>{cnt}</b> {word} — <b>{price} ⭐</b>{lbl}")
+    lines.append("Выберите подходящий пакет кнопкой ниже:")
+    return "\n".join(lines)
 
 
 def build_denial_text(user_id: int, status: str, record: Optional[Dict[str, Any]]) -> str:
@@ -1995,6 +2200,7 @@ def record_user_conversion(
     """
     if count <= 0:
         return True, None
+    record_daily_conversion(int(user_id), username=username, count=int(count))
     if user_id == OWNER_ID:
         return True, None
 
@@ -2857,13 +3063,14 @@ def get_admin_back_keyboard(back_cb: str = "admin_panel", back_text: str = "🛠
 
 def get_support_only_keyboard() -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
-    offer = serialize_stars_offer()
-    if offer["enabled"]:
+    pkgs = get_enabled_stars_packages()
+    for p in pkgs:
+        lbl = f" · {p['label']}" if p.get("label") else ""
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"⭐ Купить {offer['conversions_count']} конв. за {offer['stars_price']} ⭐",
-                    callback_data="buy_stars_conversions",
+                    text=f"⭐ {p['conversions_count']} конв. за {p['stars_price']} ⭐{lbl}",
+                    callback_data=f"buy_stars_pkg:{p['id']}",
                 )
             ]
         )
@@ -2881,17 +3088,23 @@ def build_admin_stars_text() -> str:
     offer = serialize_stars_offer()
     stats = get_stars_stats()
     status_str = "🟢 Включена" if offer["enabled"] else "🔴 Выключена"
-    word = format_conversions_word(offer["conversions_count"])
+    pkgs = offer.get("packages", [])
+    pkg_lines = []
+    for p in pkgs:
+        mark = "🟢" if p.get("enabled") else "⚪️"
+        word = format_conversions_word(int(p["conversions_count"]))
+        lbl = f" ({html.escape(str(p['label']))})" if p.get("label") else ""
+        pkg_lines.append(f"  {mark} <b>{p['conversions_count']}</b> {word} — <b>{p['stars_price']} ⭐</b>{lbl}")
+    pkg_block = "\n".join(pkg_lines) if pkg_lines else "  <i>Пакеты не настроены</i>"
     return (
         "⭐ <b>Настройка оплаты за Telegram Stars</b>\n\n"
         f"• Статус покупки: <b>{status_str}</b>\n"
-        f"• Цена: <b>{offer['stars_price']} ⭐</b>\n"
-        f"• Выдаётся за оплату: <b>{offer['conversions_count']}</b> {word} (бессрочно)\n\n"
+        f"• Пакеты ({len(pkgs)}):\n{pkg_block}\n\n"
         f"📊 <b>Статистика оплат:</b>\n"
         f"• Успешных покупок: <b>{stats['payments_count']}</b>\n"
         f"• Получено Stars: <b>{stats['total_stars']} ⭐</b>\n"
         f"• Выдано конвертаций: <b>{stats['total_conversions']} шт.</b>\n\n"
-        "ℹ️ <i>Пользователи без активной лицензии видят кнопку покупки Stars на экране доступа и через команду /buy.</i>"
+        "ℹ️ <i>Добавлять, редактировать и удалять пакеты можно в Mini App (Админ-панель → Stars ⭐).</i>"
     )
 
 
@@ -6287,8 +6500,13 @@ async def process_admin_stars_price_input(message: Message, state: FSMContext):
             reply_markup=get_admin_back_keyboard("admin_stars", "❌ Отмена"),
         )
         return
-    stars_settings_db["stars_price"] = int(raw)
-    stars_settings_db["updated_at"] = time.time()
+    cfg_norm = normalize_stars_settings(stars_settings_db)
+    if cfg_norm["packages"]:
+        cfg_norm["packages"][0]["stars_price"] = int(raw)
+    cfg_norm["stars_price"] = int(raw)
+    cfg_norm["updated_at"] = time.time()
+    stars_settings_db.clear()
+    stars_settings_db.update(normalize_stars_settings(cfg_norm))
     save_stars_settings_db()
     await state.clear()
     await enter_menu_mode(state)
@@ -6329,8 +6547,13 @@ async def process_admin_stars_count_input(message: Message, state: FSMContext):
             reply_markup=get_admin_back_keyboard("admin_stars", "❌ Отмена"),
         )
         return
-    stars_settings_db["conversions_count"] = int(raw)
-    stars_settings_db["updated_at"] = time.time()
+    cfg_norm = normalize_stars_settings(stars_settings_db)
+    if cfg_norm["packages"]:
+        cfg_norm["packages"][0]["conversions_count"] = int(raw)
+    cfg_norm["conversions_count"] = int(raw)
+    cfg_norm["updated_at"] = time.time()
+    stars_settings_db.clear()
+    stars_settings_db.update(normalize_stars_settings(cfg_norm))
     save_stars_settings_db()
     await state.clear()
     await enter_menu_mode(state)
@@ -7838,9 +8061,12 @@ async def cmd_start(message: Message, state: FSMContext):
     )
 
 
-async def send_stars_conversions_invoice(target_message: Message, user_id: int) -> None:
+async def send_stars_conversions_invoice(
+    target_message: Message, user_id: int, package_id: Optional[str] = None
+) -> None:
     offer = serialize_stars_offer()
-    if not offer["enabled"]:
+    pkgs = get_enabled_stars_packages()
+    if not offer["enabled"] or not pkgs:
         await target_message.answer(
             "⏸ Покупка конвертаций за Telegram Stars временно отключена администратором.\n"
             f"Обратитесь к {html.escape(ADMIN_CONTACT)} или в поддержку.",
@@ -7850,13 +8076,22 @@ async def send_stars_conversions_invoice(target_message: Message, user_id: int) 
         )
         return
 
-    price = int(offer["stars_price"])
-    count = int(offer["conversions_count"])
+    pkg = find_stars_package(package_id)
+    if not pkg:
+        await target_message.answer(
+            "⚠️ Выбранный пакет недоступен. Выберите актуальный пакет ниже:",
+            reply_markup=get_support_only_keyboard(),
+        )
+        return
+
+    price = int(pkg["stars_price"])
+    count = int(pkg["conversions_count"])
     word = format_conversions_word(count)
+    label_suffix = f" ({pkg['label']})" if pkg.get("label") else ""
     payload = f"stars_conv:{user_id}:{price}:{count}:{secrets.token_hex(4)}"
 
     await target_message.answer_invoice(
-        title=f"Пакет {count} конв.",
+        title=f"Пакет {count} конв.{label_suffix}",
         description=f"Пополнение лимита бота: +{count} {word} без ограничения по сроку.",
         payload=payload,
         provider_token="",
@@ -7870,6 +8105,13 @@ async def cmd_buy_stars(message: Message, state: FSMContext):
     if not message.from_user:
         return
     track_known_user(message.from_user.id, message.from_user.username, message.from_user.full_name)
+    pkgs = get_enabled_stars_packages()
+    if len(pkgs) > 1:
+        await message.answer(
+            append_stars_offer_hint("⭐️ <b>Покупка конвертаций за Telegram Stars</b>"),
+            reply_markup=get_support_only_keyboard(),
+        )
+        return
     await send_stars_conversions_invoice(message, message.from_user.id)
 
 
@@ -7880,6 +8122,16 @@ async def process_buy_stars_conversions(callback: CallbackQuery, state: FSMConte
     track_known_user(callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
     await callback.answer()
     await send_stars_conversions_invoice(callback.message, callback.from_user.id)
+
+
+@router.callback_query(F.data.startswith("buy_stars_pkg:"), StateFilter("*"))
+async def process_buy_stars_package(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not callback.message:
+        return
+    track_known_user(callback.from_user.id, callback.from_user.username, callback.from_user.full_name)
+    pkg_id = (callback.data or "").split(":", 1)[1].strip()
+    await callback.answer()
+    await send_stars_conversions_invoice(callback.message, callback.from_user.id, package_id=pkg_id)
 
 
 @router.pre_checkout_query()
@@ -14157,25 +14409,66 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "admin_contact": ADMIN_CONTACT,
                 "open_ticket_id": int(open_t["ticket_id"]) if open_t else None,
                 "stars_offer": serialize_stars_offer(),
+                "leaderboard": serialize_daily_leaderboard(uid),
+            }
+        )
+
+    async def handle_stats_leaderboard(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        return web.json_response(serialize_daily_leaderboard(uid))
+
+    async def handle_stats_visibility(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        if "hidden" in body:
+            hidden_flag = bool(body["hidden"])
+        else:
+            hidden_flag = uid not in leaderboard_hidden_users
+        if hidden_flag:
+            leaderboard_hidden_users.add(uid)
+        else:
+            leaderboard_hidden_users.discard(uid)
+        return web.json_response(
+            {
+                "ok": True,
+                "hidden": hidden_flag,
+                "leaderboard": serialize_daily_leaderboard(uid),
             }
         )
 
     async def handle_stars_create_invoice(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=False)
         uid = int(user["id"])
+        body: Dict[str, Any] = {}
+        try:
+            if request.can_read_body:
+                body = await read_json_body(request)
+        except Exception:
+            body = {}
+        package_id = str(body.get("package_id") or "").strip() or None
         offer = serialize_stars_offer()
-        if not offer["enabled"]:
+        pkgs = get_enabled_stars_packages()
+        if not offer["enabled"] or not pkgs:
             return web.json_response(
                 {"error": "Покупка конвертаций за Telegram Stars временно отключена."},
                 status=400,
             )
-        price = int(offer["stars_price"])
-        count = int(offer["conversions_count"])
+        pkg = find_stars_package(package_id)
+        if not pkg:
+            return web.json_response(
+                {"error": "Выбранный пакет Stars недоступен."},
+                status=400,
+            )
+        price = int(pkg["stars_price"])
+        count = int(pkg["conversions_count"])
         word = format_conversions_word(count)
+        label_suffix = f" ({pkg['label']})" if pkg.get("label") else ""
         payload = f"stars_conv:{uid}:{price}:{count}:{secrets.token_hex(4)}"
         try:
             invoice_url = await bot.create_invoice_link(
-                title=f"Пакет {count} конв.",
+                title=f"Пакет {count} конв.{label_suffix}",
                 description=f"Пополнение лимита бота: +{count} {word} без ограничения по сроку.",
                 payload=payload,
                 provider_token="",
@@ -14192,6 +14485,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             {
                 "ok": True,
                 "invoice_url": invoice_url,
+                "selected_package": pkg,
                 "stars_offer": offer,
             }
         )
@@ -15697,32 +15991,97 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         current = serialize_stars_offer()
         enabled = bool(body["enabled"]) if "enabled" in body else current["enabled"]
 
-        stars_price = current["stars_price"]
-        if "stars_price" in body:
-            try:
-                stars_price = int(body["stars_price"])
-            except (TypeError, ValueError):
-                return web.json_response({"error": "Цена в звёздах должна быть целым числом."}, status=400)
-            if stars_price < 1 or stars_price > 100000:
-                return web.json_response({"error": "Цена в звёздах должна быть от 1 до 100000."}, status=400)
+        packages_out = [dict(p) for p in current.get("packages", [])]
+        if "packages" in body:
+            raw_pkgs = body.get("packages")
+            if not isinstance(raw_pkgs, list):
+                return web.json_response({"error": "Список пакетов Stars должен быть массивом."}, status=400)
+            if len(raw_pkgs) > 20:
+                return web.json_response({"error": "Максимум 20 пакетов Stars."}, status=400)
+            cleaned_pkgs: List[Dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for idx, item in enumerate(raw_pkgs, start=1):
+                if not isinstance(item, dict):
+                    return web.json_response({"error": f"Некорректный пакет #{idx}."}, status=400)
+                try:
+                    p_price = int(item.get("stars_price"))
+                    p_count = int(item.get("conversions_count"))
+                except (TypeError, ValueError):
+                    return web.json_response(
+                        {"error": f"В пакете #{idx} цена и количество должны быть целыми числами."},
+                        status=400,
+                    )
+                if p_price < 1 or p_price > 100000:
+                    return web.json_response(
+                        {"error": f"В пакете #{idx} цена должна быть от 1 до 100000 ⭐."},
+                        status=400,
+                    )
+                if p_count < 1 or p_count > 100000:
+                    return web.json_response(
+                        {"error": f"В пакете #{idx} количество должно быть от 1 до 100000."},
+                        status=400,
+                    )
+                raw_id = str(item.get("id") or "").strip()
+                pkg_id = re.sub(r"[^a-zA-Z0-9_-]", "", raw_id)[:32] or f"pkg_{p_count}_{p_price}_{idx}"
+                base_id = pkg_id
+                suffix = 2
+                while pkg_id in seen_ids:
+                    pkg_id = f"{base_id[:28]}_{suffix}"
+                    suffix += 1
+                seen_ids.add(pkg_id)
+                cleaned_pkgs.append(
+                    {
+                        "id": pkg_id,
+                        "conversions_count": p_count,
+                        "stars_price": p_price,
+                        "label": str(item.get("label") or "").strip()[:32],
+                        "enabled": bool(item.get("enabled", True)),
+                    }
+                )
+            packages_out = cleaned_pkgs
+        else:
+            stars_price = current["stars_price"]
+            if "stars_price" in body:
+                try:
+                    stars_price = int(body["stars_price"])
+                except (TypeError, ValueError):
+                    return web.json_response({"error": "Цена в звёздах должна быть целым числом."}, status=400)
+                if stars_price < 1 or stars_price > 100000:
+                    return web.json_response({"error": "Цена в звёздах должна быть от 1 до 100000."}, status=400)
+            conversions_count = current["conversions_count"]
+            if "conversions_count" in body:
+                try:
+                    conversions_count = int(body["conversions_count"])
+                except (TypeError, ValueError):
+                    return web.json_response({"error": "Количество конвертаций должно быть целым числом."}, status=400)
+                if conversions_count < 1 or conversions_count > 100000:
+                    return web.json_response({"error": "Количество конвертаций должно быть от 1 до 100000."}, status=400)
+            if packages_out:
+                packages_out[0]["stars_price"] = stars_price
+                packages_out[0]["conversions_count"] = conversions_count
+            else:
+                packages_out = [
+                    {
+                        "id": f"pkg_{conversions_count}",
+                        "conversions_count": conversions_count,
+                        "stars_price": stars_price,
+                        "label": "Базовый",
+                        "enabled": True,
+                    }
+                ]
 
-        conversions_count = current["conversions_count"]
-        if "conversions_count" in body:
-            try:
-                conversions_count = int(body["conversions_count"])
-            except (TypeError, ValueError):
-                return web.json_response({"error": "Количество конвертаций должно быть целым числом."}, status=400)
-            if conversions_count < 1 or conversions_count > 100000:
-                return web.json_response({"error": "Количество конвертаций должно быть от 1 до 100000."}, status=400)
-
-        stars_settings_db.update(
+        primary = next((p for p in packages_out if p.get("enabled")), packages_out[0] if packages_out else None)
+        next_cfg = normalize_stars_settings(
             {
                 "enabled": enabled,
-                "stars_price": stars_price,
-                "conversions_count": conversions_count,
+                "stars_price": primary["stars_price"] if primary else current["stars_price"],
+                "conversions_count": primary["conversions_count"] if primary else current["conversions_count"],
+                "packages": packages_out,
                 "updated_at": time.time(),
             }
         )
+        stars_settings_db.clear()
+        stars_settings_db.update(next_cfg)
         save_stars_settings_db()
         return web.json_response(
             {
@@ -15982,6 +16341,144 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         licenses_db.remove(rec)
         save_licenses_db()
         return web.json_response({"ok": True})
+
+    async def handle_admin_license_update(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        uid, uname = parse_target_str(str(body.get("target") or ""))
+        if uid is None and uname is None:
+            return web.json_response({"error": "Укажите корректный Telegram ID или @username."}, status=400)
+
+        now = time.time()
+        rec = find_license_record(user_id=uid, username=uname)
+        if not rec:
+            rec = {
+                "user_id": uid,
+                "username": uname,
+                "granted_at": now,
+                "expires_at": None,
+                "duration_label": "",
+                "notified_expired": False,
+                "quota_remaining": 0,
+                "quota_expires_at": None,
+                "quota_duration_label": "",
+                "notified_quota_expired": False,
+                "notified_quota_exhausted": False,
+                "quota_burned": False,
+                "ever_had_quota": False,
+                "converted_count": 0,
+                "clear_access": False,
+                "clear_granted_at": None,
+                "clear_expires_at": None,
+                "passkey_access": False,
+                "passkey_slots": 1,
+                "passkey_granted_at": None,
+            }
+            licenses_db.append(rec)
+        else:
+            if uid is not None and rec.get("user_id") is None:
+                rec["user_id"] = uid
+            if uname is not None and not rec.get("username"):
+                rec["username"] = uname
+
+        # Subscription edit
+        sub_action = str(body.get("sub_action") or "keep").strip().lower()
+        if sub_action == "clear":
+            rec["expires_at"] = None
+            rec["duration_label"] = ""
+            rec["notified_expired"] = False
+        elif sub_action in ("add", "set"):
+            sub_dur = str(body.get("sub_duration") or "").strip()
+            if not sub_dur:
+                return web.json_response({"error": "Укажите срок подписки (например 7d, 1m, 12h)."}, status=400)
+            base_ts = rec["expires_at"] if (sub_action == "add" and has_active_subscription(rec, now)) else now
+            new_exp, norm_lbl = parse_duration(sub_dur, base_ts=base_ts)
+            if new_exp is None or norm_lbl is None:
+                return web.json_response({"error": "Неверный формат срока подписки (например 7d, 1m, 12h)."}, status=400)
+            rec["expires_at"] = new_exp
+            rec["duration_label"] = norm_lbl
+            rec["notified_expired"] = False
+
+        # Quota edit
+        quota_action = str(body.get("quota_action") or "keep").strip().lower()
+        if quota_action == "clear":
+            rec["quota_remaining"] = 0
+            rec["quota_expires_at"] = None
+            rec["quota_duration_label"] = ""
+            rec["notified_quota_expired"] = False
+            rec["notified_quota_exhausted"] = False
+        elif quota_action in ("set", "add"):
+            try:
+                q_amt = int(body.get("quota_amount") if body.get("quota_amount") is not None else -1)
+            except (TypeError, ValueError):
+                q_amt = -1
+            if q_amt < 0 or q_amt > 1000000:
+                return web.json_response({"error": "Количество конвертаций должно быть от 0 до 1000000."}, status=400)
+            if quota_action == "set":
+                rec["quota_remaining"] = q_amt
+            else:
+                prev_q = int(rec.get("quota_remaining") or 0) if has_active_quota(rec, now) else 0
+                rec["quota_remaining"] = min(1000000, prev_q + q_amt)
+            if rec["quota_remaining"] > 0:
+                rec["ever_had_quota"] = True
+                rec["quota_burned"] = False
+                rec["notified_quota_expired"] = False
+                rec["notified_quota_exhausted"] = False
+
+        q_dur_mode = str(body.get("quota_duration_mode") or "keep").strip().lower()
+        if q_dur_mode == "clear":
+            rec["quota_expires_at"] = None
+            rec["quota_duration_label"] = ""
+        elif q_dur_mode == "set":
+            q_dur = str(body.get("quota_duration") or "").strip()
+            if not q_dur:
+                rec["quota_expires_at"] = None
+                rec["quota_duration_label"] = ""
+            else:
+                new_q_exp, norm_q_lbl = parse_duration(q_dur, base_ts=now)
+                if new_q_exp is None or norm_q_lbl is None:
+                    return web.json_response({"error": "Неверный формат срока квоты (например 2h, 7d, 1m)."}, status=400)
+                rec["quota_expires_at"] = new_q_exp
+                rec["quota_duration_label"] = norm_q_lbl
+
+        # Clear / autosetup access edit
+        if body.get("clear_access") is not None:
+            enable_clear = bool(body.get("clear_access"))
+            rec["clear_access"] = enable_clear
+            if enable_clear:
+                rec["clear_granted_at"] = rec.get("clear_granted_at") or now
+                c_dur_mode = str(body.get("clear_duration_mode") or "keep").strip().lower()
+                if c_dur_mode == "clear":
+                    rec["clear_expires_at"] = None
+                elif c_dur_mode == "set":
+                    c_dur = str(body.get("clear_duration") or "").strip()
+                    if not c_dur:
+                        rec["clear_expires_at"] = None
+                    else:
+                        new_c_exp, _ = parse_duration(c_dur, base_ts=now)
+                        if new_c_exp is None:
+                            return web.json_response({"error": "Неверный формат срока очистки (например 14d, 1m)."}, status=400)
+                        rec["clear_expires_at"] = new_c_exp
+            else:
+                rec["clear_expires_at"] = None
+
+        # Passkey access edit
+        if body.get("passkey_access") is not None:
+            enable_pk = bool(body.get("passkey_access"))
+            rec["passkey_access"] = enable_pk
+            if enable_pk:
+                rec["passkey_granted_at"] = rec.get("passkey_granted_at") or now
+                try:
+                    pk_slots = int(body.get("passkey_slots") if body.get("passkey_slots") is not None else (rec.get("passkey_slots") or 1))
+                except (TypeError, ValueError):
+                    pk_slots = 1
+                if pk_slots < 1 or pk_slots > 1000:
+                    return web.json_response({"error": "Количество слотов Passkey должно быть от 1 до 1000."}, status=400)
+                rec["passkey_slots"] = pk_slots
+
+        save_licenses_db()
+        target_label = re.sub(r"<[^>]+>", "", format_target_label(rec))
+        return web.json_response({"ok": True, "message": f"Лицензия {target_label} обновлена."})
 
     async def handle_admin_license_clean(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
@@ -16600,6 +17097,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/webapp/health", handle_health)
     app.router.add_get("/api/webapp/bootstrap", handle_bootstrap)
     app.router.add_post("/api/webapp/ping", handle_webapp_ping)
+    app.router.add_get("/api/webapp/stats/leaderboard", handle_stats_leaderboard)
+    app.router.add_post("/api/webapp/stats/visibility", handle_stats_visibility)
     app.router.add_post("/api/webapp/auth/send-code", handle_auth_send_code)
     app.router.add_post("/api/webapp/auth/resend-code", handle_auth_resend_code)
     app.router.add_post("/api/webapp/auth/switch-api", handle_auth_switch_api)
@@ -16637,6 +17136,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/license/amount", handle_admin_license_amount)
     app.router.add_post("/api/webapp/admin/license/clear", handle_admin_license_clear)
     app.router.add_post("/api/webapp/admin/license/passkey", handle_admin_license_passkey)
+    app.router.add_post("/api/webapp/admin/license/update", handle_admin_license_update)
     app.router.add_post("/api/webapp/admin/license/delete", handle_admin_license_delete)
     app.router.add_post("/api/webapp/admin/license/clean", handle_admin_license_clean)
     app.router.add_post("/api/webapp/admin/settings/rgb", handle_admin_settings_rgb)

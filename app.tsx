@@ -14,6 +14,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crown,
   Database,
   Download,
   Eraser,
@@ -33,6 +34,7 @@ import {
   MessageSquare,
   Palette,
   Paperclip,
+  Pencil,
   Phone,
   Plus,
   Power,
@@ -51,6 +53,7 @@ import {
   Terminal,
   Trash2,
   Upload,
+  Users,
   X,
   XCircle,
 } from 'lucide-react';
@@ -253,11 +256,36 @@ interface AnnouncementItem {
   last_sent_fail?: number;
 }
 
+interface StarsPackage {
+  id: string;
+  conversions_count: number;
+  stars_price: number;
+  label?: string;
+  enabled: boolean;
+}
+
 interface StarsOffer {
   enabled: boolean;
   stars_price: number;
   conversions_count: number;
+  packages?: StarsPackage[];
   updated_at?: number | null;
+}
+
+interface LeaderboardEntry {
+  rank: number;
+  name: string;
+  is_hidden: boolean;
+  is_me: boolean;
+  conversions: number;
+}
+
+interface LeaderboardState {
+  total_users: number;
+  day_key: string;
+  my_hidden: boolean;
+  my_conversions_today: number;
+  top: LeaderboardEntry[];
 }
 
 interface StarsStats {
@@ -286,6 +314,7 @@ interface BootstrapResponse {
   admin_contact: string;
   open_ticket_id: number | null;
   stars_offer?: StarsOffer;
+  leaderboard?: LeaderboardState;
 }
 
 interface GeneratedArtifact {
@@ -805,6 +834,181 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatRelativeSeen(ts: number | null | undefined): string {
+  if (!ts) return '—';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diff < 10) return 'только что';
+  if (diff < 60) return `${diff} сек. назад`;
+  const m = Math.floor(diff / 60);
+  if (m < 60) return `${m} мин. назад`;
+  const h = Math.floor(m / 60);
+  return `${h} ч. назад`;
+}
+
+function getNormalizedStarsPackages(offer: StarsOffer | null | undefined): StarsPackage[] {
+  if (!offer) return [];
+  if (Array.isArray(offer.packages) && offer.packages.length > 0) {
+    return offer.packages;
+  }
+  return [
+    {
+      id: `pkg_${offer.conversions_count || 5}`,
+      conversions_count: Math.max(1, Number(offer.conversions_count || 5)),
+      stars_price: Math.max(1, Number(offer.stars_price || 7)),
+      label: 'Базовый',
+      enabled: true,
+    },
+  ];
+}
+
+const DailyLeaderboardCard: React.FC<{
+  leaderboard: LeaderboardState | null;
+  busy?: boolean;
+  onToggleVisibility: () => void;
+  onRefresh: () => void;
+}> = ({ leaderboard, busy = false, onToggleVisibility, onRefresh }) => {
+  const totalUsers = leaderboard?.total_users ?? 0;
+  const top = leaderboard?.top ?? [];
+  const myHidden = Boolean(leaderboard?.my_hidden);
+  const myToday = leaderboard?.my_conversions_today ?? 0;
+  const dayKey = leaderboard?.day_key ?? new Date().toISOString().slice(0, 10);
+
+  return (
+    <section className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="h-9 w-9 rounded-[12px] crimson-orb-btn-active flex items-center justify-center shrink-0">
+            <Crown className="h-4 w-4 text-amber-300" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white leading-tight">
+                Топ-5 за день
+              </h3>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/10 text-[11px] font-mono text-rose-100/90 tabular-nums">
+                <Users className="h-3 w-3 text-rose-300" />
+                {totalUsers}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
+              Обновляется ежедневно · {dayKey}
+              {myToday > 0 ? ` · Вы: ${myToday}` : ''}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onToggleVisibility}
+            className={`rounded-xl px-2.5 py-2 text-[11px] font-medium inline-flex items-center gap-1.5 min-h-[38px] whitespace-nowrap transition ${
+              myHidden ? 'liquid-tile-active text-amber-200' : 'liquid-btn-ghost text-slate-200'
+            }`}
+            title={myHidden ? 'Показать ваше имя в топе' : 'Скрыть ваше имя в топе'}
+          >
+            {myHidden ? (
+              <>
+                <Eye className="h-3.5 w-3.5 text-amber-300" />
+                <span>Показать имя</span>
+              </>
+            ) : (
+              <>
+                <EyeOff className="h-3.5 w-3.5 text-slate-300" />
+                <span>Скрыть имя</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onRefresh}
+            aria-label="Обновить топ"
+            className="liquid-btn-ghost rounded-xl p-2 min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-slate-300 ${busy ? 'animate-spin text-rose-300' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {top.length === 0 ? (
+        <div className="liquid-tile rounded-xl px-3.5 py-4 text-center text-xs text-slate-400">
+          Сегодня конвертаций пока не было — станьте первым лидером дня!
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          {top.map((entry) => {
+            const isFirst = entry.rank === 1;
+            return (
+              <div
+                key={`${entry.rank}-${entry.is_me ? 'me' : 'u'}-${entry.conversions}`}
+                className={`rounded-xl px-3 py-2 flex items-center justify-between gap-2.5 transition ${
+                  isFirst
+                    ? 'leaderboard-rank-1'
+                    : entry.is_me
+                      ? 'liquid-tile-active'
+                      : 'liquid-tile'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 flex items-center justify-center shrink-0">
+                    {isFirst ? (
+                      <Crown
+                        aria-label="Лидер #1"
+                        className="h-5 w-5 text-amber-300 crown-leader-anim"
+                      />
+                    ) : (
+                      <span className="font-mono text-xs font-semibold text-slate-400 tabular-nums">
+                        #{entry.rank}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    {isFirst ? (
+                      <span className="font-mono text-[11px] font-bold text-amber-300 shrink-0">
+                        #1
+                      </span>
+                    ) : null}
+                    <span
+                      className={`text-xs sm:text-sm truncate ${
+                        entry.is_hidden
+                          ? 'italic text-slate-400'
+                          : isFirst
+                            ? 'font-semibold text-amber-50'
+                            : 'font-medium text-white'
+                      }`}
+                    >
+                      {entry.name}
+                    </span>
+                    {entry.is_hidden ? (
+                      <EyeOff className="h-3 w-3 text-slate-500 shrink-0" />
+                    ) : null}
+                    {entry.is_me ? (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-200 shrink-0">
+                        вы
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div
+                  className={`font-mono text-xs font-semibold tabular-nums shrink-0 ${
+                    isFirst ? 'text-amber-300' : 'text-rose-200'
+                  }`}
+                >
+                  {entry.conversions} конв.
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+};
+
 // ============================================================================
 // ARTIFACT OUTPUTS
 // ============================================================================
@@ -1140,6 +1344,10 @@ const SessionStudioTab: React.FC<{
   onOpenProxyTab: () => void;
   onAccessUpdate: (access: AccessSummary) => void;
   onCleaningStateChange: (job: ClearJobState | null) => void;
+  leaderboard: LeaderboardState | null;
+  leaderboardBusy?: boolean;
+  onToggleLeaderboardVisibility: () => void;
+  onRefreshLeaderboard: () => void;
   previewDemoSignal?: number;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
@@ -1153,6 +1361,10 @@ const SessionStudioTab: React.FC<{
   onOpenProxyTab,
   onAccessUpdate,
   onCleaningStateChange,
+  leaderboard,
+  leaderboardBusy = false,
+  onToggleLeaderboardVisibility,
+  onRefreshLeaderboard,
   previewDemoSignal = 0,
   onNotice,
   onError,
@@ -1961,6 +2173,13 @@ const SessionStudioTab: React.FC<{
       </div>
 
       {stage === 'setup' ? (
+        <>
+        <DailyLeaderboardCard
+          leaderboard={leaderboard}
+          busy={leaderboardBusy}
+          onToggleVisibility={onToggleLeaderboardVisibility}
+          onRefresh={onRefreshLeaderboard}
+        />
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-5 liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
             <div className="text-xs font-medium text-slate-300">
@@ -2662,6 +2881,7 @@ const SessionStudioTab: React.FC<{
             </div>
           </div>
         </div>
+        </>
       ) : null}
 
       {(stage === 'proxy_check' || stage === 'proxy_missing' || stage === 'proxy_risk_confirm') &&
@@ -5126,6 +5346,7 @@ const SettingsSupportTab: React.FC<{
 
 type AdminSection =
   | 'licenses'
+  | 'online'
   | 'stars'
   | 'tickets'
   | 'proxies'
@@ -5133,6 +5354,14 @@ type AdminSection =
   | 'announcements'
   | 'design'
   | 'database';
+
+interface LicenseEditTarget {
+  target: string;
+  label: string;
+  user_id: number | null;
+  username: string | null;
+  current: AdminLicenseItem | null;
+}
 
 const RGB_PRESETS: { label: string; rgb: [number, number, number]; rgb2: [number, number, number] }[] = [
   { label: 'Неон Cyan → Фиолет', rgb: [56, 189, 248], rgb2: [168, 85, 247] },
@@ -5172,11 +5401,26 @@ const AdminTab: React.FC<{
   const [passkeyTarget, setPasskeyTarget] = useState('');
   const [passkeySlots, setPasskeySlots] = useState('1');
   const [licenseBusy, setLicenseBusy] = useState(false);
-  const [showOnlineUsers, setShowOnlineUsers] = useState(false);
+  const [editingLicense, setEditingLicense] = useState<LicenseEditTarget | null>(null);
+  const [editSubAction, setEditSubAction] = useState<'keep' | 'add' | 'set' | 'clear'>('keep');
+  const [editSubDuration, setEditSubDuration] = useState('1m');
+  const [editQuotaAction, setEditQuotaAction] = useState<'keep' | 'set' | 'add' | 'clear'>('keep');
+  const [editQuotaAmount, setEditQuotaAmount] = useState('0');
+  const [editQuotaDurMode, setEditQuotaDurMode] = useState<'keep' | 'clear' | 'set'>('keep');
+  const [editQuotaDuration, setEditQuotaDuration] = useState('');
+  const [editClearAccess, setEditClearAccess] = useState(false);
+  const [editClearDurMode, setEditClearDurMode] = useState<'keep' | 'clear' | 'set'>('keep');
+  const [editClearDuration, setEditClearDuration] = useState('');
+  const [editPasskeyAccess, setEditPasskeyAccess] = useState(false);
+  const [editPasskeySlots, setEditPasskeySlots] = useState('1');
+  const [editConfirmDelete, setEditConfirmDelete] = useState(false);
 
   const [starsEnabledDraft, setStarsEnabledDraft] = useState(true);
-  const [starsPriceDraft, setStarsPriceDraft] = useState('50');
-  const [starsCountDraft, setStarsCountDraft] = useState('5');
+  const [starsPackagesDraft, setStarsPackagesDraft] = useState<StarsPackage[]>([
+    { id: 'pkg_5', conversions_count: 5, stars_price: 7, label: 'Старт', enabled: true },
+    { id: 'pkg_10', conversions_count: 10, stars_price: 12, label: 'Популярный', enabled: true },
+    { id: 'pkg_15', conversions_count: 15, stars_price: 15, label: 'Выгодный', enabled: true },
+  ]);
   const [starsBusy, setStarsBusy] = useState(false);
   const starsDraftDirtyRef = useRef(false);
   const uiSettingsRef = useRef(uiSettings);
@@ -5377,31 +5621,44 @@ const AdminTab: React.FC<{
         ui_settings: uiSettingsRef.current,
         stars_settings: {
           enabled: true,
-          stars_price: 50,
+          stars_price: 7,
           conversions_count: 5,
+          packages: [
+            { id: 'pkg_5', conversions_count: 5, stars_price: 7, label: 'Старт', enabled: true },
+            { id: 'pkg_10', conversions_count: 10, stars_price: 12, label: 'Популярный', enabled: true },
+            { id: 'pkg_15', conversions_count: 15, stars_price: 15, label: 'Выгодный', enabled: true },
+          ],
           updated_at: Date.now() / 1000,
         },
         stars_stats: {
-          payments_count: 2,
-          total_stars: 100,
-          total_conversions: 10,
+          payments_count: 3,
+          total_stars: 34,
+          total_conversions: 30,
         },
         stars_payments: [
           {
             charge_id: 'demo_chg_9918',
             user_id: 518290441,
             username: 'session_ops',
-            stars_paid: 50,
-            conversions_granted: 5,
+            stars_paid: 15,
+            conversions_granted: 15,
             created_at: Date.now() / 1000 - 3600,
           },
           {
             charge_id: 'demo_chg_8842',
             user_id: 941120554,
             username: null,
-            stars_paid: 50,
-            conversions_granted: 5,
+            stars_paid: 12,
+            conversions_granted: 10,
             created_at: Date.now() / 1000 - 18400,
+          },
+          {
+            charge_id: 'demo_chg_7710',
+            user_id: 302914887,
+            username: 'alpha_dev',
+            stars_paid: 7,
+            conversions_granted: 5,
+            created_at: Date.now() / 1000 - 42100,
           },
         ],
       });
@@ -5432,8 +5689,7 @@ const AdminTab: React.FC<{
         onStarsOfferUpdate?.(data.stars_settings);
         if (!starsDraftDirtyRef.current) {
           setStarsEnabledDraft(Boolean(data.stars_settings.enabled));
-          setStarsPriceDraft(String(data.stars_settings.stars_price));
-          setStarsCountDraft(String(data.stars_settings.conversions_count));
+          setStarsPackagesDraft(getNormalizedStarsPackages(data.stars_settings));
         }
       }
     } catch (err) {
@@ -5516,6 +5772,203 @@ const AdminTab: React.FC<{
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Ошибка выдачи квоты.');
+    } finally {
+      setLicenseBusy(false);
+    }
+  };
+
+  const openLicenseEditor = (item: AdminLicenseItem | OnlineUserEntry) => {
+    hapticImpact('light');
+    const isFullLic = 'sub_active' in item;
+    const foundLic = isFullLic
+      ? item
+      : (overview?.licenses ?? []).find(
+          (l) =>
+            (item.user_id != null && l.user_id === item.user_id) ||
+            (item.username && l.username && l.username.toLowerCase() === item.username.toLowerCase())
+        ) ?? null;
+    const target =
+      item.user_id != null
+        ? String(item.user_id)
+        : item.username
+          ? `@${item.username}`
+          : '';
+    const label = isFullLic
+      ? item.label
+      : item.username
+        ? `@${item.username}`
+        : item.full_name || `ID ${item.user_id}`;
+
+    setEditingLicense({
+      target,
+      label,
+      user_id: item.user_id ?? null,
+      username: item.username ?? null,
+      current: foundLic,
+    });
+    setEditSubAction('keep');
+    setEditSubDuration('1m');
+    setEditQuotaAction('keep');
+    setEditQuotaAmount(String(foundLic?.quota_remaining ?? 0));
+    setEditQuotaDurMode('keep');
+    setEditQuotaDuration('');
+    setEditClearAccess(Boolean(foundLic?.clear_active));
+    setEditClearDurMode('keep');
+    setEditClearDuration('');
+    setEditPasskeyAccess(Boolean(foundLic?.passkey_access));
+    setEditPasskeySlots(String(Math.max(1, foundLic?.passkey_slots ?? 1)));
+    setEditConfirmDelete(false);
+  };
+
+  const handleSaveLicenseEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLicense || !editingLicense.target) return;
+
+    const cleanQuotaAmount = Math.max(0, Number.parseInt(editQuotaAmount || '0', 10) || 0);
+    const cleanPkSlots = Math.max(1, Math.min(1000, Number.parseInt(editPasskeySlots || '1', 10) || 1));
+
+    if (!inTelegram) {
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const nowSec = Date.now() / 1000;
+        const exists = prev.licenses.some(
+          (l) =>
+            (editingLicense.user_id != null && l.user_id === editingLicense.user_id) ||
+            (editingLicense.username &&
+              l.username &&
+              l.username.toLowerCase() === editingLicense.username.toLowerCase())
+        );
+        const buildUpdated = (base: AdminLicenseItem): AdminLicenseItem => {
+          let nextSubActive = base.sub_active;
+          let nextExp = base.expires_at;
+          let nextSubRem = base.sub_remaining_seconds;
+          if (editSubAction === 'clear') {
+            nextSubActive = false;
+            nextExp = null;
+            nextSubRem = null;
+          } else if (editSubAction === 'add' || editSubAction === 'set') {
+            const addSec = 86400 * (editSubDuration.includes('7d') ? 7 : editSubDuration.includes('14d') ? 14 : editSubDuration.includes('3m') ? 90 : editSubDuration.includes('1d') ? 1 : 30);
+            nextExp = editSubAction === 'add' && base.expires_at && base.expires_at > nowSec ? base.expires_at + addSec : nowSec + addSec;
+            nextSubActive = true;
+            nextSubRem = Math.max(0, Math.round(nextExp - nowSec));
+          }
+
+          let nextQuotaRem = base.quota_remaining;
+          if (editQuotaAction === 'clear') nextQuotaRem = 0;
+          else if (editQuotaAction === 'set') nextQuotaRem = cleanQuotaAmount;
+          else if (editQuotaAction === 'add') nextQuotaRem = base.quota_remaining + cleanQuotaAmount;
+
+          const nextQuotaExp =
+            editQuotaAction === 'clear' || editQuotaDurMode === 'clear'
+              ? null
+              : editQuotaDurMode === 'set' && editQuotaDuration.trim()
+                ? nowSec + 86400 * 7
+                : base.quota_expires_at;
+
+          const nextClearExp = !editClearAccess
+            ? null
+            : editClearDurMode === 'clear'
+              ? null
+              : editClearDurMode === 'set' && editClearDuration.trim()
+                ? nowSec + 86400 * 30
+                : base.clear_expires_at ?? null;
+
+          return {
+            ...base,
+            is_active: Boolean(nextSubActive || nextQuotaRem > 0 || editClearAccess),
+            sub_active: nextSubActive,
+            expires_at: nextExp,
+            sub_remaining_seconds: nextSubRem,
+            quota_active: nextQuotaRem > 0,
+            quota_remaining: nextQuotaRem,
+            quota_expires_at: nextQuotaExp,
+            quota_remaining_seconds: nextQuotaExp ? Math.max(0, Math.round(nextQuotaExp - nowSec)) : null,
+            ever_had_quota: base.ever_had_quota || nextQuotaRem > 0,
+            clear_active: editClearAccess,
+            clear_expires_at: nextClearExp,
+            passkey_access: editPasskeyAccess,
+            passkey_eligible: Boolean(nextSubActive && editPasskeyAccess),
+            passkey_slots: editPasskeyAccess ? cleanPkSlots : 0,
+          };
+        };
+
+        let nextLicenses: AdminLicenseItem[];
+        if (exists) {
+          nextLicenses = prev.licenses.map((l) => {
+            const match =
+              (editingLicense.user_id != null && l.user_id === editingLicense.user_id) ||
+              (editingLicense.username &&
+                l.username &&
+                l.username.toLowerCase() === editingLicense.username.toLowerCase());
+            return match ? buildUpdated(l) : l;
+          });
+        } else {
+          const fresh: AdminLicenseItem = {
+            user_id: editingLicense.user_id,
+            username: editingLicense.username,
+            label: editingLicense.label,
+            is_active: false,
+            sub_active: false,
+            expires_at: null,
+            sub_remaining_seconds: null,
+            quota_active: false,
+            quota_remaining: 0,
+            quota_expires_at: null,
+            quota_remaining_seconds: null,
+            quota_burned: false,
+            ever_had_quota: false,
+            converted_count: 0,
+            clear_active: false,
+            clear_expires_at: null,
+            passkey_access: false,
+            passkey_eligible: false,
+            passkey_slots: 0,
+            passkey_used: 0,
+          };
+          nextLicenses = [buildUpdated(fresh), ...prev.licenses];
+        }
+        return {
+          ...prev,
+          licenses: nextLicenses,
+          stats: {
+            ...prev.stats,
+            total_licenses: nextLicenses.length,
+            active_licenses: nextLicenses.filter((x) => x.is_active).length,
+          },
+        };
+      });
+      hapticNotify('success');
+      onNotice(`Preview: лицензия ${editingLicense.label} обновлена.`);
+      setEditingLicense(null);
+      return;
+    }
+
+    setLicenseBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>('/api/webapp/admin/license/update', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: editingLicense.target,
+          sub_action: editSubAction,
+          sub_duration: editSubDuration.trim(),
+          quota_action: editQuotaAction,
+          quota_amount: cleanQuotaAmount,
+          quota_duration_mode: editQuotaDurMode,
+          quota_duration: editQuotaDuration.trim(),
+          clear_access: editClearAccess,
+          clear_duration_mode: editClearDurMode,
+          clear_duration: editClearDuration.trim(),
+          passkey_access: editPasskeyAccess,
+          passkey_slots: cleanPkSlots,
+        }),
+      });
+      hapticNotify('success');
+      onNotice(res.message || `Лицензия ${editingLicense.label} обновлена.`);
+      setEditingLicense(null);
+      await loadOverview();
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось сохранить изменения лицензии.');
     } finally {
       setLicenseBusy(false);
     }
@@ -6104,31 +6557,85 @@ const AdminTab: React.FC<{
     }
   };
 
+  const handleAddStarsPackage = () => {
+    hapticImpact('light');
+    if (starsPackagesDraft.length >= 20) {
+      onError('Можно добавить максимум 20 пакетов Stars.');
+      return;
+    }
+    starsDraftDirtyRef.current = true;
+    const last = starsPackagesDraft[starsPackagesDraft.length - 1];
+    const nextCount = last ? last.conversions_count + 5 : 5;
+    const nextPrice = last ? last.stars_price + 5 : 7;
+    setStarsPackagesDraft((prev) => [
+      ...prev,
+      {
+        id: `pkg_${Date.now().toString(36)}`,
+        conversions_count: nextCount,
+        stars_price: nextPrice,
+        label: '',
+        enabled: true,
+      },
+    ]);
+  };
+
+  const handleUpdateStarsPackageField = (
+    pkgId: string,
+    patch: Partial<StarsPackage>
+  ) => {
+    starsDraftDirtyRef.current = true;
+    setStarsPackagesDraft((prev) =>
+      prev.map((pkg) => (pkg.id === pkgId ? { ...pkg, ...patch } : pkg))
+    );
+  };
+
+  const handleRemoveStarsPackage = (pkgId: string) => {
+    hapticImpact('light');
+    starsDraftDirtyRef.current = true;
+    setStarsPackagesDraft((prev) => prev.filter((pkg) => pkg.id !== pkgId));
+  };
+
   const handleSaveStarsSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsedPrice = Number.parseInt(starsPriceDraft.trim(), 10);
-    const parsedCount = Number.parseInt(starsCountDraft.trim(), 10);
-    if (!Number.isFinite(parsedPrice) || parsedPrice < 1 || parsedPrice > 100000) {
-      onError('Цена в звёздах должна быть целым числом от 1 до 100000.');
-      return;
+    const cleanedPkgs: StarsPackage[] = [];
+    for (let i = 0; i < starsPackagesDraft.length; i += 1) {
+      const p = starsPackagesDraft[i];
+      const count = Math.trunc(Number(p.conversions_count));
+      const price = Math.trunc(Number(p.stars_price));
+      if (!Number.isFinite(count) || count < 1 || count > 100000) {
+        onError(`Пакет #${i + 1}: количество конвертаций должно быть от 1 до 100000.`);
+        return;
+      }
+      if (!Number.isFinite(price) || price < 1 || price > 100000) {
+        onError(`Пакет #${i + 1}: цена в звёздах должна быть от 1 до 100000.`);
+        return;
+      }
+      cleanedPkgs.push({
+        id: p.id || `pkg_${count}_${price}_${i + 1}`,
+        conversions_count: count,
+        stars_price: price,
+        label: (p.label ?? '').trim().slice(0, 32),
+        enabled: Boolean(p.enabled),
+      });
     }
-    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 100000) {
-      onError('Количество конвертаций должно быть целым числом от 1 до 100000.');
-      return;
-    }
+    const primary = cleanedPkgs.find((p) => p.enabled) ?? cleanedPkgs[0];
 
     if (!inTelegram) {
       const nextOffer: StarsOffer = {
         enabled: starsEnabledDraft,
-        stars_price: parsedPrice,
-        conversions_count: parsedCount,
+        stars_price: primary?.stars_price ?? 7,
+        conversions_count: primary?.conversions_count ?? 5,
+        packages: cleanedPkgs,
         updated_at: Date.now() / 1000,
       };
       setOverview((prev) => (prev ? { ...prev, stars_settings: nextOffer } : prev));
+      setStarsPackagesDraft(cleanedPkgs);
       starsDraftDirtyRef.current = false;
       onStarsOfferUpdate?.(nextOffer);
       hapticNotify('success');
-      onNotice(`Preview: ${parsedCount} конв. за ${parsedPrice} ⭐ (${starsEnabledDraft ? 'включено' : 'выключено'}).`);
+      onNotice(
+        `Preview: сохранено пакетов Stars: ${cleanedPkgs.length} (${starsEnabledDraft ? 'приём включён' : 'выключен'}).`
+      );
       return;
     }
 
@@ -6142,18 +6649,16 @@ const AdminTab: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           enabled: starsEnabledDraft,
-          stars_price: parsedPrice,
-          conversions_count: parsedCount,
+          packages: cleanedPkgs,
         }),
       });
       starsDraftDirtyRef.current = false;
       onStarsOfferUpdate?.(res.stars_settings);
       setStarsEnabledDraft(Boolean(res.stars_settings.enabled));
-      setStarsPriceDraft(String(res.stars_settings.stars_price));
-      setStarsCountDraft(String(res.stars_settings.conversions_count));
+      setStarsPackagesDraft(getNormalizedStarsPackages(res.stars_settings));
       hapticNotify('success');
       onNotice(
-        `Настройки Stars сохранены: ${res.stars_settings.conversions_count} конв. за ${res.stars_settings.stars_price} ⭐.`
+        `Настройки Stars сохранены (${getNormalizedStarsPackages(res.stars_settings).length} пакетов).`
       );
       await loadOverview();
     } catch (err) {
@@ -6194,8 +6699,15 @@ const AdminTab: React.FC<{
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
         <button
           type="button"
-          onClick={() => setShowOnlineUsers((v) => !v)}
-          className="liquid-glass rounded-2xl p-3.5 text-left col-span-2 sm:col-span-1 hover:border-emerald-400/35 transition"
+          onClick={() => {
+            hapticImpact('light');
+            setSection('online');
+          }}
+          className={`liquid-glass rounded-2xl p-3.5 text-left col-span-2 sm:col-span-1 transition ${
+            section === 'online'
+              ? 'border-emerald-400/60 ring-1 ring-emerald-400/30'
+              : 'hover:border-emerald-400/35'
+          }`}
         >
           <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400 flex items-center justify-between gap-1.5">
             <span className="inline-flex items-center gap-1.5">
@@ -6248,67 +6760,16 @@ const AdminTab: React.FC<{
         </div>
       </div>
 
-      {showOnlineUsers ? (
-        <div className="liquid-glass rounded-2xl p-3.5 sm:p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-white flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-              Активные пользователи сейчас ({overview?.stats.online_users?.length ?? 0})
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowOnlineUsers(false)}
-              className="text-xs text-slate-400 hover:text-white px-2 py-1"
-            >
-              Скрыть
-            </button>
-          </div>
-          {(overview?.stats.online_users?.length ?? 0) === 0 ? (
-            <div className="text-xs text-slate-400">Сейчас активных пользователей нет.</div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-              {(overview?.stats.online_users ?? []).map((u) => (
-                <div
-                  key={u.user_id}
-                  className="liquid-tile rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono text-white truncate">
-                      {u.username ? `@${u.username}` : u.full_name || `ID ${u.user_id}`}
-                    </div>
-                    <div className="text-[11px] text-slate-400 truncate">{u.action || 'онлайн'}</div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
-                    {u.creating_tdata ? (
-                      <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-200">
-                        TData
-                      </span>
-                    ) : null}
-                    {u.in_miniapp ? (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/35 text-emerald-200">
-                        App
-                      </span>
-                    ) : null}
-                    {u.in_bot ? (
-                      <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200">
-                        Бот
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
+      {/* Онлайн-пользователи вынесены в отдельную вкладку «Онлайн» */}
 
-      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-4 sm:grid-cols-8 gap-1.5">
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-1.5">
         {(
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
+            { id: 'online', label: 'Онлайн', icon: Activity },
             { id: 'stars', label: 'Stars ⭐', icon: Star },
             { id: 'tickets', label: 'Тикеты', icon: MessageSquare },
-            { id: 'proxies', label: 'Публ. прокси', icon: Globe },
+            { id: 'proxies', label: 'Прокси', icon: Globe },
             { id: 'errors', label: 'Ошибки', icon: Bug },
             { id: 'announcements', label: 'Объявл.', icon: Megaphone },
             { id: 'design', label: 'RGB-фон', icon: Palette },
@@ -6318,6 +6779,7 @@ const AdminTab: React.FC<{
           const Icon = s.icon;
           const active = section === s.id;
           const openErrorsCount = s.id === 'errors' ? overview?.stats.open_error_reports ?? 0 : 0;
+          const onlineCount = s.id === 'online' ? overview?.stats.online_total ?? 0 : 0;
           return (
             <button
               key={s.id}
@@ -6326,12 +6788,17 @@ const AdminTab: React.FC<{
                 hapticImpact('light');
                 setSection(s.id);
               }}
-              className={`relative rounded-xl py-2 px-1 text-[10px] sm:text-xs font-medium flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 min-h-[44px] ${
+              className={`relative rounded-xl py-2 px-1 text-[10px] sm:text-xs font-medium flex flex-col sm:flex-row items-center justify-center gap-1 min-h-[44px] whitespace-nowrap ${
                 active ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
               }`}
             >
-              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <Icon className={`h-3.5 w-3.5 shrink-0 ${s.id === 'online' ? 'text-emerald-400' : ''}`} />
               <span>{s.label}</span>
+              {onlineCount > 0 ? (
+                <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-mono text-[9px] tabular-nums">
+                  {onlineCount}
+                </span>
+              ) : null}
               {openErrorsCount > 0 ? (
                 <span className="px-1.5 py-0.2 rounded bg-rose-500/25 border border-rose-500/40 text-rose-200 font-mono text-[9px] tabular-nums">
                   {openErrorsCount}
@@ -6671,6 +7138,19 @@ const AdminTab: React.FC<{
                           </>
                         ) : null}
 
+                        {targetStr ? (
+                          <button
+                            type="button"
+                            disabled={licenseBusy}
+                            onClick={() => openLicenseEditor(item)}
+                            className="liquid-btn-primary rounded-xl px-2.5 py-2 text-[11px] font-medium inline-flex items-center gap-1 min-h-[40px] whitespace-nowrap"
+                            title={`Редактировать лицензию ${item.label}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            <span>Изменить</span>
+                          </button>
+                        ) : null}
+
                         <button
                           type="button"
                           disabled={licenseBusy}
@@ -6686,6 +7166,116 @@ const AdminTab: React.FC<{
                 })
               )}
             </div>
+          </div>
+        </div>
+      ) : null}
+
+      {section === 'online' ? (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="liquid-glass rounded-2xl p-3.5">
+              <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Всего онлайн</div>
+              <div className="font-display text-xl font-semibold text-emerald-300 mt-1 tabular-nums">
+                {overview?.stats.online_total ?? 0}
+              </div>
+            </div>
+            <div className="liquid-glass rounded-2xl p-3.5">
+              <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">В Mini App</div>
+              <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
+                {overview?.stats.online_miniapp ?? 0}
+              </div>
+            </div>
+            <div className="liquid-glass rounded-2xl p-3.5">
+              <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">В боте</div>
+              <div className="font-display text-xl font-semibold text-sky-300 mt-1 tabular-nums">
+                {overview?.stats.online_bot ?? 0}
+              </div>
+            </div>
+            <div className="liquid-glass rounded-2xl p-3.5">
+              <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Создают TData</div>
+              <div className="font-display text-xl font-semibold text-rose-300 mt-1 tabular-nums">
+                {overview?.stats.online_creating_tdata ?? 0}
+              </div>
+            </div>
+          </div>
+
+          <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                <h3 className="font-display text-base font-semibold text-white">
+                  Сейчас онлайн ({overview?.stats.online_users?.length ?? 0})
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void loadOverview()}
+                className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs inline-flex items-center gap-1.5 min-h-[38px]"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                Обновить список
+              </button>
+            </div>
+
+            {(overview?.stats.online_users?.length ?? 0) === 0 ? (
+              <div className="liquid-tile rounded-xl p-6 text-center text-xs text-slate-400">
+                Сейчас нет активных пользователей онлайн.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {(overview?.stats.online_users ?? []).map((u) => (
+                  <div
+                    key={u.user_id}
+                    className="liquid-tile rounded-xl p-3.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+                        <span className="text-sm font-semibold text-white truncate">
+                          {u.username ? `@${u.username}` : u.full_name || `ID ${u.user_id}`}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                          #{u.user_id}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-300 truncate">
+                        {u.action || 'онлайн'} ·{' '}
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {formatRelativeSeen(u.last_seen)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                        {u.creating_tdata ? (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-200">
+                            TData
+                          </span>
+                        ) : null}
+                        {u.in_miniapp ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/35 text-emerald-200">
+                            Mini App
+                          </span>
+                        ) : null}
+                        {u.in_bot ? (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200">
+                            Бот
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openLicenseEditor(u)}
+                      className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs font-medium inline-flex items-center gap-1.5 min-h-[40px] shrink-0 whitespace-nowrap"
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-rose-300" />
+                      Лицензия
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       ) : null}
@@ -7840,15 +8430,15 @@ const AdminTab: React.FC<{
 
       {section === 'stars' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <form onSubmit={handleSaveStarsSettings} className="lg:col-span-5 liquid-glass rounded-2xl p-5 space-y-4">
+          <form onSubmit={handleSaveStarsSettings} className="lg:col-span-6 liquid-glass rounded-2xl p-5 space-y-4">
             <div className="flex items-start justify-between gap-2">
               <div className="space-y-1">
                 <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
                   <Star className="h-4 w-4 text-amber-400" />
-                  Оплата за Telegram Stars
+                  Тарифы и пакеты Telegram Stars
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Предложение покупки конвертаций для пользователей без лицензии. Доступно только владельцу.
+                  Настройте несколько вариантов покупки конвертаций для пользователей без лицензии.
                 </p>
               </div>
               <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-mono shrink-0">
@@ -7871,7 +8461,7 @@ const AdminTab: React.FC<{
                 <div className="text-xs font-semibold text-white">Приём оплаты в Stars (XTR)</div>
                 <div className="text-[11px] text-slate-400">
                   {starsEnabledDraft
-                    ? 'Включено: кнопка покупки видна в боте и Mini App'
+                    ? 'Включено: пакеты видны в боте и на экране доступа Mini App'
                     : 'Выключено: покупка временно скрыта от пользователей'}
                 </div>
               </div>
@@ -7886,62 +8476,146 @@ const AdminTab: React.FC<{
               </span>
             </button>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label htmlFor="admin-stars-price" className="block text-[11px] font-medium text-slate-300">
-                  Цена пакета (в ⭐)
-                </label>
-                <input
-                  id="admin-stars-price"
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  value={starsPriceDraft}
-                  onChange={(e) => {
-                    starsDraftDirtyRef.current = true;
-                    setStarsPriceDraft(e.target.value.replace(/\D/g, ''));
-                  }}
-                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white min-h-[44px]"
-                  placeholder="50"
-                />
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-200">
+                  Пакеты конвертаций ({starsPackagesDraft.length}/20)
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAddStarsPackage}
+                  className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs inline-flex items-center gap-1.5 min-h-[36px]"
+                >
+                  <Plus className="h-3.5 w-3.5 text-amber-300" />
+                  Добавить пакет
+                </button>
               </div>
 
-              <div className="space-y-1.5">
-                <label htmlFor="admin-stars-count" className="block text-[11px] font-medium text-slate-300">
-                  Кол-во конвертаций (шт.)
-                </label>
-                <input
-                  id="admin-stars-count"
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  value={starsCountDraft}
-                  onChange={(e) => {
-                    starsDraftDirtyRef.current = true;
-                    setStarsCountDraft(e.target.value.replace(/\D/g, ''));
-                  }}
-                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white min-h-[44px]"
-                  placeholder="5"
-                />
-              </div>
+              {starsPackagesDraft.length === 0 ? (
+                <div className="liquid-tile rounded-xl p-4 text-center text-xs text-slate-400">
+                  Пакеты не добавлены. Нажмите «Добавить пакет», чтобы создать тариф.
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                  {starsPackagesDraft.map((pkg, idx) => {
+                    const perOne =
+                      pkg.conversions_count > 0
+                        ? (pkg.stars_price / pkg.conversions_count).toFixed(2)
+                        : '—';
+                    return (
+                      <div
+                        key={pkg.id}
+                        className={`rounded-xl p-3 space-y-2.5 transition ${
+                          pkg.enabled ? 'liquid-tile' : 'liquid-tile opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[11px] font-mono text-slate-400">#{idx + 1}</span>
+                            <span className="text-xs font-semibold text-white font-mono truncate">
+                              {pkg.conversions_count} конв. за {pkg.stars_price} ⭐
+                            </span>
+                            <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
+                              ≈ {perOne} ⭐/шт.
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateStarsPackageField(pkg.id, { enabled: !pkg.enabled })
+                              }
+                              className={`px-2 py-1 rounded-lg text-[10px] font-mono font-semibold border transition ${
+                                pkg.enabled
+                                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                                  : 'bg-slate-700/50 border-white/10 text-slate-400'
+                              }`}
+                            >
+                              {pkg.enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveStarsPackage(pkg.id)}
+                              className="liquid-btn-ghost rounded-lg p-1.5 text-rose-300 min-h-[32px] min-w-[32px] inline-flex items-center justify-center"
+                              aria-label={`Удалить пакет #${idx + 1}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="space-y-1">
+                            <label className="block text-[10px] text-slate-400">Конв. (шт.)</label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={String(pkg.conversions_count || '')}
+                              onChange={(e) => {
+                                const digits = e.target.value.replace(/\D/g, '');
+                                handleUpdateStarsPackageField(pkg.id, {
+                                  conversions_count: digits ? Number.parseInt(digits, 10) : 0,
+                                });
+                              }}
+                              className="liquid-input w-full rounded-lg px-2.5 py-2 text-xs font-mono text-white min-h-[38px]"
+                              placeholder="5"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="block text-[10px] text-slate-400">Цена (⭐)</label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={String(pkg.stars_price || '')}
+                              onChange={(e) => {
+                                const digits = e.target.value.replace(/\D/g, '');
+                                handleUpdateStarsPackageField(pkg.id, {
+                                  stars_price: digits ? Number.parseInt(digits, 10) : 0,
+                                });
+                              }}
+                              className="liquid-input w-full rounded-lg px-2.5 py-2 text-xs font-mono text-white min-h-[38px]"
+                              placeholder="7"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="block text-[10px] text-slate-400">Метка (опц.)</label>
+                            <input
+                              type="text"
+                              maxLength={32}
+                              value={pkg.label ?? ''}
+                              onChange={(e) =>
+                                handleUpdateStarsPackageField(pkg.id, { label: e.target.value })
+                              }
+                              className="liquid-input w-full rounded-lg px-2.5 py-2 text-xs text-white min-h-[38px]"
+                              placeholder="Выгодно"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {(() => {
-              const p = Math.max(1, Number.parseInt(starsPriceDraft || '0', 10) || 0);
-              const c = Math.max(1, Number.parseInt(starsCountDraft || '0', 10) || 0);
-              const perOne = c > 0 ? (p / c).toFixed(1) : '—';
-              return (
-                <div className="liquid-tile rounded-xl p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>Кнопка для пользователя:</span>
-                    <span className="font-mono text-amber-300">≈ {perOne} ⭐ / 1 конв.</span>
-                  </div>
-                  <div className="text-xs font-semibold text-white font-mono">
-                    ⭐ Купить {c} конв. за {p} ⭐
-                  </div>
+            {starsPackagesDraft.some((p) => p.enabled) ? (
+              <div className="liquid-tile rounded-xl p-3 space-y-2">
+                <div className="text-[11px] text-slate-400">Предпросмотр кнопок для пользователя:</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {starsPackagesDraft
+                    .filter((p) => p.enabled)
+                    .map((p) => (
+                      <span
+                        key={p.id}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/12 border border-amber-400/35 text-[11px] font-mono text-amber-100"
+                      >
+                        ⭐ {p.conversions_count} конв. — {p.stars_price} ⭐
+                        {p.label ? ` · ${p.label}` : ''}
+                      </span>
+                    ))}
                 </div>
-              );
-            })()}
+              </div>
+            ) : null}
 
             <button
               type="submit"
@@ -7949,11 +8623,11 @@ const AdminTab: React.FC<{
               className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs font-semibold inline-flex items-center justify-center gap-2 min-h-[44px]"
             >
               {starsBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-              Сохранить настройки Stars
+              Сохранить пакеты Stars
             </button>
           </form>
 
-          <div className="lg:col-span-7 space-y-4">
+          <div className="lg:col-span-6 space-y-4">
             <div className="grid grid-cols-3 gap-2.5">
               <div className="liquid-glass rounded-2xl p-3.5">
                 <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Оплат</div>
@@ -8022,6 +8696,345 @@ const AdminTab: React.FC<{
               )}
             </div>
           </div>
+        </div>
+      ) : null}
+
+      {editingLicense ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md"
+          onClick={() => setEditingLicense(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Редактирование лицензии"
+        >
+          <form
+            onSubmit={handleSaveLicenseEdit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto crimson-menu-panel rounded-[26px] p-4 sm:p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-rose-500/15 pb-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Pencil className="h-4 w-4 text-rose-400 shrink-0" />
+                  <h3 className="font-display text-base font-semibold text-white truncate">
+                    Лицензия: {editingLicense.label}
+                  </h3>
+                </div>
+                <div className="text-[11px] font-mono text-slate-400 mt-1 tabular-nums">
+                  {editingLicense.current ? (
+                    <>
+                      {editingLicense.current.is_active ? 'АКТИВНА' : 'НЕАКТИВНА'} · Конвертаций:{' '}
+                      {editingLicense.current.converted_count}
+                      {editingLicense.current.sub_active
+                        ? ` · Подписка: ${formatRemainingShort(editingLicense.current.sub_remaining_seconds)}`
+                        : ''}
+                      {editingLicense.current.quota_active
+                        ? ` · Квота: ${editingLicense.current.quota_remaining} шт.`
+                        : ''}
+                    </>
+                  ) : (
+                    'Лицензия ещё не создана — будет создана при сохранении'
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingLicense(null)}
+                aria-label="Закрыть окно"
+                className="crimson-orb-btn rounded-[11px] h-9 w-9 inline-flex items-center justify-center shrink-0"
+              >
+                <X className="h-4 w-4 text-white" />
+              </button>
+            </div>
+
+            {/* Безлимитная подписка */}
+            <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
+              <div className="text-xs font-semibold text-white flex items-center gap-2">
+                <KeyRound className="h-3.5 w-3.5 text-sky-400" />
+                Безлимитная подписка
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(
+                  [
+                    { id: 'keep', label: 'Не менять' },
+                    { id: 'add', label: 'Продлить +' },
+                    { id: 'set', label: 'Заново' },
+                    { id: 'clear', label: 'Снять' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setEditSubAction(opt.id)}
+                    className={`rounded-lg py-1.5 px-2 text-[11px] font-medium transition ${
+                      editSubAction === opt.id ? 'liquid-tile-active text-white' : 'liquid-btn-ghost text-slate-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {editSubAction === 'add' || editSubAction === 'set' ? (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {['1d', '7d', '14d', '1m', '3m'].map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setEditSubDuration(d)}
+                        className={`rounded-lg py-1.5 text-[11px] font-mono ${
+                          editSubDuration === d ? 'liquid-tile-active text-white' : 'liquid-btn-ghost text-slate-300'
+                        }`}
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Срок: 12h, 7d, 1m, 1y"
+                    value={editSubDuration}
+                    onChange={(e) => setEditSubDuration(e.target.value)}
+                    className="liquid-input w-full rounded-xl px-3 py-2 text-xs font-mono min-h-[38px]"
+                  />
+                </div>
+              ) : null}
+            </div>
+
+            {/* Квота конвертаций */}
+            <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
+              <div className="text-xs font-semibold text-white flex items-center gap-2">
+                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                Квота конвертаций
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(
+                  [
+                    { id: 'keep', label: 'Не менять' },
+                    { id: 'set', label: 'Задать' },
+                    { id: 'add', label: 'Добавить +' },
+                    { id: 'clear', label: 'Обнулить' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setEditQuotaAction(opt.id)}
+                    className={`rounded-lg py-1.5 px-2 text-[11px] font-medium transition ${
+                      editQuotaAction === opt.id ? 'liquid-tile-active text-white' : 'liquid-btn-ghost text-slate-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {editQuotaAction === 'set' || editQuotaAction === 'add' ? (
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="block text-[10px] text-slate-400">
+                      {editQuotaAction === 'set' ? 'Точный остаток (шт.)' : 'Прибавить (шт.)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000000}
+                      value={editQuotaAmount}
+                      onChange={(e) => setEditQuotaAmount(e.target.value)}
+                      className="liquid-input w-full rounded-xl px-3 py-2 text-xs font-mono min-h-[38px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[10px] text-slate-400">Срок квоты</label>
+                    <select
+                      value={editQuotaDurMode}
+                      onChange={(e) => setEditQuotaDurMode(e.target.value as 'keep' | 'clear' | 'set')}
+                      className="liquid-input w-full rounded-xl px-2.5 py-2 text-xs min-h-[38px]"
+                    >
+                      <option value="keep">Без изменений</option>
+                      <option value="clear">Бессрочно</option>
+                      <option value="set">Задать срок</option>
+                    </select>
+                  </div>
+                </div>
+              ) : null}
+              {editQuotaAction !== 'clear' && editQuotaDurMode === 'set' ? (
+                <input
+                  type="text"
+                  placeholder="Срок квоты: 2h, 7d, 1m"
+                  value={editQuotaDuration}
+                  onChange={(e) => setEditQuotaDuration(e.target.value)}
+                  className="liquid-input w-full rounded-xl px-3 py-2 text-xs font-mono min-h-[38px]"
+                />
+              ) : null}
+            </div>
+
+            {/* Очистка и Passkey */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <Eraser className="h-3.5 w-3.5 text-sky-400" />
+                    Очистка / 2FA
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditClearAccess((v) => !v)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-semibold border ${
+                      editClearAccess
+                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                        : 'bg-slate-700/50 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    {editClearAccess ? 'ВКЛ' : 'ВЫКЛ'}
+                  </button>
+                </div>
+                {editClearAccess ? (
+                  <div className="space-y-1.5">
+                    <select
+                      value={editClearDurMode}
+                      onChange={(e) => setEditClearDurMode(e.target.value as 'keep' | 'clear' | 'set')}
+                      className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-[11px] min-h-[36px]"
+                    >
+                      <option value="keep">Срок без изменений</option>
+                      <option value="clear">Бессрочно</option>
+                      <option value="set">Задать срок</option>
+                    </select>
+                    {editClearDurMode === 'set' ? (
+                      <input
+                        type="text"
+                        placeholder="Например: 14d, 1m"
+                        value={editClearDuration}
+                        onChange={(e) => setEditClearDuration(e.target.value)}
+                        className="liquid-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[36px]"
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="liquid-tile rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <Fingerprint className="h-3.5 w-3.5 text-rose-400" />
+                    Passkey
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditPasskeyAccess((v) => !v)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-mono font-semibold border ${
+                      editPasskeyAccess
+                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                        : 'bg-slate-700/50 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    {editPasskeyAccess ? 'ВКЛ' : 'ВЫКЛ'}
+                  </button>
+                </div>
+                {editPasskeyAccess ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditPasskeySlots((v) => String(Math.max(1, (Number.parseInt(v || '1', 10) || 1) - 1)))
+                      }
+                      className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[36px]"
+                    >
+                      −
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={editPasskeySlots}
+                      onChange={(e) => setEditPasskeySlots(e.target.value)}
+                      className="liquid-input flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono text-center min-h-[36px]"
+                      aria-label="Слоты Passkey"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditPasskeySlots((v) => String(Math.min(1000, (Number.parseInt(v || '1', 10) || 1) + 1)))
+                      }
+                      className="liquid-btn-ghost rounded-lg px-2.5 py-1.5 text-xs font-mono min-h-[36px]"
+                    >
+                      +
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-rose-500/15">
+              {editingLicense.current ? (
+                editConfirmDelete ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={licenseBusy}
+                      onClick={async () => {
+                        const lic = editingLicense.current;
+                        if (!lic) return;
+                        if (!inTelegram) {
+                          setOverview((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  licenses: prev.licenses.filter((l) => l !== lic),
+                                }
+                              : prev
+                          );
+                          onNotice(`Preview: лицензия ${lic.label} удалена.`);
+                          setEditingLicense(null);
+                          return;
+                        }
+                        await handleDeleteLicense(lic);
+                        setEditingLicense(null);
+                      }}
+                      className="rounded-xl px-3 py-2 text-xs font-semibold bg-rose-600/90 text-white hover:bg-rose-500 min-h-[40px]"
+                    >
+                      Подтвердить удаление
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditConfirmDelete(false)}
+                      className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-xs min-h-[40px]"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setEditConfirmDelete(true)}
+                    className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs text-rose-300 inline-flex items-center gap-1.5 min-h-[40px]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Удалить
+                  </button>
+                )
+              ) : (
+                <span />
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingLicense(null)}
+                  className="liquid-btn-ghost rounded-xl px-3.5 py-2 text-xs min-h-[42px]"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  disabled={licenseBusy}
+                  className="liquid-btn-primary rounded-xl px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 min-h-[42px]"
+                >
+                  {licenseBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  Сохранить
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
       ) : null}
     </div>
@@ -8093,9 +9106,28 @@ const DEFAULT_USER_AUTOSETTINGS: UserAutosettings = {
 
 const DEFAULT_STARS_OFFER: StarsOffer = {
   enabled: true,
-  stars_price: 50,
+  stars_price: 7,
   conversions_count: 5,
+  packages: [
+    { id: 'pkg_5', conversions_count: 5, stars_price: 7, label: 'Старт', enabled: true },
+    { id: 'pkg_10', conversions_count: 10, stars_price: 12, label: 'Популярный', enabled: true },
+    { id: 'pkg_15', conversions_count: 15, stars_price: 15, label: 'Выгодный', enabled: true },
+  ],
   updated_at: null,
+};
+
+const PREVIEW_INITIAL_LEADERBOARD: LeaderboardState = {
+  total_users: 48,
+  day_key: new Date().toISOString().slice(0, 10),
+  my_hidden: false,
+  my_conversions_today: 14,
+  top: [
+    { rank: 1, name: 'bl4ckrose', is_hidden: false, is_me: true, conversions: 14 },
+    { rank: 2, name: 'Session Ops', is_hidden: false, is_me: false, conversions: 11 },
+    { rank: 3, name: 'Скрытый пользователь', is_hidden: true, is_me: false, conversions: 8 },
+    { rank: 4, name: '@alpha_dev', is_hidden: false, is_me: false, conversions: 5 },
+    { rank: 5, name: 'Client 941', is_hidden: false, is_me: false, conversions: 3 },
+  ],
 };
 
 const DISMISSED_ANNOUNCEMENTS_KEY = 'obsidian_dismissed_announcements_v1';
@@ -8227,6 +9259,7 @@ const PREVIEW_INITIAL_BOOTSTRAP: BootstrapResponse = {
   admin_contact: '@admin',
   open_ticket_id: null,
   stars_offer: DEFAULT_STARS_OFFER,
+  leaderboard: PREVIEW_INITIAL_LEADERBOARD,
 };
 
 export function App() {
@@ -8236,6 +9269,8 @@ export function App() {
   );
   const [loading, setLoading] = useState(false);
   const [starsBusy, setStarsBusy] = useState(false);
+  const [buyingPackageId, setBuyingPackageId] = useState<string | null>(null);
+  const [leaderboardBusy, setLeaderboardBusy] = useState(false);
   const [previewLocked, setPreviewLocked] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
   const [dismissedAnnouncements, setDismissedAnnouncements] = useState<Record<string, number>>(() =>
@@ -8327,6 +9362,8 @@ export function App() {
   const isOwner = Boolean(access.is_owner);
   const isCrimsonMenu = true;
   const starsOffer = bootstrap?.stars_offer ?? DEFAULT_STARS_OFFER;
+  const enabledStarsPackages = getNormalizedStarsPackages(starsOffer).filter((p) => p.enabled);
+  const leaderboard = bootstrap?.leaderboard ?? (inTelegram ? null : PREVIEW_INITIAL_LEADERBOARD);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -8359,75 +9396,160 @@ export function App() {
     setBootstrap((prev) => (prev ? { ...prev, stars_offer: nextOffer } : prev));
   }, []);
 
-  const handleBuyStars = useCallback(async () => {
-    if (!starsOffer.enabled) {
-      showError('Покупка конвертаций за Telegram Stars временно отключена.');
+  const handleRefreshLeaderboard = useCallback(async () => {
+    if (!inTelegram) {
+      hapticImpact('light');
+      showNotice('Топ-5 за день обновлён (Preview).');
       return;
     }
+    setLeaderboardBusy(true);
+    try {
+      const fresh = await apiFetch<LeaderboardState>('/api/webapp/stats/leaderboard');
+      setBootstrap((prev) => (prev ? { ...prev, leaderboard: fresh } : prev));
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Не удалось обновить топ дня.');
+    } finally {
+      setLeaderboardBusy(false);
+    }
+  }, [inTelegram, showError, showNotice]);
 
+  const handleToggleLeaderboardVisibility = useCallback(async () => {
+    const nextHidden = !(leaderboard?.my_hidden ?? false);
+    hapticImpact('light');
     if (!inTelegram) {
-      hapticNotify('success');
+      setBootstrap((prev) => {
+        if (!prev?.leaderboard) return prev;
+        return {
+          ...prev,
+          leaderboard: {
+            ...prev.leaderboard,
+            my_hidden: nextHidden,
+            top: prev.leaderboard.top.map((entry) =>
+              entry.is_me
+                ? {
+                    ...entry,
+                    is_hidden: nextHidden,
+                    name: nextHidden ? 'Скрытый пользователь' : (prev.user.full_name || 'bl4ckrose'),
+                  }
+                : entry
+            ),
+          },
+        };
+      });
       showNotice(
-        `Preview: откроется счёт Telegram Stars на ${starsOffer.stars_price} ⭐ за +${starsOffer.conversions_count} конв.`
+        nextHidden
+          ? 'Ваше имя скрыто в дневном топе.'
+          : 'Ваше имя снова отображается в дневном топе.'
       );
       return;
     }
-
-    setStarsBusy(true);
+    setLeaderboardBusy(true);
     try {
-      const res = await apiFetch<{
-        ok: boolean;
-        invoice_url: string;
-        stars_offer?: StarsOffer;
-      }>('/api/webapp/stars/create-invoice', {
-        method: 'POST',
-      });
-      if (res.stars_offer) {
-        handleStarsOfferUpdate(res.stars_offer);
+      const res = await apiFetch<{ ok: boolean; hidden: boolean; leaderboard: LeaderboardState }>(
+        '/api/webapp/stats/visibility',
+        {
+          method: 'POST',
+          body: JSON.stringify({ hidden: nextHidden }),
+        }
+      );
+      if (res.leaderboard) {
+        setBootstrap((prev) => (prev ? { ...prev, leaderboard: res.leaderboard } : prev));
       }
-      const tg = getTelegramWebApp();
-      if (tg?.openInvoice) {
-        tg.openInvoice(res.invoice_url, async (status) => {
-          if (status === 'paid') {
-            hapticNotify('success');
-            showNotice('Оплата Stars прошла успешно! Обновляем доступ...');
-            for (const delayMs of [400, 1200, 2200]) {
-              await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-              try {
-                const fresh = await apiFetch<BootstrapResponse>('/api/webapp/bootstrap');
-                setBootstrap(fresh);
-                if (fresh.access.status === 'active' || fresh.access.status === 'owner') {
-                  showNotice(
-                    `Начислено +${res.stars_offer?.conversions_count ?? starsOffer.conversions_count} конв.! Доступ активирован.`
-                  );
-                  return;
-                }
-              } catch {
-                // Retry polling
-              }
-            }
-            await loadBootstrap();
-          } else if (status === 'cancelled') {
-            showNotice('Оплата Stars отменена.');
-          } else if (status === 'failed') {
-            hapticNotify('error');
-            showError('Не удалось провести оплату Stars. Попробуйте ещё раз.');
-          } else if (status === 'pending') {
-            showNotice('Платёж обрабатывается Telegram. Нажмите «Обновить» через пару секунд.');
-          }
-        });
-      } else if (tg?.openTelegramLink) {
-        tg.openTelegramLink(res.invoice_url);
-      } else {
-        window.location.href = res.invoice_url;
-      }
+      showNotice(
+        res.hidden
+          ? 'Ваше имя скрыто в дневном топе.'
+          : 'Ваше имя снова отображается в дневном топе.'
+      );
     } catch (err) {
       hapticNotify('error');
-      showError(err instanceof Error ? err.message : 'Не удалось открыть оплату Telegram Stars.');
+      showError(err instanceof Error ? err.message : 'Не удалось изменить видимость имени.');
     } finally {
-      setStarsBusy(false);
+      setLeaderboardBusy(false);
     }
-  }, [handleStarsOfferUpdate, inTelegram, loadBootstrap, showError, showNotice, starsOffer]);
+  }, [inTelegram, leaderboard?.my_hidden, showError, showNotice]);
+
+  const handleBuyStars = useCallback(
+    async (pkg?: StarsPackage) => {
+      if (!starsOffer.enabled) {
+        showError('Покупка конвертаций за Telegram Stars временно отключена.');
+        return;
+      }
+      const chosen =
+        pkg ?? enabledStarsPackages[0] ?? {
+          id: `pkg_${starsOffer.conversions_count}`,
+          conversions_count: starsOffer.conversions_count,
+          stars_price: starsOffer.stars_price,
+          enabled: true,
+        };
+
+      if (!inTelegram) {
+        hapticNotify('success');
+        showNotice(
+          `Preview: откроется счёт Telegram Stars на ${chosen.stars_price} ⭐ за +${chosen.conversions_count} конв.`
+        );
+        return;
+      }
+
+      setStarsBusy(true);
+      setBuyingPackageId(chosen.id);
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          invoice_url: string;
+          selected_package?: StarsPackage;
+          stars_offer?: StarsOffer;
+        }>('/api/webapp/stars/create-invoice', {
+          method: 'POST',
+          body: JSON.stringify({ package_id: chosen.id }),
+        });
+        if (res.stars_offer) {
+          handleStarsOfferUpdate(res.stars_offer);
+        }
+        const paidCount = res.selected_package?.conversions_count ?? chosen.conversions_count;
+        const tg = getTelegramWebApp();
+        if (tg?.openInvoice) {
+          tg.openInvoice(res.invoice_url, async (status) => {
+            if (status === 'paid') {
+              hapticNotify('success');
+              showNotice('Оплата Stars прошла успешно! Обновляем доступ...');
+              for (const delayMs of [400, 1200, 2200]) {
+                await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+                try {
+                  const fresh = await apiFetch<BootstrapResponse>('/api/webapp/bootstrap');
+                  setBootstrap(fresh);
+                  if (fresh.access.status === 'active' || fresh.access.status === 'owner') {
+                    showNotice(`Начислено +${paidCount} конв.! Доступ активирован.`);
+                    return;
+                  }
+                } catch {
+                  // Retry polling
+                }
+              }
+              await loadBootstrap();
+            } else if (status === 'cancelled') {
+              showNotice('Оплата Stars отменена.');
+            } else if (status === 'failed') {
+              hapticNotify('error');
+              showError('Не удалось провести оплату Stars. Попробуйте ещё раз.');
+            } else if (status === 'pending') {
+              showNotice('Платёж обрабатывается Telegram. Нажмите «Обновить» через пару секунд.');
+            }
+          });
+        } else if (tg?.openTelegramLink) {
+          tg.openTelegramLink(res.invoice_url);
+        } else {
+          window.location.href = res.invoice_url;
+        }
+      } catch (err) {
+        hapticNotify('error');
+        showError(err instanceof Error ? err.message : 'Не удалось открыть оплату Telegram Stars.');
+      } finally {
+        setStarsBusy(false);
+        setBuyingPackageId(null);
+      }
+    },
+    [enabledStarsPackages, handleStarsOfferUpdate, inTelegram, loadBootstrap, showError, showNotice, starsOffer]
+  );
 
   const handleDismissAnnouncement = useCallback((ann: AnnouncementItem) => {
     hapticImpact('light');
@@ -8903,50 +10025,76 @@ export function App() {
                   ) : null}
                 </div>
 
-                {starsOffer.enabled ? (
+                {starsOffer.enabled && enabledStarsPackages.length > 0 ? (
                   <div className="liquid-glass rounded-2xl p-5 space-y-4 border border-amber-500/25">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
-                          <Star className="h-4 w-4 text-amber-400" />
-                          Купить конвертации за Telegram Stars
-                        </h3>
-                        <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                          Мгновенное пополнение квоты без ограничения по сроку. После оплаты доступ откроется автоматически.
-                        </p>
-                      </div>
+                    <div className="space-y-1">
+                      <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                        <Star className="h-4 w-4 text-amber-400" />
+                        Купить конвертации за Telegram Stars
+                      </h3>
+                      <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                        Выберите подходящий пакет — квота без срока действия начислится автоматически сразу после оплаты.
+                      </p>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="liquid-tile rounded-xl p-3">
-                        <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Пакет</div>
-                        <div className="font-display text-lg font-semibold text-emerald-300 mt-0.5 tabular-nums">
-                          +{starsOffer.conversions_count} конв.
-                        </div>
-                      </div>
-                      <div className="liquid-tile rounded-xl p-3">
-                        <div className="text-[11px] uppercase tracking-[0.08em] text-slate-400">Стоимость</div>
-                        <div className="font-display text-lg font-semibold text-amber-300 mt-0.5 tabular-nums">
-                          {starsOffer.stars_price} ⭐
-                        </div>
-                      </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {enabledStarsPackages.map((pkg) => {
+                        const perOne =
+                          pkg.conversions_count > 0
+                            ? (pkg.stars_price / pkg.conversions_count).toFixed(2)
+                            : '—';
+                        const isBuyingThis = starsBusy && buyingPackageId === pkg.id;
+                        return (
+                          <div
+                            key={pkg.id}
+                            className="liquid-tile rounded-2xl p-3.5 flex flex-col justify-between gap-3"
+                          >
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-display text-lg font-semibold text-emerald-300 tabular-nums">
+                                  +{pkg.conversions_count} конв.
+                                </span>
+                                {pkg.label ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/30 text-[10px] font-medium text-amber-200 truncate">
+                                    {pkg.label}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="font-mono text-base font-semibold text-amber-300 tabular-nums">
+                                  {pkg.stars_price} ⭐
+                                </span>
+                                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                  ≈ {perOne} ⭐/шт.
+                                </span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleBuyStars(pkg)}
+                              disabled={starsBusy}
+                              className="liquid-btn-primary w-full rounded-xl py-2.5 px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5 min-h-[42px]"
+                            >
+                              {isBuyingThis ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Star className="h-3.5 w-3.5 text-amber-200" />
+                              )}
+                              Купить за {pkg.stars_price} ⭐
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={handleBuyStars}
-                      disabled={starsBusy}
-                      className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[46px]"
-                    >
-                      {starsBusy ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Star className="h-4 w-4 text-amber-300" />
-                      )}
-                      Купить {starsOffer.conversions_count} конв. за {starsOffer.stars_price} ⭐
-                    </button>
                   </div>
                 ) : null}
+
+                <DailyLeaderboardCard
+                  leaderboard={leaderboard}
+                  busy={leaderboardBusy}
+                  onToggleVisibility={handleToggleLeaderboardVisibility}
+                  onRefresh={handleRefreshLeaderboard}
+                />
 
                 <SettingsSupportTab
                   proxy={proxy}
@@ -8970,6 +10118,10 @@ export function App() {
                     onOpenProxyTab={() => setActiveTab('settings')}
                     onAccessUpdate={handleAccessUpdate}
                     onCleaningStateChange={setActiveClearJob}
+                    leaderboard={leaderboard}
+                    leaderboardBusy={leaderboardBusy}
+                    onToggleLeaderboardVisibility={handleToggleLeaderboardVisibility}
+                    onRefreshLeaderboard={handleRefreshLeaderboard}
                     previewDemoSignal={previewDemoSignal}
                     onNotice={showNotice}
                     onError={showError}
