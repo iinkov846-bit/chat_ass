@@ -449,6 +449,7 @@ class ConvertStates(StatesGroup):
     choosing_direction = State()
     waiting_for_session_files = State()
     waiting_for_tdata_zip = State()
+    waiting_for_tdata_passcode = State()
     choosing_tdata_account = State()
 
 
@@ -10051,23 +10052,7 @@ _TDATA_LOAD_ERROR_MSG = (
     "локальный код-пароль, архив повреждён или внутри нет активной сессии."
 )
 
-_TDATA_HEX_DIR_RE = re.compile(r"^[0-9a-fA-F]{16}(?:#[0-9]+)?$")
-_TDATA_HEX_KEY_FILE_RE = re.compile(r"^[0-9a-fA-F]{16}(?:#[0-9]+)?[0-9sS]?$")
-_TDATA_ROOT_AUTH_FILES = {
-    "key_datas",
-    "key_data",
-    "key_datas0",
-    "key_datas1",
-    "key_data0",
-    "key_data1",
-    "settingss",
-    "settings",
-    "settings0",
-    "settings1",
-    "prefix",
-    "usertag",
-}
-_TDATA_MAX_AUTH_FILE_SIZE = 4 * 1024 * 1024  # 4 MB per auth/map file
+_TDATA_MAX_AUTH_FILE_SIZE = 5 * 1024 * 1024  # 5 MB per file inside tdata
 _TG_DC_IPV4 = {
     1: "149.154.175.53",
     2: "149.154.167.51",
@@ -10077,26 +10062,63 @@ _TG_DC_IPV4 = {
 }
 
 
-def _load_tdesktop_safe(tdata_dir: str, passcode: Optional[str] = None) -> Any:
-    """Безопасно загружает TDesktop, перехватывая OpenTeleException (BaseException)."""
-    clean_pass = str(passcode or "")
+class TDataPasscodeRequiredError(ValueError):
+    """TData содержит файлы ключей, но для расшифровки требуется локальный код-пароль."""
+
+
+def _has_tdata_key_file(tdata_dir: str) -> bool:
+    """Проверяет наличие key_datas / key_data (или key_data*) в каталоге TData."""
     try:
-        if clean_pass:
-            try:
-                tdesk = TDesktop(tdata_dir, passcode=clean_pass)
-            except TypeError:
-                tdesk = TDesktop(tdata_dir)
-        else:
+        for name in os.listdir(tdata_dir):
+            low = name.lower()
+            if low in ("key_datas", "key_data") or low.startswith("key_data"):
+                if os.path.isfile(os.path.join(tdata_dir, name)):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def load_tdesktop_with_passcode(tdata_dir: str, passcode: Optional[str] = None) -> Any:
+    """Единая загрузка TDesktop с поддержкой локального код-пароля и перехватом BaseException."""
+    clean_pass = str(passcode or "")
+    tdesk: Any = None
+    try:
+        try:
+            tdesk = TDesktop(tdata_dir, passcode=clean_pass or None)
+        except TypeError:
             tdesk = TDesktop(tdata_dir)
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:
-        logger.warning(f"Ошибка TDesktop({tdata_dir}) [passcode={'yes' if clean_pass else 'no'}]: {type(exc).__name__}: {exc}")
-        raise ValueError(_TDATA_LOAD_ERROR_MSG) from None
+        logger.warning(
+            f"Ошибка TDesktop({tdata_dir}) [passcode={'yes' if clean_pass else 'no'}]: "
+            f"{type(exc).__name__}: {exc}"
+        )
 
-    if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
-        raise ValueError(_TDATA_LOAD_ERROR_MSG)
-    return tdesk
+    is_loaded = False
+    if tdesk is not None:
+        try:
+            is_loaded = bool(tdesk.isLoaded() and getattr(tdesk, "accounts", None))
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            logger.warning(f"Ошибка проверки tdesk.isLoaded() ({tdata_dir}): {type(exc).__name__}: {exc}")
+            is_loaded = False
+
+    if is_loaded:
+        return tdesk
+
+    if not clean_pass and _has_tdata_key_file(tdata_dir):
+        raise TDataPasscodeRequiredError("Требуется локальный код-пароль TData")
+    if clean_pass:
+        raise ValueError("Неверный локальный код-пароль от TData или архив повреждён") from None
+    raise ValueError(_TDATA_LOAD_ERROR_MSG) from None
+
+
+def _load_tdesktop_safe(tdata_dir: str, passcode: Optional[str] = None) -> Any:
+    """Обратно-совместимая обёртка над load_tdesktop_with_passcode."""
+    return load_tdesktop_with_passcode(tdata_dir, passcode=passcode)
 
 
 def _is_tdata_cache_dir_name(name: str) -> bool:
@@ -10145,7 +10167,7 @@ def _is_needed_tdata_entry(
     file_size: int,
     tdata_prefix: Optional[Tuple[str, ...]],
 ) -> bool:
-    """Строгий allowlist: извлекаем только файлы авторизации TData без кэша и user_data."""
+    """Blacklist-фильтр: пропускаем все файлы и папки внутри tdata (до 5 МБ), кроме кэша и log.txt."""
     if tdata_prefix is not None:
         plen = len(tdata_prefix)
         if plen > 0:
@@ -10160,31 +10182,17 @@ def _is_needed_tdata_entry(
     if not rel:
         return is_dir
 
-    # Пропускаем любые вложенные кэш-папки (user_data, user_data#N, emoji, cache и т.п.)
+    # Пропускаем любые вложенные кэш-папки (user_data*, emoji, cache*, media_cache*, webview, dumps и т.п.)
     if any(_is_tdata_cache_dir_name(seg) for seg in rel):
         return False
 
-    if len(rel) == 1:
-        name = rel[0]
-        if is_dir:
-            return bool(_TDATA_HEX_DIR_RE.match(name))
-        low = name.lower()
-        if (
-            low in _TDATA_ROOT_AUTH_FILES
-            or low.startswith("key_data")
-            or low.startswith("settings")
-            or _TDATA_HEX_KEY_FILE_RE.match(name)
-        ):
-            return file_size <= _TDATA_MAX_AUTH_FILE_SIZE
+    if is_dir:
+        return True
+
+    if rel[-1].lower() == "log.txt":
         return False
 
-    if len(rel) == 2 and not is_dir:
-        folder, fname = rel[0], rel[1]
-        if _TDATA_HEX_DIR_RE.match(folder):
-            return file_size <= _TDATA_MAX_AUTH_FILE_SIZE and fname.lower() != "log.txt"
-        return False
-
-    return False
+    return file_size <= _TDATA_MAX_AUTH_FILE_SIZE
 
 
 def _write_sqlite_session_from_tdesktop_acc(acc: Any, session_base: str) -> bool:
@@ -11416,89 +11424,27 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
 
             # Загружаем TDesktop безопасно (с опциональным passcode из подписи к архиву).
             caption_passcode = str(message.caption or "").strip() or None
-            tdesk = _load_tdesktop_safe(tdata_dir, passcode=caption_passcode)
-
-            accounts = list(tdesk.accounts)
             conv_data["tdata_dir"] = tdata_dir
-            conv_data["accounts"] = accounts
-
-            if len(accounts) == 1:
-                conv_data["converting"] = True
-                await wait_msg.delete()
-                await send_converted_tdata_accounts(
-                    message,
-                    state,
-                    user_id,
-                    [0],
-                    accounts,
-                    temp_dir,
-                    username=message.from_user.username,
-                    target_format=target_format,
+            try:
+                tdesk = load_tdesktop_with_passcode(tdata_dir, passcode=caption_passcode)
+            except TDataPasscodeRequiredError:
+                await state.set_state(ConvertStates.waiting_for_tdata_passcode)
+                await wait_msg.edit_text(
+                    "🔒 <b>На этой TData установлен локальный код-пароль.</b>\n\n"
+                    "Отправьте код-пароль ответным сообщением (или нажмите «Отмена»):",
+                    reply_markup=get_cancel_keyboard(),
                 )
                 return
 
-            buttons: List[List[InlineKeyboardButton]] = []
-            account_lines: List[str] = []
-
-            for idx, acc in enumerate(accounts):
-                acc_uid = getattr(acc, "UserId", None)
-                label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
-
-                probe_client: Optional[TelegramClient] = None
-                probe_session = os.path.join(temp_dir, f"probe_{idx}")
-                try:
-                    probe_client = await create_client_from_tdesktop(
-                        acc, probe_session, timeout=4.0, user_id=user_id
-                    )
-
-                    async def _probe_me() -> None:
-                        nonlocal label
-                        assert probe_client is not None
-                        await probe_client.connect()
-                        if await probe_client.is_user_authorized():
-                            me = await probe_client.get_me()
-                            if me:
-                                phone = f"+{str(me.phone).lstrip('+')}" if getattr(me, "phone", None) else None
-                                uname = f"@{me.username}" if getattr(me, "username", None) else None
-                                parts = [p for p in (phone, uname) if p]
-                                if parts:
-                                    label = " | ".join(parts)
-                                elif getattr(me, "id", None):
-                                    label = f"Аккаунт {idx + 1} (ID: {me.id})"
-
-                    await asyncio.wait_for(_probe_me(), timeout=6.0)
-                except Exception:
-                    pass
-                finally:
-                    await safe_disconnect_client(probe_client, save_session=False)
-                    for ext in (".session", ".session-journal"):
-                        if os.path.exists(probe_session + ext):
-                            try:
-                                os.remove(probe_session + ext)
-                            except Exception:
-                                pass
-
-                account_lines.append(f"• <b>{idx + 1}.</b> {html.escape(label)}")
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=f"👤 {label}",
-                            callback_data=f"conv_acc_{idx}",
-                        )
-                    ]
-                )
-
-            all_btn_text = "📦 Оба" if len(accounts) == 2 else f"📦 Все ({len(accounts)})"
-            buttons.append([InlineKeyboardButton(text=all_btn_text, callback_data="conv_acc_all")])
-            buttons.append([InlineKeyboardButton(text="❌ Отменить и начать заново", callback_data="cancel_action")])
-
-            target_label = "StringSession" if target_format == "string" else ".session + .json"
-            await state.set_state(ConvertStates.choosing_tdata_account)
-            await wait_msg.edit_text(
-                f"👥 <b>В загруженном TData найдено аккаунтов: {len(accounts)}</b>\n\n"
-                + "\n".join(account_lines)
-                + f"\n\nВыберите, какой аккаунт конвертировать в <code>{target_label}</code>:",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            await _finalize_bot_tdata_loaded(
+                message=message,
+                state=state,
+                wait_msg=wait_msg,
+                user_id=user_id,
+                conv_data=conv_data,
+                tdata_dir=tdata_dir,
+                tdesk=tdesk,
+                target_format=target_format,
             )
 
         except zipfile.BadZipFile:
@@ -11512,6 +11458,162 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
             logger.error(f"Ошибка разбора TData для {user_id}: {type(e).__name__}: {e}")
             await wait_msg.edit_text(
                 f"❌ Ошибка при чтении <code>TData</code>: <code>{html.escape(str(e))}</code>",
+                reply_markup=get_cancel_keyboard(),
+            )
+
+
+async def _finalize_bot_tdata_loaded(
+    message: Message,
+    state: FSMContext,
+    wait_msg: Message,
+    user_id: int,
+    conv_data: Dict[str, Any],
+    tdata_dir: str,
+    tdesk: Any,
+    target_format: str,
+) -> None:
+    temp_dir = conv_data["temp_dir"]
+    accounts = list(tdesk.accounts)
+    conv_data["tdata_dir"] = tdata_dir
+    conv_data["accounts"] = accounts
+
+    if len(accounts) == 1:
+        conv_data["converting"] = True
+        await wait_msg.delete()
+        await send_converted_tdata_accounts(
+            message,
+            state,
+            user_id,
+            [0],
+            accounts,
+            temp_dir,
+            username=message.from_user.username if message.from_user else None,
+            target_format=target_format,
+        )
+        return
+
+    buttons: List[List[InlineKeyboardButton]] = []
+    account_lines: List[str] = []
+
+    for idx, acc in enumerate(accounts):
+        acc_uid = getattr(acc, "UserId", None)
+        label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
+
+        probe_client: Optional[TelegramClient] = None
+        probe_session = os.path.join(temp_dir, f"probe_{idx}")
+        try:
+            probe_client = await create_client_from_tdesktop(
+                acc, probe_session, timeout=4.0, user_id=user_id
+            )
+
+            async def _probe_me() -> None:
+                nonlocal label
+                assert probe_client is not None
+                await probe_client.connect()
+                if await probe_client.is_user_authorized():
+                    me = await probe_client.get_me()
+                    if me:
+                        phone = f"+{str(me.phone).lstrip('+')}" if getattr(me, "phone", None) else None
+                        uname = f"@{me.username}" if getattr(me, "username", None) else None
+                        parts = [p for p in (phone, uname) if p]
+                        if parts:
+                            label = " | ".join(parts)
+                        elif getattr(me, "id", None):
+                            label = f"Аккаунт {idx + 1} (ID: {me.id})"
+
+            await asyncio.wait_for(_probe_me(), timeout=6.0)
+        except Exception:
+            pass
+        finally:
+            await safe_disconnect_client(probe_client, save_session=False)
+            for ext in (".session", ".session-journal"):
+                if os.path.exists(probe_session + ext):
+                    try:
+                        os.remove(probe_session + ext)
+                    except Exception:
+                        pass
+
+        account_lines.append(f"• <b>{idx + 1}.</b> {html.escape(label)}")
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👤 {label}",
+                    callback_data=f"conv_acc_{idx}",
+                )
+            ]
+        )
+
+    all_btn_text = "📦 Оба" if len(accounts) == 2 else f"📦 Все ({len(accounts)})"
+    buttons.append([InlineKeyboardButton(text=all_btn_text, callback_data="conv_acc_all")])
+    buttons.append([InlineKeyboardButton(text="❌ Отменить и начать заново", callback_data="cancel_action")])
+
+    target_label = "StringSession" if target_format == "string" else ".session + .json"
+    await state.set_state(ConvertStates.choosing_tdata_account)
+    await wait_msg.edit_text(
+        f"👥 <b>В загруженном TData найдено аккаунтов: {len(accounts)}</b>\n\n"
+        + "\n".join(account_lines)
+        + f"\n\nВыберите, какой аккаунт конвертировать в <code>{target_label}</code>:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+@router.message(ConvertStates.waiting_for_tdata_passcode)
+async def process_tdata_passcode_input(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+
+    status, record = get_user_access_status(user_id, message.from_user.username)
+    if status not in ("owner", "active"):
+        await state.clear()
+        await cleanup_session(user_id)
+        await deny_access_message(message, status, record)
+        return
+
+    conv_data = convert_sessions.get(user_id)
+    tdata_dir = conv_data.get("tdata_dir") if conv_data else None
+    if not conv_data or not tdata_dir or not os.path.isdir(tdata_dir):
+        await enter_menu_mode(state)
+        await message.answer(
+            "⚠️ Сессия конвертера истекла. Отправьте архив <code>TData</code> заново:",
+            reply_markup=get_format_keyboard(user_id),
+        )
+        return
+
+    entered = (message.text or "").strip()
+    if not entered:
+        await message.answer(
+            "⚠️ Отправьте текстовый локальный код-пароль от <code>TData</code> (или нажмите «Отмена»):",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    async with conv_data["lock"]:
+        if conv_data.get("converting"):
+            await message.answer("⏳ Конвертация уже выполняется, подождите немного...")
+            return
+
+        wait_msg = await message.answer("🔓 Проверяю код-пароль и расшифровываю <code>TData</code>...")
+        target_format = conv_data.get("target_format", "session")
+        try:
+            tdesk = load_tdesktop_with_passcode(tdata_dir, passcode=entered)
+            await _finalize_bot_tdata_loaded(
+                message=message,
+                state=state,
+                wait_msg=wait_msg,
+                user_id=user_id,
+                conv_data=conv_data,
+                tdata_dir=tdata_dir,
+                tdesk=tdesk,
+                target_format=target_format,
+            )
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:
+            logger.warning(f"Неудачная попытка расшифровки TData по паролю для {user_id}: {type(e).__name__}: {e}")
+            msg = str(e) if isinstance(e, ValueError) else "Неверный локальный код-пароль от TData или архив повреждён"
+            await wait_msg.edit_text(
+                f"❌ {html.escape(msg)}\n\nПопробуйте ввести код-пароль ещё раз или нажмите «Отмена»:",
                 reply_markup=get_cancel_keyboard(),
             )
 
@@ -17125,27 +17227,37 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         zip_path = os.path.join(work_dir, "input_tdata.zip")
         got_file = False
         passcode: Optional[str] = None
+        retry_job_id = ""
+        is_retry_job = False
+        job_id = ""
+        tdata_dir = ""
 
         try:
-            os.makedirs(work_dir, exist_ok=True)
             ctype = (request.content_type or "").lower()
             if ctype == "application/json":
                 body = await read_json_body(request)
+                retry_job_id = str(body.get("job_id") or "").strip()
                 b64_data = str(body.get("data_b64") or "")
                 raw_pass = body.get("passcode")
                 if raw_pass is not None and str(raw_pass) != "":
                     passcode = str(raw_pass)
-                if b64_data:
+                if retry_job_id and not b64_data:
+                    is_retry_job = True
+                elif b64_data:
+                    os.makedirs(work_dir, exist_ok=True)
                     with open(zip_path, "wb") as f:
                         f.write(base64.b64decode(b64_data))
                     got_file = True
             else:
+                os.makedirs(work_dir, exist_ok=True)
                 reader = await request.multipart()
                 async for part in reader:
                     if part.name == "passcode":
                         raw_pass = await part.text()
                         if raw_pass:
                             passcode = str(raw_pass)
+                    elif part.name == "job_id":
+                        retry_job_id = (await part.text()).strip()
                     elif part.name == "file":
                         got_file = True
                         with open(zip_path, "wb") as f:
@@ -17154,36 +17266,63 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                                 if not chunk:
                                     break
                                 f.write(chunk)
-            if not got_file:
-                shutil.rmtree(work_dir, ignore_errors=True)
-                return web.json_response({"error": "Архив не передан."}, status=400)
+                if retry_job_id and not got_file:
+                    is_retry_job = True
 
-            zip_bytes = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
-            logger.info(
-                f"[CONV] tdata_inspect upload ok uid={uid} ctype={ctype!r} bytes={zip_bytes} passcode={'yes' if passcode else 'no'}"
-            )
-
-            ext_dir = os.path.join(work_dir, "extracted")
-            await asyncio.wait_for(
-                asyncio.to_thread(safe_extract_zip, zip_path, ext_dir, 300 * 1024 * 1024, True),
-                timeout=35.0,
-            )
-            # Сразу освобождаем исходный архив с диска (мог содержать тяжёлый user_data/кэш).
-            try:
-                os.remove(zip_path)
-            except OSError:
-                pass
-            tdata_dir = await asyncio.to_thread(find_tdata_directory, ext_dir)
-            if not tdata_dir:
+            if is_retry_job:
                 shutil.rmtree(work_dir, ignore_errors=True)
-                return web.json_response(
-                    {"error": "Внутри архива не найдена папка tdata или файл key_datas."},
-                    status=400,
+                existing_job = webapp_convert_jobs.get(retry_job_id)
+                if not existing_job or int(existing_job.get("user_id", 0)) != uid:
+                    return web.json_response(
+                        {"error": "Задача расшифровки TData не найдена или истекла. Загрузите архив снова."},
+                        status=404,
+                    )
+                existing_dir = str(existing_job.get("tdata_dir") or "")
+                if not existing_dir or not os.path.isdir(existing_dir):
+                    webapp_convert_jobs.pop(retry_job_id, None)
+                    return web.json_response(
+                        {"error": "Временные файлы TData устарели. Загрузите архив снова."},
+                        status=404,
+                    )
+                job_id = retry_job_id
+                work_dir = str(existing_job.get("temp_dir") or "")
+                tdata_dir = existing_dir
+                logger.info(
+                    f"[CONV] tdata_inspect passcode retry uid={uid} job={job_id} passcode={'yes' if passcode else 'no'}"
                 )
+            else:
+                if not got_file:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return web.json_response({"error": "Архив не передан."}, status=400)
+
+                zip_bytes = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
+                logger.info(
+                    f"[CONV] tdata_inspect upload ok uid={uid} ctype={ctype!r} bytes={zip_bytes} passcode={'yes' if passcode else 'no'}"
+                )
+
+                ext_dir = os.path.join(work_dir, "extracted")
+                await asyncio.wait_for(
+                    asyncio.to_thread(safe_extract_zip, zip_path, ext_dir, 300 * 1024 * 1024, True),
+                    timeout=35.0,
+                )
+                # Сразу освобождаем исходный архив с диска (мог содержать тяжёлый user_data/кэш).
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+                found_dir = await asyncio.to_thread(find_tdata_directory, ext_dir)
+                if not found_dir:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    return web.json_response(
+                        {"error": "Внутри архива не найдена папка tdata или файл key_datas."},
+                        status=400,
+                    )
+                tdata_dir = found_dir
+                job_id = secrets.token_urlsafe(16)
 
             logger.info(f"[CONV] tdata_inspect loading TDesktop uid={uid} dir={tdata_dir}")
             # Загружаем TDesktop в основном потоке с перехватом OpenTeleException (BaseException).
-            tdesk = _load_tdesktop_safe(tdata_dir, passcode=passcode)
+            tdesk = load_tdesktop_with_passcode(tdata_dir, passcode=passcode)
             logger.info(
                 f"[CONV] tdata_inspect loaded uid={uid} accounts={len(tdesk.accounts)}"
             )
@@ -17195,26 +17334,44 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 label = f"Аккаунт {idx + 1} (ID: {acc_uid})" if acc_uid else f"Аккаунт {idx + 1}"
                 previews.append({"index": idx, "label": label, "user_id": acc_uid})
 
-            job_id = secrets.token_urlsafe(16)
             webapp_convert_jobs[job_id] = {
                 "user_id": uid,
                 "temp_dir": work_dir,
+                "tdata_dir": tdata_dir,
                 "accounts": accounts,
+                "awaiting_passcode": False,
                 "created_at": time.time(),
             }
-            return web.json_response({"job_id": job_id, "accounts": previews})
+            return web.json_response({"stage": "ready", "job_id": job_id, "accounts": previews})
+        except TDataPasscodeRequiredError:
+            if not job_id:
+                job_id = secrets.token_urlsafe(16)
+            webapp_convert_jobs[job_id] = {
+                "user_id": uid,
+                "temp_dir": work_dir,
+                "tdata_dir": tdata_dir,
+                "awaiting_passcode": True,
+                "created_at": time.time(),
+            }
+            logger.info(f"[CONV] tdata_inspect need_passcode uid={uid} job={job_id}")
+            return web.json_response({"stage": "need_passcode", "job_id": job_id})
         except asyncio.TimeoutError:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if not is_retry_job:
+                shutil.rmtree(work_dir, ignore_errors=True)
             return web.json_response(
                 {"error": "Превышено время разбора архива TData. Попробуйте ещё раз."},
                 status=504,
             )
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if not is_retry_job:
+                shutil.rmtree(work_dir, ignore_errors=True)
             raise
         except BaseException as e:
             logger.exception(f"Ошибка handle_convert_tdata_inspect (uid={uid}): {type(e).__name__}: {e}")
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if is_retry_job and job_id in webapp_convert_jobs:
+                webapp_convert_jobs[job_id]["created_at"] = time.time()
+            else:
+                shutil.rmtree(work_dir, ignore_errors=True)
             msg = str(e) if isinstance(e, ValueError) else _TDATA_LOAD_ERROR_MSG
             return web.json_response({"error": msg}, status=400)
 
@@ -17233,6 +17390,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         job = webapp_convert_jobs.get(job_id)
         if not job or int(job.get("user_id", 0)) != uid:
             return web.json_response({"error": "Задача конвертации TData не найдена или истекла."}, status=404)
+        if job.get("awaiting_passcode") or not job.get("accounts"):
+            return web.json_response({"error": "Сначала введите локальный код-пароль TData."}, status=400)
 
         accounts = job["accounts"]
         if not isinstance(raw_indices, list):

@@ -443,8 +443,9 @@ interface TdataAccountPreview {
 }
 
 interface TdataInspectResponse {
+  stage?: 'need_passcode' | 'ready';
   job_id: string;
-  accounts: TdataAccountPreview[];
+  accounts?: TdataAccountPreview[];
 }
 
 interface ConverterAccountResult {
@@ -4601,24 +4602,7 @@ const TDATA_CACHE_DIRS = new Set([
   'themes',
 ]);
 
-const TDATA_ROOT_AUTH_FILES = new Set([
-  'key_datas',
-  'key_data',
-  'key_datas0',
-  'key_datas1',
-  'key_data0',
-  'key_data1',
-  'settingss',
-  'settings',
-  'settings0',
-  'settings1',
-  'prefix',
-  'usertag',
-]);
-
-const TDATA_HEX_DIR_RE = /^[0-9a-fA-F]{16}(?:#[0-9]+)?$/;
-const TDATA_HEX_KEY_FILE_RE = /^[0-9a-fA-F]{16}(?:#[0-9]+)?[0-9sS]?$/;
-const TDATA_MAX_AUTH_ENTRY_BYTES = 4 * 1024 * 1024;
+const TDATA_MAX_AUTH_ENTRY_BYTES = 5 * 1024 * 1024;
 
 function isTdataCacheDir(name: string): boolean {
   const low = name.toLowerCase();
@@ -4698,30 +4682,12 @@ function isNeededTdataZipEntry(entry: ParsedZipCdEntry, prefix: string[] | null)
   if (rel.length === 0) return entry.isDir;
   if (rel.some(isTdataCacheDir)) return false;
 
-  if (rel.length === 1) {
-    const name = rel[0];
-    if (entry.isDir) return TDATA_HEX_DIR_RE.test(name);
-    const low = name.toLowerCase();
-    if (
-      TDATA_ROOT_AUTH_FILES.has(low) ||
-      low.startsWith('key_data') ||
-      low.startsWith('settings') ||
-      TDATA_HEX_KEY_FILE_RE.test(name)
-    ) {
-      return entry.uncompSize <= TDATA_MAX_AUTH_ENTRY_BYTES;
-    }
-    return false;
-  }
+  if (entry.isDir) return true;
 
-  if (rel.length === 2 && !entry.isDir) {
-    const [folder, fname] = rel;
-    if (TDATA_HEX_DIR_RE.test(folder)) {
-      return entry.uncompSize <= TDATA_MAX_AUTH_ENTRY_BYTES && fname.toLowerCase() !== 'log.txt';
-    }
-    return false;
-  }
+  const fileName = rel[rel.length - 1].toLowerCase();
+  if (fileName === 'log.txt') return false;
 
-  return false;
+  return entry.uncompSize <= TDATA_MAX_AUTH_ENTRY_BYTES;
 }
 
 /**
@@ -4933,6 +4899,9 @@ const ConverterTab: React.FC<{
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [allowNoJson, setAllowNoJson] = useState(false);
   const [tdataPasscode, setTdataPasscode] = useState('');
+  const [needPasscodeJobId, setNeedPasscodeJobId] = useState<string | null>(null);
+  const [passcodeUnlockValue, setPasscodeUnlockValue] = useState('');
+  const [showUnlockPasscode, setShowUnlockPasscode] = useState(false);
 
   const [tdataJobId, setTdataJobId] = useState<string | null>(null);
   const [tdataAccounts, setTdataAccounts] = useState<TdataAccountPreview[]>([]);
@@ -4950,6 +4919,9 @@ const ConverterTab: React.FC<{
   const clearJob = () => {
     setSelectedFiles([]);
     setTdataPasscode('');
+    setNeedPasscodeJobId(null);
+    setPasscodeUnlockValue('');
+    setShowUnlockPasscode(false);
     setTdataJobId(null);
     setTdataAccounts([]);
     setSelectedIndices([]);
@@ -4966,6 +4938,8 @@ const ConverterTab: React.FC<{
   const handleFilesPick = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setSelectedFiles(Array.from(files));
+    setNeedPasscodeJobId(null);
+    setPasscodeUnlockValue('');
     setTdataJobId(null);
     setTdataAccounts([]);
     setSelectedIndices([]);
@@ -5078,14 +5052,23 @@ const ConverterTab: React.FC<{
         });
       }
 
-      if (inspected.accounts.length === 1) {
+      if (inspected.stage === 'need_passcode' && inspected.job_id) {
+        setNeedPasscodeJobId(inspected.job_id);
+        setPasscodeUnlockValue('');
+        setShowUnlockPasscode(false);
+        hapticImpact('medium');
+        return;
+      }
+
+      const accounts = inspected.accounts ?? [];
+      if (accounts.length === 1) {
         const runRes = await apiFetch<ConverterRunResponse>('/api/webapp/convert/tdata/run', {
           method: 'POST',
           body: JSON.stringify({
             job_id: inspected.job_id,
             direction,
             session_pack: sessionPack,
-            indices: [inspected.accounts[0].index],
+            indices: [accounts[0].index],
           }),
         });
         setResults(runRes.results);
@@ -5094,13 +5077,71 @@ const ConverterTab: React.FC<{
         if (runRes.notice) onNotice(runRes.notice);
       } else {
         setTdataJobId(inspected.job_id);
-        setTdataAccounts(inspected.accounts);
-        setSelectedIndices(inspected.accounts.map((a) => a.index));
+        setTdataAccounts(accounts);
+        setSelectedIndices(accounts.map((a) => a.index));
         hapticImpact('medium');
       }
     } catch (err) {
       hapticNotify('error');
       onError(err instanceof Error ? err.message : 'Не удалось разобрать архив TData.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnlockTdataPasscode = async () => {
+    if (!needPasscodeJobId) return;
+    const trimmed = passcodeUnlockValue.trim();
+    if (!trimmed) {
+      onError('Введите локальный код-пароль от TData.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
+        method: 'POST',
+        body: JSON.stringify({
+          job_id: needPasscodeJobId,
+          passcode: trimmed,
+        }),
+      });
+
+      if (inspected.stage === 'need_passcode' && inspected.job_id) {
+        setNeedPasscodeJobId(inspected.job_id);
+        hapticNotify('warning');
+        onError('Введите локальный код-пароль от TData.');
+        return;
+      }
+
+      const accounts = inspected.accounts ?? [];
+      setNeedPasscodeJobId(null);
+      setPasscodeUnlockValue('');
+      setShowUnlockPasscode(false);
+
+      if (accounts.length === 1) {
+        const runRes = await apiFetch<ConverterRunResponse>('/api/webapp/convert/tdata/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            job_id: inspected.job_id,
+            direction,
+            session_pack: sessionPack,
+            indices: [accounts[0].index],
+          }),
+        });
+        setResults(runRes.results);
+        onAccessUpdate(runRes.access, { preserveView: true });
+        hapticNotify('success');
+        if (runRes.notice) onNotice(runRes.notice);
+      } else {
+        setTdataJobId(inspected.job_id);
+        setTdataAccounts(accounts);
+        setSelectedIndices(accounts.map((a) => a.index));
+        hapticImpact('medium');
+      }
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Неверный локальный код-пароль от TData.');
     } finally {
       setBusy(false);
     }
@@ -5322,6 +5363,75 @@ const ConverterTab: React.FC<{
               className="liquid-btn-ghost rounded-xl px-4 py-3 text-sm min-h-[46px]"
             >
               Выбрать и конвертировать все
+            </button>
+          </div>
+        </div>
+      ) : needPasscodeJobId ? (
+        <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3 border-b border-white/[0.08] pb-3">
+            <div className="flex items-start gap-3">
+              <div className="h-10 w-10 rounded-xl bg-amber-500/15 border border-amber-400/25 flex items-center justify-center shrink-0">
+                <Lock className="h-5 w-5 text-amber-300" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-semibold text-white">
+                  Требуется локальный код-пароль TData
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                  Архив уже загружен и сохранён. Введите локальный пароль от Telegram Desktop, чтобы расшифровать и продолжить без повторной загрузки.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="tdata-unlock-passcode" className="text-xs font-medium text-slate-300">
+              Локальный код-пароль
+            </label>
+            <div className="relative">
+              <input
+                id="tdata-unlock-passcode"
+                type={showUnlockPasscode ? 'text' : 'password'}
+                value={passcodeUnlockValue}
+                autoFocus
+                onChange={(e) => setPasscodeUnlockValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !busy && passcodeUnlockValue.trim()) {
+                    e.preventDefault();
+                    handleUnlockTdataPasscode();
+                  }
+                }}
+                placeholder="Введите пароль TData"
+                className="w-full rounded-xl bg-slate-950/60 border border-white/10 px-3.5 py-3 pr-11 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400/60 transition min-h-[46px]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowUnlockPasscode((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-slate-400 hover:text-white transition"
+                aria-label={showUnlockPasscode ? 'Скрыть пароль' : 'Показать пароль'}
+              >
+                {showUnlockPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={busy || !passcodeUnlockValue.trim()}
+              onClick={handleUnlockTdataPasscode}
+              className="liquid-btn-primary rounded-xl px-4 py-3 text-sm inline-flex items-center gap-2 min-h-[46px]"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+              Расшифровать и продолжить
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={clearJob}
+              className="liquid-btn-ghost rounded-xl px-4 py-3 text-sm min-h-[46px]"
+            >
+              Отмена
             </button>
           </div>
         </div>
