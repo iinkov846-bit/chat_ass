@@ -6,7 +6,8 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --legacy-peer-deps --no-audit --no-fund
 
-COPY index.html app.tsx app.css tsconfig.json vite.config.ts ./
+# Копируем все исходники фронтенда, включая папку src/
+COPY . .
 RUN npm run build
 
 # Переходим на Python 3.12 (поддерживает самые свежие библиотеки и имеет готовые wheels для PyQt5)
