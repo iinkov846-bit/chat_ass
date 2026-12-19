@@ -6618,9 +6618,9 @@ async def export_verified_tdata_from_client(
                 client.ToTDesktop(flag=CreateNewSession, api=desktop_api, password=two_fa),
                 timeout=min(max(timeout, 8.0), 12.0),
             )
-            await asyncio.to_thread(tdesk_new.SaveTData, tdata_dir)
+            tdesk_new.SaveTData(tdata_dir)
             files_new = _collect_tdata_files(tdata_dir)
-            check_new = await asyncio.to_thread(TDesktop, tdata_dir)
+            check_new = TDesktop(tdata_dir)
             if files_new and check_new.isLoaded() and getattr(check_new, "accounts", None):
                 new_acc = getattr(check_new, "mainAccount", None) or check_new.accounts[0]
                 new_dc = int(getattr(new_acc, "MainDcId", 0) or 0)
@@ -6654,9 +6654,9 @@ async def export_verified_tdata_from_client(
                 client.ToTDesktop(flag=UseCurrentSession),
                 timeout=timeout,
             )
-        await asyncio.to_thread(tdesk.SaveTData, tdata_dir)
+        tdesk.SaveTData(tdata_dir)
 
-    check = await asyncio.to_thread(verify_saved_tdata_dir, tdata_dir, dc_id, user_id, auth_key_bytes)
+    check = verify_saved_tdata_dir(tdata_dir, dc_id, user_id, auth_key_bytes)
     if not check["ok"] and not created_new_ok:
         logger.warning(
             f"TData verification failed after client.ToTDesktop ({check['reason']}); "
@@ -10436,8 +10436,8 @@ async def convert_session_pair_to_tdata(
         await safe_disconnect_client(client, save_session=False)
 
     if not online_ok:
-        built_offline = await asyncio.to_thread(
-            _try_offline_build,
+        # Вызываем в основном потоке: opentele/PyQt5 TDesktop не потокобезопасен на Linux.
+        built_offline = _try_offline_build(
             "таймаут 26 сек" if isinstance(online_err, asyncio.TimeoutError) else str(online_err),
         )
         if not built_offline:
@@ -11378,7 +11378,8 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
                 )
                 return
 
-            tdesk = await asyncio.wait_for(asyncio.to_thread(TDesktop, tdata_dir), timeout=20.0)
+            # Загружаем TDesktop в основном потоке (безопасно для PyQt5/QByteArray).
+            tdesk = TDesktop(tdata_dir)
             if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
                 await wait_msg.edit_text(
                     "❌ Не удалось загрузить аккаунты из <code>TData</code> (возможно, архив поврежден или защищен локальным паролем).",
@@ -15833,7 +15834,40 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
 
 
 def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
-    app = web.Application(client_max_size=512 * 1024 * 1024)
+    @web.middleware
+    async def webapp_diag_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+        is_conv = request.path.startswith("/api/webapp/convert/")
+        t0 = time.monotonic()
+        if is_conv:
+            logger.info(
+                f"[CONV] START {request.method} {request.path} "
+                f"ctype={request.content_type!r} clen={request.content_length}"
+            )
+        try:
+            resp = await handler(request)
+            if is_conv:
+                logger.info(
+                    f"[CONV] DONE {request.method} {request.path} "
+                    f"status={resp.status} ms={int((time.monotonic() - t0) * 1000)}"
+                )
+            return resp
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            logger.exception(
+                f"[WEBAPP] Unhandled error on {request.method} {request.path}: {e}"
+            )
+            if request.path.startswith("/api/"):
+                return web.json_response(
+                    {"error": f"Внутренняя ошибка сервера: {e}"},
+                    status=500,
+                )
+            raise
+
+    app = web.Application(
+        client_max_size=512 * 1024 * 1024,
+        middlewares=[webapp_diag_middleware],
+    )
 
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
@@ -16873,32 +16907,55 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         uname = user.get("username")
         touch_online_user(uid, uname, user.get("full_name"), surface="miniapp", action="создаёт TData / сессию", is_creating_tdata=True)
 
-        reader = await request.multipart()
         direction = "session_to_tdata"
         allow_no_json = False
         work_dir = f"/tmp/wa_conv_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
-        os.makedirs(work_dir, exist_ok=True)
         uploaded_paths: List[str] = []
 
         try:
-            async for part in reader:
-                if part.name == "direction":
-                    direction = (await part.text()).strip()
-                elif part.name == "allow_no_json":
-                    allow_no_json = (await part.text()).strip() == "1"
-                elif part.name == "files":
-                    raw_name = os.path.basename(part.filename or "")
-                    if not raw_name:
-                        continue
-                    safe_name = re.sub(r"[^A-Za-z0-9_.\-+]", "_", raw_name)
-                    dst = os.path.join(work_dir, safe_name)
-                    with open(dst, "wb") as f:
-                        while True:
-                            chunk = await part.read_chunk()
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                    uploaded_paths.append(dst)
+            os.makedirs(work_dir, exist_ok=True)
+            ctype = (request.content_type or "").lower()
+            if ctype == "application/json":
+                body = await read_json_body(request)
+                direction = str(body.get("direction") or "session_to_tdata").strip()
+                allow_no_json = bool(body.get("allow_no_json", False))
+                raw_files = body.get("files") or []
+                if isinstance(raw_files, list):
+                    for item in raw_files:
+                        if not isinstance(item, dict):
+                            continue
+                        raw_name = os.path.basename(str(item.get("name") or ""))
+                        b64_data = str(item.get("data_b64") or "")
+                        if not raw_name or not b64_data:
+                            continue
+                        safe_name = re.sub(r"[^A-Za-z0-9_.\-+]", "_", raw_name)
+                        dst = os.path.join(work_dir, safe_name)
+                        with open(dst, "wb") as f:
+                            f.write(base64.b64decode(b64_data))
+                        uploaded_paths.append(dst)
+            else:
+                reader = await request.multipart()
+                async for part in reader:
+                    if part.name == "direction":
+                        direction = (await part.text()).strip()
+                    elif part.name == "allow_no_json":
+                        allow_no_json = (await part.text()).strip() == "1"
+                    elif part.name == "files":
+                        raw_name = os.path.basename(part.filename or "")
+                        if not raw_name:
+                            continue
+                        safe_name = re.sub(r"[^A-Za-z0-9_.\-+]", "_", raw_name)
+                        dst = os.path.join(work_dir, safe_name)
+                        with open(dst, "wb") as f:
+                            while True:
+                                chunk = await part.read_chunk(size=1024 * 1024)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                        uploaded_paths.append(dst)
+            logger.info(
+                f"[CONV] session upload ok uid={uid} dir={direction} ctype={ctype!r} files={len(uploaded_paths)}"
+            )
 
             session_file: Optional[str] = None
             json_file: Optional[str] = None
@@ -17025,25 +17082,39 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         uid = int(user["id"])
         cleanup_expired_webapp_artifacts()
 
-        reader = await request.multipart()
         work_dir = f"/tmp/wa_tdinspect_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
-        os.makedirs(work_dir, exist_ok=True)
         zip_path = os.path.join(work_dir, "input_tdata.zip")
         got_file = False
 
         try:
-            async for part in reader:
-                if part.name == "file":
-                    got_file = True
+            os.makedirs(work_dir, exist_ok=True)
+            ctype = (request.content_type or "").lower()
+            if ctype == "application/json":
+                body = await read_json_body(request)
+                b64_data = str(body.get("data_b64") or "")
+                if b64_data:
                     with open(zip_path, "wb") as f:
-                        while True:
-                            chunk = await part.read_chunk(size=1024 * 1024)
-                            if not chunk:
-                                break
-                            f.write(chunk)
+                        f.write(base64.b64decode(b64_data))
+                    got_file = True
+            else:
+                reader = await request.multipart()
+                async for part in reader:
+                    if part.name == "file":
+                        got_file = True
+                        with open(zip_path, "wb") as f:
+                            while True:
+                                chunk = await part.read_chunk(size=1024 * 1024)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
             if not got_file:
                 shutil.rmtree(work_dir, ignore_errors=True)
                 return web.json_response({"error": "Архив не передан."}, status=400)
+
+            zip_bytes = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
+            logger.info(
+                f"[CONV] tdata_inspect upload ok uid={uid} ctype={ctype!r} bytes={zip_bytes}"
+            )
 
             ext_dir = os.path.join(work_dir, "extracted")
             await asyncio.wait_for(
@@ -17063,13 +17134,18 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     status=400,
                 )
 
-            tdesk = await asyncio.wait_for(asyncio.to_thread(TDesktop, tdata_dir), timeout=20.0)
+            logger.info(f"[CONV] tdata_inspect loading TDesktop uid={uid} dir={tdata_dir}")
+            # Загружаем TDesktop в основном потоке — безопасно для PyQt5/QByteArray на Linux.
+            tdesk = TDesktop(tdata_dir)
             if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
                 shutil.rmtree(work_dir, ignore_errors=True)
                 return web.json_response(
                     {"error": "Не удалось загрузить аккаунты из TData (архив повреждён или под локальным паролем)."},
                     status=400,
                 )
+            logger.info(
+                f"[CONV] tdata_inspect loaded uid={uid} accounts={len(tdesk.accounts)}"
+            )
 
             accounts = list(tdesk.accounts)
             previews: List[Dict[str, Any]] = []
@@ -17200,6 +17276,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 return batch_results
 
             results = await asyncio.wait_for(_run_tdata_batch(), timeout=48.0)
+            logger.info(
+                f"[CONV] tdata_run ok uid={uid} dir={direction} count={len(results)}"
+            )
 
             _still, notice_text = record_user_conversion(uid, uname, count=len(results))
             return web.json_response(

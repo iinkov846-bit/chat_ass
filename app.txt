@@ -4965,6 +4965,19 @@ const ConverterTab: React.FC<{
     setResults(null);
   };
 
+  const MAX_JSON_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+  const fileToBase64 = async (file: File): Promise<string> => {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  };
+
   const handleConvertSession = async () => {
     if (!inTelegram) {
       onError('Откройте Mini App через Telegram-бота, чтобы запускать конвертацию.');
@@ -4977,17 +4990,35 @@ const ConverterTab: React.FC<{
 
     setBusy(true);
     try {
-      const form = new FormData();
-      form.append('direction', direction);
-      form.append('allow_no_json', allowNoJson ? '1' : '0');
-      for (const f of selectedFiles) {
-        form.append('files', f, f.name);
+      const totalBytes = selectedFiles.reduce((sum, f) => sum + f.size, 0);
+      let res: ConverterRunResponse;
+      if (totalBytes <= MAX_JSON_UPLOAD_BYTES) {
+        const filesPayload = await Promise.all(
+          selectedFiles.map(async (f) => ({
+            name: f.name,
+            data_b64: await fileToBase64(f),
+          }))
+        );
+        res = await apiFetch<ConverterRunResponse>('/api/webapp/convert/session', {
+          method: 'POST',
+          body: JSON.stringify({
+            direction,
+            allow_no_json: allowNoJson,
+            files: filesPayload,
+          }),
+        });
+      } else {
+        const form = new FormData();
+        form.append('direction', direction);
+        form.append('allow_no_json', allowNoJson ? '1' : '0');
+        for (const f of selectedFiles) {
+          form.append('files', f, f.name);
+        }
+        res = await apiFetch<ConverterRunResponse>('/api/webapp/convert/session', {
+          method: 'POST',
+          body: form,
+        });
       }
-
-      const res = await apiFetch<ConverterRunResponse>('/api/webapp/convert/session', {
-        method: 'POST',
-        body: form,
-      });
 
       setResults(res.results);
       onAccessUpdate(res.access, { preserveView: true });
@@ -5014,13 +5045,24 @@ const ConverterTab: React.FC<{
     setBusy(true);
     try {
       const uploadFile = await stripTdataZipInBrowser(selectedFiles[0]);
-      const form = new FormData();
-      form.append('file', uploadFile, uploadFile.name);
-
-      const inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
-        method: 'POST',
-        body: form,
-      });
+      let inspected: TdataInspectResponse;
+      if (uploadFile.size <= MAX_JSON_UPLOAD_BYTES) {
+        const data_b64 = await fileToBase64(uploadFile);
+        inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
+          method: 'POST',
+          body: JSON.stringify({
+            filename: uploadFile.name,
+            data_b64,
+          }),
+        });
+      } else {
+        const form = new FormData();
+        form.append('file', uploadFile, uploadFile.name);
+        inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
+          method: 'POST',
+          body: form,
+        });
+      }
 
       if (inspected.accounts.length === 1) {
         const runRes = await apiFetch<ConverterRunResponse>('/api/webapp/convert/tdata/run', {
@@ -12612,22 +12654,22 @@ export function App() {
               const downloadItems = [
                 {
                   name: 'main.py',
-                  desc: 'Бэкенд: авто-фильтр TData без user_data/кэша и мгновенная сборка .session',
-                  size: 859782,
+                  desc: 'Бэкенд: JSON-загрузка вместо multipart, потокобезопасный TDesktop и логирование [CONV]',
+                  size: 863546,
                   url: '/downloads/main.py',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.tsx',
-                  desc: 'Mini App: авто-очистка TData .zip в браузере перед отправкой и сохранение скачивания',
-                  size: 552590,
+                  desc: 'Mini App: JSON+base64 отправка в конвертере и авто-очистка TData .zip в браузере',
+                  size: 554081,
                   url: '/downloads/app.tsx',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.txt',
                   desc: 'Копия app.tsx в формате .txt (если нужен текстовый формат)',
-                  size: 552590,
+                  size: 554081,
                   url: '/downloads/app.txt',
                   icon: FileCode2,
                 },
