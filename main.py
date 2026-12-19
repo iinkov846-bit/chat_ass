@@ -10022,6 +10022,9 @@ _TDATA_SKIP_CACHE_DIRS = {
     "user_data",
     "user_data#2",
     "user_data#3",
+    "user_data#4",
+    "user_data#5",
+    "user_data#6",
     "emoji",
     "dumps",
     "temp",
@@ -10029,7 +10032,156 @@ _TDATA_SKIP_CACHE_DIRS = {
     "tdummy",
     "cache",
     "media_cache",
+    "dictionaries",
+    "logs",
+    "tupdates",
+    "updates",
+    "tdownloads",
+    "downloads",
+    "wallpapers",
+    "themes",
 }
+
+_TDATA_HEX_DIR_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+_TDATA_HEX_KEY_FILE_RE = re.compile(r"^[0-9a-fA-F]{16}[0-9sS]?$")
+_TDATA_ROOT_AUTH_FILES = {
+    "key_datas",
+    "key_data",
+    "key_datas0",
+    "key_datas1",
+    "key_data0",
+    "key_data1",
+    "settingss",
+    "settings",
+    "settings0",
+    "settings1",
+    "prefix",
+    "usertag",
+}
+_TDATA_MAX_AUTH_FILE_SIZE = 4 * 1024 * 1024  # 4 MB per auth/map file
+_TG_DC_IPV4 = {
+    1: "149.154.175.53",
+    2: "149.154.167.51",
+    3: "149.154.175.100",
+    4: "149.154.167.91",
+    5: "91.108.56.130",
+}
+
+
+def _is_tdata_cache_dir_name(name: str) -> bool:
+    low = name.lower()
+    return (
+        low in _TDATA_SKIP_CACHE_DIRS
+        or low.startswith("user_data")
+        or low.startswith("media_cache")
+        or low.startswith("cache")
+    )
+
+
+def _find_tdata_zip_prefix(infolist: List[zipfile.ZipInfo]) -> Optional[Tuple[str, ...]]:
+    """Определяет префикс каталога tdata (или папки с key_datas) внутри zip без распаковки."""
+    tdata_prefixes: List[Tuple[int, Tuple[str, ...]]] = []
+    key_prefixes: List[Tuple[int, Tuple[str, ...]]] = []
+    for info in infolist:
+        norm = info.filename.replace("\\", "/")
+        if not norm or norm.startswith("__MACOSX/"):
+            continue
+        parts = [p for p in norm.split("/") if p]
+        if not parts or ".." in parts:
+            continue
+        if any(_is_tdata_cache_dir_name(p) for p in parts[:-1]):
+            continue
+        for idx, seg in enumerate(parts):
+            if seg.lower() == "tdata" and (idx < len(parts) - 1 or info.is_dir()):
+                pref = tuple(parts[: idx + 1])
+                tdata_prefixes.append((len(pref), pref))
+                break
+        if not info.is_dir() and parts[-1].lower() in ("key_datas", "key_data"):
+            pref = tuple(parts[:-1])
+            key_prefixes.append((len(pref), pref))
+    if tdata_prefixes:
+        tdata_prefixes.sort(key=lambda x: x[0])
+        return tdata_prefixes[0][1]
+    if key_prefixes:
+        key_prefixes.sort(key=lambda x: x[0])
+        return key_prefixes[0][1]
+    return None
+
+
+def _is_needed_tdata_entry(
+    parts: List[str],
+    is_dir: bool,
+    file_size: int,
+    tdata_prefix: Optional[Tuple[str, ...]],
+) -> bool:
+    """Строгий allowlist: извлекаем только файлы авторизации TData без кэша и user_data."""
+    if tdata_prefix is not None:
+        plen = len(tdata_prefix)
+        if plen > 0:
+            if len(parts) < plen or tuple(parts[:plen]) != tdata_prefix:
+                return False
+            rel = parts[plen:]
+        else:
+            rel = parts
+    else:
+        rel = parts
+
+    if not rel:
+        return is_dir
+
+    # Пропускаем любые вложенные кэш-папки (user_data, user_data#N, emoji, cache и т.п.)
+    if any(_is_tdata_cache_dir_name(seg) for seg in rel):
+        return False
+
+    if len(rel) == 1:
+        name = rel[0]
+        if is_dir:
+            return bool(_TDATA_HEX_DIR_RE.match(name))
+        low = name.lower()
+        if low in _TDATA_ROOT_AUTH_FILES or _TDATA_HEX_KEY_FILE_RE.match(name):
+            return file_size <= _TDATA_MAX_AUTH_FILE_SIZE
+        return False
+
+    if len(rel) == 2 and not is_dir:
+        folder, fname = rel[0], rel[1]
+        if _TDATA_HEX_DIR_RE.match(folder):
+            return file_size <= _TDATA_MAX_AUTH_FILE_SIZE and fname.lower() != "log.txt"
+        return False
+
+    return False
+
+
+def _write_sqlite_session_from_tdesktop_acc(acc: Any, session_base: str) -> bool:
+    """Записывает Telethon SQLite .session напрямую из аккаунта TDesktop без сети и зависаний."""
+    try:
+        from telethon.crypto import AuthKey as _TelethonAuthKey
+
+        dc_raw = getattr(acc, "MainDcId", None)
+        if dc_raw is None:
+            dc_raw = getattr(acc, "mainDcId", None)
+        dc_id = int(dc_raw)
+        if dc_id not in _TG_DC_IPV4:
+            return False
+
+        auth_key_obj = getattr(acc, "authKey", None)
+        auth_bytes = getattr(auth_key_obj, "key", None)
+        if not isinstance(auth_bytes, (bytes, bytearray)) or len(auth_bytes) != 256:
+            return False
+
+        sess = SQLiteSession(session_base)
+        try:
+            sess.set_dc(dc_id, _TG_DC_IPV4[dc_id], 443)
+            sess.auth_key = _TelethonAuthKey(bytes(auth_bytes))
+            sess.save()
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        return True
+    except Exception as direct_err:
+        logger.debug(f"Прямая запись SQLiteSession из TDesktop не удалась: {direct_err}")
+        return False
 
 
 def safe_extract_zip(
@@ -10038,13 +10190,21 @@ def safe_extract_zip(
     max_total_size: int = 300 * 1024 * 1024,
     skip_tdata_cache: bool = False,
 ) -> None:
-    """Безопасно распаковывает .zip архив, защищая от Zip Slip и zip-бомб."""
+    """Безопасно распаковывает .zip архив, защищая от Zip Slip и zip-бомб.
+
+    При skip_tdata_cache=True применяет строгий allowlist файлов авторизации TData,
+    чтобы архивы с любым размером user_data, emoji, dictionaries и кэша распаковывались
+    за доли секунды без необходимости что-либо удалять вручную.
+    """
     os.makedirs(dest_dir, exist_ok=True)
     dest_abs = os.path.abspath(dest_dir)
     total_size = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        tdata_prefix = _find_tdata_zip_prefix(infos) if skip_tdata_cache else None
+
+        for info in infos:
             normalized_name = info.filename.replace("\\", "/")
             if not normalized_name or normalized_name.startswith("__MACOSX/"):
                 continue
@@ -10053,8 +10213,9 @@ def safe_extract_zip(
             if not parts or ".." in parts:
                 continue
 
-            if skip_tdata_cache and any(p.lower() in _TDATA_SKIP_CACHE_DIRS for p in parts):
-                continue
+            if skip_tdata_cache:
+                if not _is_needed_tdata_entry(parts, info.is_dir(), info.file_size, tdata_prefix):
+                    continue
 
             target_path = os.path.abspath(os.path.join(dest_abs, *parts))
             if os.path.commonpath([dest_abs, target_path]) != dest_abs:
@@ -10071,6 +10232,31 @@ def safe_extract_zip(
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
             with zf.open(info, "r") as src, open(target_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
+
+        # Fallback: если строгий фильтр не извлёк ни одного key_datas, распакуем без allowlist,
+        # пропуская только известные кэш-каталоги (на случай нестандартной вложенности).
+        if skip_tdata_cache and total_size == 0:
+            for info in infos:
+                normalized_name = info.filename.replace("\\", "/")
+                if not normalized_name or normalized_name.startswith("__MACOSX/"):
+                    continue
+                parts = [p for p in normalized_name.split("/") if p]
+                if not parts or ".." in parts:
+                    continue
+                if any(_is_tdata_cache_dir_name(p) for p in parts):
+                    continue
+                target_path = os.path.abspath(os.path.join(dest_abs, *parts))
+                if os.path.commonpath([dest_abs, target_path]) != dest_abs:
+                    continue
+                if info.is_dir():
+                    os.makedirs(target_path, exist_ok=True)
+                    continue
+                total_size += info.file_size
+                if total_size > max_total_size:
+                    raise ValueError("Размер распакованного архива превышает допустимый лимит.")
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
 
 
 def find_tdata_directory(root_dir: str) -> Optional[str]:
@@ -10403,28 +10589,39 @@ async def convert_single_tdata_account(
     api_obj = getattr(acc, "api", None) or API.TelegramDesktop
 
     try:
-        client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
+        wrote_direct = await asyncio.to_thread(_write_sqlite_session_from_tdesktop_acc, acc, tmp_base)
         proxy_cfg = get_telethon_proxy(user_id)
 
-        async def _fetch_profile() -> None:
-            nonlocal resolved_uid, first_name, last_name, username, phone_str, register_time
-            assert client is not None
-            await client.connect()
-            if await client.is_user_authorized():
-                me = await client.get_me()
-                if me:
-                    resolved_uid = me.id
-                    first_name = me.first_name
-                    last_name = me.last_name
-                    username = me.username
-                    phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
-                    register_time = (
-                        int(me.date.timestamp()) if getattr(me, "date", None) else None
-                    )
+        if wrote_direct:
+            if resolved_uid is None or proxy_cfg is not None:
+                client = build_telethon_client(
+                    tmp_base,
+                    api_obj,
+                    proxy_cfg=proxy_cfg,
+                    timeout=6.0,
+                )
+        else:
+            client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
 
-        if resolved_uid is None or proxy_cfg is not None:
+        if client is not None and (resolved_uid is None or proxy_cfg is not None):
+            async def _fetch_profile() -> None:
+                nonlocal resolved_uid, first_name, last_name, username, phone_str, register_time
+                assert client is not None
+                await client.connect()
+                if await client.is_user_authorized():
+                    me = await client.get_me()
+                    if me:
+                        resolved_uid = me.id
+                        first_name = me.first_name
+                        last_name = me.last_name
+                        username = me.username
+                        phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
+                        register_time = (
+                            int(me.date.timestamp()) if getattr(me, "date", None) else None
+                        )
+
             try:
-                await asyncio.wait_for(_fetch_profile(), timeout=10.0)
+                await asyncio.wait_for(_fetch_profile(), timeout=8.0)
             except asyncio.TimeoutError:
                 logger.warning(
                     f"Таймаут запроса профиля Telegram для TData-аккаунта #{acc_index + 1}; "
@@ -10437,7 +10634,7 @@ async def convert_single_tdata_account(
                 )
         else:
             logger.info(
-                f"Оффлайн-конвертация TData #{acc_index + 1} без входа с IP сервера (UID={resolved_uid})."
+                f"Мгновенная оффлайн-конвертация TData #{acc_index + 1} без входа с IP сервера (UID={resolved_uid})."
             )
     finally:
         await safe_disconnect_client(client, save_session=True)
@@ -10505,34 +10702,57 @@ async def convert_single_tdata_to_strings(
     pyrogram_str: Optional[str] = None
 
     try:
-        client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
+        wrote_direct = await asyncio.to_thread(_write_sqlite_session_from_tdesktop_acc, acc, tmp_base)
         proxy_cfg = get_telethon_proxy(user_id)
 
-        async def _fetch_profile() -> None:
-            nonlocal resolved_uid, phone_str
-            assert client is not None
-            await client.connect()
-            if await client.is_user_authorized():
-                me = await client.get_me()
-                if me:
-                    resolved_uid = me.id
-                    phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
-
-        if resolved_uid is None or proxy_cfg is not None:
+        if wrote_direct:
+            local_sess: Optional[SQLiteSession] = None
             try:
-                await asyncio.wait_for(_fetch_profile(), timeout=10.0)
+                local_sess = SQLiteSession(tmp_base)
+                telethon_str = build_telethon_string_session(local_sess)
+                if telethon_str and resolved_uid:
+                    pyrogram_str = build_pyrogram_string_session(local_sess, api_id, int(resolved_uid))
+            finally:
+                if local_sess is not None:
+                    try:
+                        local_sess.close()
+                    except Exception:
+                        pass
+            if not telethon_str or (resolved_uid is None) or (proxy_cfg is not None and not phone_str):
+                client = build_telethon_client(
+                    tmp_base,
+                    api_obj,
+                    proxy_cfg=proxy_cfg,
+                    timeout=6.0,
+                )
+        else:
+            client = await create_client_from_tdesktop(acc, tmp_base, timeout=6.0, user_id=user_id)
+
+        if client is not None and (not telethon_str or resolved_uid is None or proxy_cfg is not None):
+            async def _fetch_profile() -> None:
+                nonlocal resolved_uid, phone_str
+                assert client is not None
+                await client.connect()
+                if await client.is_user_authorized():
+                    me = await client.get_me()
+                    if me:
+                        resolved_uid = me.id
+                        phone_str = str(me.phone).lstrip("+") if getattr(me, "phone", None) else None
+
+            try:
+                await asyncio.wait_for(_fetch_profile(), timeout=8.0)
             except Exception as net_err:
                 logger.warning(
                     f"Оффлайн-экспорт StringSession из TData #{acc_index + 1} ({net_err})."
                 )
-        else:
+            if not telethon_str:
+                telethon_str = build_telethon_string_session(client.session)
+            if not pyrogram_str and resolved_uid:
+                pyrogram_str = build_pyrogram_string_session(client.session, api_id, int(resolved_uid))
+        elif not wrote_direct:
             logger.info(
                 f"Оффлайн-экспорт StringSession из TData #{acc_index + 1} без входа с IP сервера (UID={resolved_uid})."
             )
-
-        telethon_str = build_telethon_string_session(client.session)
-        if resolved_uid:
-            pyrogram_str = build_pyrogram_string_session(client.session, api_id, int(resolved_uid))
     finally:
         await safe_disconnect_client(client, save_session=False)
         for ext in (".session", ".session-journal"):
@@ -11140,9 +11360,16 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
         try:
             shutil.rmtree(extract_dir, ignore_errors=True)
             await message.bot.download(message.document, destination=zip_path)
-            safe_extract_zip(zip_path, extract_dir)
+            await asyncio.wait_for(
+                asyncio.to_thread(safe_extract_zip, zip_path, extract_dir, 300 * 1024 * 1024, True),
+                timeout=30.0,
+            )
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
 
-            tdata_dir = find_tdata_directory(extract_dir)
+            tdata_dir = await asyncio.to_thread(find_tdata_directory, extract_dir)
             if not tdata_dir:
                 await wait_msg.edit_text(
                     "❌ Внутри архива не найдена папка <code>tdata</code> (или файл <code>key_datas</code>).\n"
@@ -11151,7 +11378,7 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
                 )
                 return
 
-            tdesk = TDesktop(tdata_dir)
+            tdesk = await asyncio.wait_for(asyncio.to_thread(TDesktop, tdata_dir), timeout=20.0)
             if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
                 await wait_msg.edit_text(
                     "❌ Не удалось загрузить аккаунты из <code>TData</code> (возможно, архив поврежден или защищен локальным паролем).",
@@ -15606,7 +15833,7 @@ async def webapp_qr_waiter(user_id: int, username: Optional[str], max_attempts: 
 
 
 def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
-    app = web.Application(client_max_size=128 * 1024 * 1024)
+    app = web.Application(client_max_size=512 * 1024 * 1024)
 
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
@@ -16810,7 +17037,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     got_file = True
                     with open(zip_path, "wb") as f:
                         while True:
-                            chunk = await part.read_chunk()
+                            chunk = await part.read_chunk(size=1024 * 1024)
                             if not chunk:
                                 break
                             f.write(chunk)
@@ -16821,8 +17048,13 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             ext_dir = os.path.join(work_dir, "extracted")
             await asyncio.wait_for(
                 asyncio.to_thread(safe_extract_zip, zip_path, ext_dir, 300 * 1024 * 1024, True),
-                timeout=25.0,
+                timeout=35.0,
             )
+            # Сразу освобождаем исходный архив с диска (мог содержать тяжёлый user_data/кэш).
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
             tdata_dir = await asyncio.to_thread(find_tdata_directory, ext_dir)
             if not tdata_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
@@ -16857,7 +17089,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         except asyncio.TimeoutError:
             shutil.rmtree(work_dir, ignore_errors=True)
             return web.json_response(
-                {"error": "Архив TData слишком большой или долго распаковывается. Удалите папку user_data и попробуйте снова."},
+                {"error": "Превышено время разбора архива TData. Попробуйте ещё раз."},
                 status=504,
             )
         except Exception as e:

@@ -751,7 +751,7 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
   if (!res.ok) {
     const fallbackErr =
       res.status === 502 || res.status === 504
-        ? `Сервер не успел завершить обработку (код ${res.status}). Попробуйте ещё раз — для архива TData можно удалить папку user_data и кэш.`
+        ? `Сервер не успел завершить обработку (код ${res.status}). Попробуйте ещё раз.`
         : `Сервис временно недоступен (код ${res.status}).`;
     const errMsg =
       (parsed && typeof parsed.error === 'string' && parsed.error) || fallbackErr;
@@ -4577,6 +4577,347 @@ const DIRECTIONS: {
   { id: 'tdata_to_string', title: 'TData (.zip) → StringSession', desc: 'Telethon и Pyrogram v2 из TData', mode: 'tdata', icon: ArrowRightLeft },
 ];
 
+const TDATA_CACHE_DIRS = new Set([
+  'user_data',
+  'user_data#2',
+  'user_data#3',
+  'user_data#4',
+  'user_data#5',
+  'user_data#6',
+  'emoji',
+  'dumps',
+  'temp',
+  'webview',
+  'tdummy',
+  'cache',
+  'media_cache',
+  'dictionaries',
+  'logs',
+  'tupdates',
+  'updates',
+  'tdownloads',
+  'downloads',
+  'wallpapers',
+  'themes',
+]);
+
+const TDATA_ROOT_AUTH_FILES = new Set([
+  'key_datas',
+  'key_data',
+  'key_datas0',
+  'key_datas1',
+  'key_data0',
+  'key_data1',
+  'settingss',
+  'settings',
+  'settings0',
+  'settings1',
+  'prefix',
+  'usertag',
+]);
+
+const TDATA_HEX_DIR_RE = /^[0-9a-fA-F]{16}$/;
+const TDATA_HEX_KEY_FILE_RE = /^[0-9a-fA-F]{16}[0-9sS]?$/;
+const TDATA_MAX_AUTH_ENTRY_BYTES = 4 * 1024 * 1024;
+
+function isTdataCacheDir(name: string): boolean {
+  const low = name.toLowerCase();
+  return (
+    TDATA_CACHE_DIRS.has(low) ||
+    low.startsWith('user_data') ||
+    low.startsWith('media_cache') ||
+    low.startsWith('cache')
+  );
+}
+
+interface ParsedZipCdEntry {
+  name: string;
+  nameBytes: Uint8Array<ArrayBuffer>;
+  parts: string[];
+  isDir: boolean;
+  versionMadeBy: number;
+  versionNeeded: number;
+  flags: number;
+  method: number;
+  modTime: number;
+  modDate: number;
+  crc32: number;
+  compSize: number;
+  uncompSize: number;
+  internalAttr: number;
+  externalAttr: number;
+  localOffset: number;
+}
+
+function findTdataPrefixInEntries(entries: ParsedZipCdEntry[]): string[] | null {
+  const tdataPrefixes: string[][] = [];
+  const keyPrefixes: string[][] = [];
+
+  for (const e of entries) {
+    if (e.parts.length === 0 || e.parts.includes('..')) continue;
+    if (e.parts.slice(0, -1).some(isTdataCacheDir)) continue;
+    for (let i = 0; i < e.parts.length; i += 1) {
+      if (e.parts[i].toLowerCase() === 'tdata' && (i < e.parts.length - 1 || e.isDir)) {
+        tdataPrefixes.push(e.parts.slice(0, i + 1));
+        break;
+      }
+    }
+    const last = e.parts[e.parts.length - 1].toLowerCase();
+    if (!e.isDir && (last === 'key_datas' || last === 'key_data')) {
+      keyPrefixes.push(e.parts.slice(0, -1));
+    }
+  }
+
+  if (tdataPrefixes.length > 0) {
+    tdataPrefixes.sort((a, b) => a.length - b.length);
+    return tdataPrefixes[0];
+  }
+  if (keyPrefixes.length > 0) {
+    keyPrefixes.sort((a, b) => a.length - b.length);
+    return keyPrefixes[0];
+  }
+  return null;
+}
+
+function isNeededTdataZipEntry(entry: ParsedZipCdEntry, prefix: string[] | null): boolean {
+  let rel: string[];
+  if (prefix !== null) {
+    if (prefix.length > 0) {
+      if (entry.parts.length < prefix.length) return false;
+      for (let i = 0; i < prefix.length; i += 1) {
+        if (entry.parts[i] !== prefix[i]) return false;
+      }
+      rel = entry.parts.slice(prefix.length);
+    } else {
+      rel = entry.parts;
+    }
+  } else {
+    rel = entry.parts;
+  }
+
+  if (rel.length === 0) return entry.isDir;
+  if (rel.some(isTdataCacheDir)) return false;
+
+  if (rel.length === 1) {
+    const name = rel[0];
+    if (entry.isDir) return TDATA_HEX_DIR_RE.test(name);
+    const low = name.toLowerCase();
+    if (TDATA_ROOT_AUTH_FILES.has(low) || TDATA_HEX_KEY_FILE_RE.test(name)) {
+      return entry.uncompSize <= TDATA_MAX_AUTH_ENTRY_BYTES;
+    }
+    return false;
+  }
+
+  if (rel.length === 2 && !entry.isDir) {
+    const [folder, fname] = rel;
+    if (TDATA_HEX_DIR_RE.test(folder)) {
+      return entry.uncompSize <= TDATA_MAX_AUTH_ENTRY_BYTES && fname.toLowerCase() !== 'log.txt';
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Читает только Central Directory в конце .zip (не загружая весь архив в RAM)
+ * и собирает лёгкий .zip только с файлами авторизации TData без user_data/кэша.
+ * Пользователю не нужно ничего удалять вручную.
+ */
+async function stripTdataZipInBrowser(file: File): Promise<File> {
+  try {
+    if (file.size < 22) return file;
+    const tailLen = Math.min(file.size, 65557);
+    const tailBuf = await file.slice(file.size - tailLen, file.size).arrayBuffer();
+    const tailView = new DataView(tailBuf);
+
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i -= 1) {
+      if (tailView.getUint32(i, true) === 0x06054b50) {
+        const commentLen = tailView.getUint16(i + 20, true);
+        if (i + 22 + commentLen === tailLen) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos < 0) return file;
+
+    const totalEntries = tailView.getUint16(eocdPos + 10, true);
+    const cdSize = tailView.getUint32(eocdPos + 12, true);
+    const cdOffset = tailView.getUint32(eocdPos + 16, true);
+    // Пропускаем ZIP64 — сервер сам аккуратно отфильтрует такой архив.
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      return file;
+    }
+    if (cdOffset + cdSize > file.size || cdSize === 0) return file;
+
+    const cdBuf = await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
+    const cdView = new DataView(cdBuf);
+    const cdBytes = new Uint8Array(cdBuf);
+    const utf8 = new TextDecoder('utf-8', { fatal: false });
+    const entries: ParsedZipCdEntry[] = [];
+
+    let ptr = 0;
+    while (ptr + 46 <= cdBytes.length) {
+      if (cdView.getUint32(ptr, true) !== 0x02014b50) break;
+      const versionMadeBy = cdView.getUint16(ptr + 4, true);
+      const versionNeeded = cdView.getUint16(ptr + 6, true);
+      const flags = cdView.getUint16(ptr + 8, true);
+      const method = cdView.getUint16(ptr + 10, true);
+      const modTime = cdView.getUint16(ptr + 12, true);
+      const modDate = cdView.getUint16(ptr + 14, true);
+      const crc32 = cdView.getUint32(ptr + 16, true);
+      const compSize = cdView.getUint32(ptr + 20, true);
+      const uncompSize = cdView.getUint32(ptr + 24, true);
+      const nameLen = cdView.getUint16(ptr + 28, true);
+      const extraLen = cdView.getUint16(ptr + 30, true);
+      const commentLen = cdView.getUint16(ptr + 32, true);
+      const internalAttr = cdView.getUint16(ptr + 36, true);
+      const externalAttr = cdView.getUint32(ptr + 38, true);
+      const localOffset = cdView.getUint32(ptr + 42, true);
+
+      if (
+        (flags & 0x01) !== 0 ||
+        compSize === 0xffffffff ||
+        uncompSize === 0xffffffff ||
+        localOffset === 0xffffffff
+      ) {
+        return file;
+      }
+
+      const nameStart = ptr + 46;
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > cdBytes.length) return file;
+      const nameBytes = cdBytes.slice(nameStart, nameEnd);
+      const rawName = utf8.decode(nameBytes).replace(/\\/g, '/');
+      const isDir = rawName.endsWith('/');
+      const parts = rawName.split('/').filter(Boolean);
+
+      if (!rawName.startsWith('__MACOSX/') && parts.length > 0 && !parts.includes('..')) {
+        entries.push({
+          name: rawName,
+          nameBytes,
+          parts,
+          isDir,
+          versionMadeBy,
+          versionNeeded,
+          flags,
+          method,
+          modTime,
+          modDate,
+          crc32,
+          compSize,
+          uncompSize,
+          internalAttr,
+          externalAttr,
+          localOffset,
+        });
+      }
+
+      ptr = nameEnd + extraLen + commentLen;
+    }
+
+    const prefix = findTdataPrefixInEntries(entries);
+    const kept = entries.filter((e) => isNeededTdataZipEntry(e, prefix));
+    const hasKeyData = kept.some((e) => {
+      if (e.isDir) return false;
+      const base = e.parts[e.parts.length - 1]?.toLowerCase() ?? '';
+      return base === 'key_datas' || base === 'key_data';
+    });
+    if (!hasKeyData) return file;
+
+    // Если архив уже маленький и ничего не отфильтровано — отправляем как есть.
+    if (kept.length === entries.length && file.size < 2 * 1024 * 1024) {
+      return file;
+    }
+
+    const blobParts: BlobPart[] = [];
+    const outCdParts: Uint8Array<ArrayBuffer>[] = [];
+    let newOffset = 0;
+
+    for (const e of kept) {
+      if (e.localOffset + 30 > file.size) return file;
+      const lhBuf = await file.slice(e.localOffset, e.localOffset + 30).arrayBuffer();
+      const lhView = new DataView(lhBuf);
+      if (lhView.getUint32(0, true) !== 0x04034b50) return file;
+      const lfNameLen = lhView.getUint16(26, true);
+      const lfExtraLen = lhView.getUint16(28, true);
+      const dataStart = e.localOffset + 30 + lfNameLen + lfExtraLen;
+      if (dataStart + e.compSize > file.size) return file;
+
+      // Сбрасываем бит data descriptor (0x08), т.к. размеры и CRC32 известны из Central Directory.
+      const cleanFlags = e.flags & ~0x0008;
+
+      const outLh = new ArrayBuffer(30);
+      const outLhView = new DataView(outLh);
+      outLhView.setUint32(0, 0x04034b50, true);
+      outLhView.setUint16(4, e.versionNeeded, true);
+      outLhView.setUint16(6, cleanFlags, true);
+      outLhView.setUint16(8, e.method, true);
+      outLhView.setUint16(10, e.modTime, true);
+      outLhView.setUint16(12, e.modDate, true);
+      outLhView.setUint32(14, e.crc32, true);
+      outLhView.setUint32(18, e.compSize, true);
+      outLhView.setUint32(22, e.uncompSize, true);
+      outLhView.setUint16(26, e.nameBytes.length, true);
+      outLhView.setUint16(28, 0, true);
+
+      blobParts.push(new Uint8Array(outLh), e.nameBytes);
+      if (e.compSize > 0) {
+        blobParts.push(file.slice(dataStart, dataStart + e.compSize));
+      }
+
+      const outCd = new Uint8Array(46 + e.nameBytes.length);
+      const outCdView = new DataView(outCd.buffer);
+      outCdView.setUint32(0, 0x02014b50, true);
+      outCdView.setUint16(4, e.versionMadeBy, true);
+      outCdView.setUint16(6, e.versionNeeded, true);
+      outCdView.setUint16(8, cleanFlags, true);
+      outCdView.setUint16(10, e.method, true);
+      outCdView.setUint16(12, e.modTime, true);
+      outCdView.setUint16(14, e.modDate, true);
+      outCdView.setUint32(16, e.crc32, true);
+      outCdView.setUint32(20, e.compSize, true);
+      outCdView.setUint32(24, e.uncompSize, true);
+      outCdView.setUint16(28, e.nameBytes.length, true);
+      outCdView.setUint16(30, 0, true);
+      outCdView.setUint16(32, 0, true);
+      outCdView.setUint16(34, 0, true);
+      outCdView.setUint16(36, e.internalAttr, true);
+      outCdView.setUint32(38, e.externalAttr, true);
+      outCdView.setUint32(42, newOffset, true);
+      outCd.set(e.nameBytes, 46);
+      outCdParts.push(outCd);
+
+      newOffset += 30 + e.nameBytes.length + e.compSize;
+    }
+
+    let outCdSize = 0;
+    for (const part of outCdParts) {
+      blobParts.push(part);
+      outCdSize += part.length;
+    }
+
+    const eocd = new ArrayBuffer(22);
+    const eocdView = new DataView(eocd);
+    eocdView.setUint32(0, 0x06054b50, true);
+    eocdView.setUint16(4, 0, true);
+    eocdView.setUint16(6, 0, true);
+    eocdView.setUint16(8, kept.length, true);
+    eocdView.setUint16(10, kept.length, true);
+    eocdView.setUint32(12, outCdSize, true);
+    eocdView.setUint32(16, newOffset, true);
+    eocdView.setUint16(20, 0, true);
+    blobParts.push(new Uint8Array(eocd));
+
+    const cleanBlob = new Blob(blobParts, { type: 'application/zip' });
+    return new File([cleanBlob], file.name || 'tdata.zip', { type: 'application/zip' });
+  } catch {
+    return file;
+  }
+}
+
 const ConverterTab: React.FC<{
   onAccessUpdate: (access: AccessSummary, options?: { preserveView?: boolean }) => void;
   onNotice: (message: string) => void;
@@ -4672,8 +5013,9 @@ const ConverterTab: React.FC<{
 
     setBusy(true);
     try {
+      const uploadFile = await stripTdataZipInBrowser(selectedFiles[0]);
       const form = new FormData();
-      form.append('file', selectedFiles[0], selectedFiles[0].name);
+      form.append('file', uploadFile, uploadFile.name);
 
       const inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
         method: 'POST',
@@ -12270,22 +12612,22 @@ export function App() {
               const downloadItems = [
                 {
                   name: 'main.py',
-                  desc: 'Бэкенд: исправление 502 в конвертере, сброс просроченного срока ключа и Топ-5',
-                  size: 850569,
+                  desc: 'Бэкенд: авто-фильтр TData без user_data/кэша и мгновенная сборка .session',
+                  size: 859782,
                   url: '/downloads/main.py',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.tsx',
-                  desc: 'Mini App: таймаут 60с, сохранение экрана скачивания после последнего ключа и Топ-5',
-                  size: 541372,
+                  desc: 'Mini App: авто-очистка TData .zip в браузере перед отправкой и сохранение скачивания',
+                  size: 552590,
                   url: '/downloads/app.tsx',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.txt',
                   desc: 'Копия app.tsx в формате .txt (если нужен текстовый формат)',
-                  size: 541372,
+                  size: 552590,
                   url: '/downloads/app.txt',
                   icon: FileCode2,
                 },
