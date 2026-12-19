@@ -4616,8 +4616,8 @@ const TDATA_ROOT_AUTH_FILES = new Set([
   'usertag',
 ]);
 
-const TDATA_HEX_DIR_RE = /^[0-9a-fA-F]{16}$/;
-const TDATA_HEX_KEY_FILE_RE = /^[0-9a-fA-F]{16}[0-9sS]?$/;
+const TDATA_HEX_DIR_RE = /^[0-9a-fA-F]{16}(?:#[0-9]+)?$/;
+const TDATA_HEX_KEY_FILE_RE = /^[0-9a-fA-F]{16}(?:#[0-9]+)?[0-9sS]?$/;
 const TDATA_MAX_AUTH_ENTRY_BYTES = 4 * 1024 * 1024;
 
 function isTdataCacheDir(name: string): boolean {
@@ -4663,7 +4663,7 @@ function findTdataPrefixInEntries(entries: ParsedZipCdEntry[]): string[] | null 
       }
     }
     const last = e.parts[e.parts.length - 1].toLowerCase();
-    if (!e.isDir && (last === 'key_datas' || last === 'key_data')) {
+    if (!e.isDir && last.startsWith('key_data')) {
       keyPrefixes.push(e.parts.slice(0, -1));
     }
   }
@@ -4702,7 +4702,12 @@ function isNeededTdataZipEntry(entry: ParsedZipCdEntry, prefix: string[] | null)
     const name = rel[0];
     if (entry.isDir) return TDATA_HEX_DIR_RE.test(name);
     const low = name.toLowerCase();
-    if (TDATA_ROOT_AUTH_FILES.has(low) || TDATA_HEX_KEY_FILE_RE.test(name)) {
+    if (
+      TDATA_ROOT_AUTH_FILES.has(low) ||
+      low.startsWith('key_data') ||
+      low.startsWith('settings') ||
+      TDATA_HEX_KEY_FILE_RE.test(name)
+    ) {
       return entry.uncompSize <= TDATA_MAX_AUTH_ENTRY_BYTES;
     }
     return false;
@@ -4823,7 +4828,7 @@ async function stripTdataZipInBrowser(file: File): Promise<File> {
     const hasKeyData = kept.some((e) => {
       if (e.isDir) return false;
       const base = e.parts[e.parts.length - 1]?.toLowerCase() ?? '';
-      return base === 'key_datas' || base === 'key_data';
+      return base.startsWith('key_data');
     });
     if (!hasKeyData) return file;
 
@@ -4927,6 +4932,7 @@ const ConverterTab: React.FC<{
   const [sessionPack, setSessionPack] = useState<SessionPackMode>('separate');
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [allowNoJson, setAllowNoJson] = useState(false);
+  const [tdataPasscode, setTdataPasscode] = useState('');
 
   const [tdataJobId, setTdataJobId] = useState<string | null>(null);
   const [tdataAccounts, setTdataAccounts] = useState<TdataAccountPreview[]>([]);
@@ -4943,6 +4949,7 @@ const ConverterTab: React.FC<{
 
   const clearJob = () => {
     setSelectedFiles([]);
+    setTdataPasscode('');
     setTdataJobId(null);
     setTdataAccounts([]);
     setSelectedIndices([]);
@@ -5048,16 +5055,23 @@ const ConverterTab: React.FC<{
       let inspected: TdataInspectResponse;
       if (uploadFile.size <= MAX_JSON_UPLOAD_BYTES) {
         const data_b64 = await fileToBase64(uploadFile);
+        const payload: { filename: string; data_b64: string; passcode?: string } = {
+          filename: uploadFile.name,
+          data_b64,
+        };
+        if (tdataPasscode.length > 0) {
+          payload.passcode = tdataPasscode;
+        }
         inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
           method: 'POST',
-          body: JSON.stringify({
-            filename: uploadFile.name,
-            data_b64,
-          }),
+          body: JSON.stringify(payload),
         });
       } else {
         const form = new FormData();
         form.append('file', uploadFile, uploadFile.name);
+        if (tdataPasscode.length > 0) {
+          form.append('passcode', tdataPasscode);
+        }
         inspected = await apiFetch<TdataInspectResponse>('/api/webapp/convert/tdata/inspect', {
           method: 'POST',
           body: form,
@@ -5367,39 +5381,62 @@ const ConverterTab: React.FC<{
               )}
               Конвертировать без файла .json (стандартные параметры Desktop API)
             </button>
-          ) : direction === 'tdata_to_session' ? (
-            <div className="space-y-2">
-              <div className="text-xs font-medium text-slate-300">Как выдать .session + .json</div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    hapticImpact('light');
-                    setSessionPack('separate');
-                  }}
-                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
-                    sessionPack === 'separate' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
-                  }`}
+          ) : (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="converter-tdata-passcode"
+                  className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
                 >
-                  <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
-                  Отдельными файлами (.session + .json)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    hapticImpact('light');
-                    setSessionPack('zip');
-                  }}
-                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
-                    sessionPack === 'zip' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
-                  }`}
-                >
-                  <FileArchive className="h-3.5 w-3.5 text-sky-400" />
-                  Упаковать в .zip архив
-                </button>
+                  <KeyRound className="h-3.5 w-3.5 text-sky-400" />
+                  Локальный пароль TData (если установлен)
+                </label>
+                <input
+                  id="converter-tdata-passcode"
+                  type="password"
+                  value={tdataPasscode}
+                  onChange={(e) => setTdataPasscode(e.target.value)}
+                  placeholder="Оставьте пустым, если пароля нет"
+                  autoComplete="off"
+                  className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 outline-none"
+                />
               </div>
+
+              {direction === 'tdata_to_session' ? (
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-slate-300">Как выдать .session + .json</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hapticImpact('light');
+                        setSessionPack('separate');
+                      }}
+                      className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
+                        sessionPack === 'separate' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                      }`}
+                    >
+                      <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                      Отдельными файлами (.session + .json)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hapticImpact('light');
+                        setSessionPack('zip');
+                      }}
+                      className={`rounded-xl px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center gap-2 min-h-[42px] transition ${
+                        sessionPack === 'zip' ? 'liquid-tile-active text-white' : 'liquid-tile text-slate-300'
+                      }`}
+                    >
+                      <FileArchive className="h-3.5 w-3.5 text-sky-400" />
+                      Упаковать в .zip архив
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </div>
-          ) : null}
+          )}
 
           <div className="pt-1">
             <button
@@ -12654,22 +12691,22 @@ export function App() {
               const downloadItems = [
                 {
                   name: 'main.py',
-                  desc: 'Бэкенд: JSON-загрузка вместо multipart, потокобезопасный TDesktop и логирование [CONV]',
-                  size: 863546,
+                  desc: 'Бэкенд: перехват OpenTeleException (BaseException), passcode TData и расширенный allowlist',
+                  size: 865308,
                   url: '/downloads/main.py',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.tsx',
-                  desc: 'Mini App: JSON+base64 отправка в конвертере и авто-очистка TData .zip в браузере',
-                  size: 554081,
+                  desc: 'Mini App: поле локального пароля TData и расширенный фильтр TData .zip',
+                  size: 555640,
                   url: '/downloads/app.tsx',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.txt',
                   desc: 'Копия app.tsx в формате .txt (если нужен текстовый формат)',
-                  size: 554081,
+                  size: 555640,
                   url: '/downloads/app.txt',
                   icon: FileCode2,
                 },

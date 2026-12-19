@@ -6449,7 +6449,9 @@ def verify_saved_tdata_dir(
             "dc_id": got_dc,
             "user_id": got_uid,
         }
-    except Exception as e:
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:
         return {"ok": False, "reason": f"ошибка чтения TDesktop: {e}", "files": files}
 
 
@@ -6631,7 +6633,9 @@ async def export_verified_tdata_from_client(
                     cur_api_id = OFFICIAL_DESKTOP_API_ID
                     used_mode = "CreateNewSession"
                     created_new_ok = True
-        except Exception as cn_err:
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as cn_err:
             logger.warning(
                 f"CreateNewSession не удался ({cn_err}); откат на UseCurrentSession (api_id={cur_api_id})."
             )
@@ -10042,8 +10046,13 @@ _TDATA_SKIP_CACHE_DIRS = {
     "themes",
 }
 
-_TDATA_HEX_DIR_RE = re.compile(r"^[0-9a-fA-F]{16}$")
-_TDATA_HEX_KEY_FILE_RE = re.compile(r"^[0-9a-fA-F]{16}[0-9sS]?$")
+_TDATA_LOAD_ERROR_MSG = (
+    "Не удалось загрузить аккаунт из TData: возможно, на TData установлен "
+    "локальный код-пароль, архив повреждён или внутри нет активной сессии."
+)
+
+_TDATA_HEX_DIR_RE = re.compile(r"^[0-9a-fA-F]{16}(?:#[0-9]+)?$")
+_TDATA_HEX_KEY_FILE_RE = re.compile(r"^[0-9a-fA-F]{16}(?:#[0-9]+)?[0-9sS]?$")
 _TDATA_ROOT_AUTH_FILES = {
     "key_datas",
     "key_data",
@@ -10066,6 +10075,28 @@ _TG_DC_IPV4 = {
     4: "149.154.167.91",
     5: "91.108.56.130",
 }
+
+
+def _load_tdesktop_safe(tdata_dir: str, passcode: Optional[str] = None) -> Any:
+    """Безопасно загружает TDesktop, перехватывая OpenTeleException (BaseException)."""
+    clean_pass = str(passcode or "")
+    try:
+        if clean_pass:
+            try:
+                tdesk = TDesktop(tdata_dir, passcode=clean_pass)
+            except TypeError:
+                tdesk = TDesktop(tdata_dir)
+        else:
+            tdesk = TDesktop(tdata_dir)
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        logger.warning(f"Ошибка TDesktop({tdata_dir}) [passcode={'yes' if clean_pass else 'no'}]: {type(exc).__name__}: {exc}")
+        raise ValueError(_TDATA_LOAD_ERROR_MSG) from None
+
+    if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
+        raise ValueError(_TDATA_LOAD_ERROR_MSG)
+    return tdesk
 
 
 def _is_tdata_cache_dir_name(name: str) -> bool:
@@ -10096,7 +10127,7 @@ def _find_tdata_zip_prefix(infolist: List[zipfile.ZipInfo]) -> Optional[Tuple[st
                 pref = tuple(parts[: idx + 1])
                 tdata_prefixes.append((len(pref), pref))
                 break
-        if not info.is_dir() and parts[-1].lower() in ("key_datas", "key_data"):
+        if not info.is_dir() and parts[-1].lower().startswith("key_data"):
             pref = tuple(parts[:-1])
             key_prefixes.append((len(pref), pref))
     if tdata_prefixes:
@@ -10138,7 +10169,12 @@ def _is_needed_tdata_entry(
         if is_dir:
             return bool(_TDATA_HEX_DIR_RE.match(name))
         low = name.lower()
-        if low in _TDATA_ROOT_AUTH_FILES or _TDATA_HEX_KEY_FILE_RE.match(name):
+        if (
+            low in _TDATA_ROOT_AUTH_FILES
+            or low.startswith("key_data")
+            or low.startswith("settings")
+            or _TDATA_HEX_KEY_FILE_RE.match(name)
+        ):
             return file_size <= _TDATA_MAX_AUTH_FILE_SIZE
         return False
 
@@ -11378,14 +11414,9 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
                 )
                 return
 
-            # Загружаем TDesktop в основном потоке (безопасно для PyQt5/QByteArray).
-            tdesk = TDesktop(tdata_dir)
-            if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
-                await wait_msg.edit_text(
-                    "❌ Не удалось загрузить аккаунты из <code>TData</code> (возможно, архив поврежден или защищен локальным паролем).",
-                    reply_markup=get_cancel_keyboard(),
-                )
-                return
+            # Загружаем TDesktop безопасно (с опциональным passcode из подписи к архиву).
+            caption_passcode = str(message.caption or "").strip() or None
+            tdesk = _load_tdesktop_safe(tdata_dir, passcode=caption_passcode)
 
             accounts = list(tdesk.accounts)
             conv_data["tdata_dir"] = tdata_dir
@@ -11475,8 +11506,10 @@ async def process_tdata_to_session_zip(message: Message, state: FSMContext):
                 "❌ Файл поврежден или не является <code>.zip</code> архивом. Попробуйте снова:",
                 reply_markup=get_cancel_keyboard(),
             )
-        except Exception as e:
-            logger.error(f"Ошибка разбора TData для {user_id}: {e}")
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:
+            logger.error(f"Ошибка разбора TData для {user_id}: {type(e).__name__}: {e}")
             await wait_msg.edit_text(
                 f"❌ Ошибка при чтении <code>TData</code>: <code>{html.escape(str(e))}</code>",
                 reply_markup=get_cancel_keyboard(),
@@ -14338,9 +14371,7 @@ async def create_passkey_from_uploaded_files(
             tdata_dir = find_tdata_directory(ext_dir)
             if not tdata_dir:
                 raise ValueError("Внутри архива не найдена папка tdata или файл key_datas.")
-            tdesk = TDesktop(tdata_dir)
-            if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
-                raise ValueError("Не удалось загрузить аккаунты из TData (архив повреждён или под локальным паролем).")
+            tdesk = _load_tdesktop_safe(tdata_dir)
             accounts = list(tdesk.accounts)
             idx = max(0, min(account_index, len(accounts) - 1))
             tmp_sess = os.path.join(work_dir, f"pk_td_{idx}")
@@ -15853,11 +15884,19 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             return resp
         except web.HTTPException:
             raise
-        except Exception as e:
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:
             logger.exception(
-                f"[WEBAPP] Unhandled error on {request.method} {request.path}: {e}"
+                f"[WEBAPP] Unhandled {type(e).__name__} on {request.method} {request.path}: {e}"
             )
             if request.path.startswith("/api/"):
+                is_opentele = "opentele" in type(e).__module__.lower() or "opentele" in type(e).__name__.lower()
+                if is_opentele:
+                    return web.json_response(
+                        {"error": _TDATA_LOAD_ERROR_MSG},
+                        status=400,
+                    )
                 return web.json_response(
                     {"error": f"Внутренняя ошибка сервера: {e}"},
                     status=500,
@@ -17085,6 +17124,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         work_dir = f"/tmp/wa_tdinspect_{uid}_{int(time.time())}_{secrets.token_hex(4)}"
         zip_path = os.path.join(work_dir, "input_tdata.zip")
         got_file = False
+        passcode: Optional[str] = None
 
         try:
             os.makedirs(work_dir, exist_ok=True)
@@ -17092,6 +17132,9 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             if ctype == "application/json":
                 body = await read_json_body(request)
                 b64_data = str(body.get("data_b64") or "")
+                raw_pass = body.get("passcode")
+                if raw_pass is not None and str(raw_pass) != "":
+                    passcode = str(raw_pass)
                 if b64_data:
                     with open(zip_path, "wb") as f:
                         f.write(base64.b64decode(b64_data))
@@ -17099,7 +17142,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             else:
                 reader = await request.multipart()
                 async for part in reader:
-                    if part.name == "file":
+                    if part.name == "passcode":
+                        raw_pass = await part.text()
+                        if raw_pass:
+                            passcode = str(raw_pass)
+                    elif part.name == "file":
                         got_file = True
                         with open(zip_path, "wb") as f:
                             while True:
@@ -17113,7 +17160,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             zip_bytes = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
             logger.info(
-                f"[CONV] tdata_inspect upload ok uid={uid} ctype={ctype!r} bytes={zip_bytes}"
+                f"[CONV] tdata_inspect upload ok uid={uid} ctype={ctype!r} bytes={zip_bytes} passcode={'yes' if passcode else 'no'}"
             )
 
             ext_dir = os.path.join(work_dir, "extracted")
@@ -17135,14 +17182,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 )
 
             logger.info(f"[CONV] tdata_inspect loading TDesktop uid={uid} dir={tdata_dir}")
-            # Загружаем TDesktop в основном потоке — безопасно для PyQt5/QByteArray на Linux.
-            tdesk = TDesktop(tdata_dir)
-            if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
-                shutil.rmtree(work_dir, ignore_errors=True)
-                return web.json_response(
-                    {"error": "Не удалось загрузить аккаунты из TData (архив повреждён или под локальным паролем)."},
-                    status=400,
-                )
+            # Загружаем TDesktop в основном потоке с перехватом OpenTeleException (BaseException).
+            tdesk = _load_tdesktop_safe(tdata_dir, passcode=passcode)
             logger.info(
                 f"[CONV] tdata_inspect loaded uid={uid} accounts={len(tdesk.accounts)}"
             )
@@ -17168,10 +17209,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 {"error": "Превышено время разбора архива TData. Попробуйте ещё раз."},
                 status=504,
             )
-        except Exception as e:
-            logger.exception(f"Ошибка handle_convert_tdata_inspect (uid={uid}): {e}")
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             shutil.rmtree(work_dir, ignore_errors=True)
-            return web.json_response({"error": f"Ошибка разбора TData: {e}"}, status=400)
+            raise
+        except BaseException as e:
+            logger.exception(f"Ошибка handle_convert_tdata_inspect (uid={uid}): {type(e).__name__}: {e}")
+            shutil.rmtree(work_dir, ignore_errors=True)
+            msg = str(e) if isinstance(e, ValueError) else _TDATA_LOAD_ERROR_MSG
+            return web.json_response({"error": msg}, status=400)
 
     async def handle_convert_tdata_run(request: web.Request) -> web.Response:
         user = await require_webapp_user(request, require_active=True)
