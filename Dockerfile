@@ -1,4 +1,5 @@
-FROM node:20-alpine AS frontend
+# Обновляем Node.js до актуальной LTS-ветки 22
+FROM node:22-alpine AS frontend
 
 WORKDIR /app
 
@@ -8,11 +9,12 @@ RUN npm install --legacy-peer-deps --no-audit --no-fund
 COPY index.html app.tsx app.css tsconfig.json vite.config.ts ./
 RUN npm run build
 
-FROM python:3.10-slim
+# Переходим на Python 3.12 (поддерживает самые свежие библиотеки и имеет готовые wheels для PyQt5)
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# Установка системных зависимостей для сборки и работы PyQt5 (нужен для opentele)
+# Системные зависимости для PyQt5 (нужен для opentele)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     python3-dev \
@@ -23,7 +25,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Обновляем pip и ставим пакеты с приоритетом готовых бинарных сборок (--prefer-binary)
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir --prefer-binary -r requirements.txt
 
 COPY . .
 RUN rm -rf ./dist
