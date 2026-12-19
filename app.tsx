@@ -26,6 +26,7 @@ import {
   FolderArchive,
   FolderOpen,
   Globe,
+  Key,
   KeyRound,
   Loader2,
   Lock,
@@ -316,7 +317,27 @@ interface LeaderboardState {
   day_key: string;
   my_hidden: boolean;
   my_conversions_today: number;
+  my_conversions_all_time?: number;
   top: LeaderboardEntry[];
+  top_all_time?: LeaderboardEntry[];
+  top_daily?: LeaderboardEntry[];
+}
+
+interface ActivationKeyItem {
+  code: string;
+  conversions: number;
+  created_at: number;
+  created_by: number;
+  used: boolean;
+  used_by_id: number | null;
+  used_by_username: string | null;
+  used_at: number | null;
+}
+
+interface ActivationKeysStats {
+  total: number;
+  valid: number;
+  invalid: number;
 }
 
 interface StarsStats {
@@ -560,6 +581,8 @@ interface AdminOverviewResponse {
   stars_settings?: StarsOffer;
   stars_stats?: StarsStats;
   stars_payments?: StarsPaymentItem[];
+  activation_keys?: ActivationKeyItem[];
+  activation_keys_stats?: ActivationKeysStats;
 }
 
 function rgbToHex(rgb: [number, number, number]): string {
@@ -905,16 +928,29 @@ function getNormalizedStarsPackages(offer: StarsOffer | null | undefined): Stars
   ];
 }
 
+function formatActivationKeyInput(raw: string): string {
+  const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
+  const parts: string[] = [];
+  for (let i = 0; i < clean.length; i += 5) {
+    parts.push(clean.slice(i, i + 5));
+  }
+  return parts.join('-');
+}
+
 const DailyLeaderboardCard: React.FC<{
   leaderboard: LeaderboardState | null;
   busy?: boolean;
   onToggleVisibility: () => void;
   onRefresh: () => void;
 }> = ({ leaderboard, busy = false, onToggleVisibility, onRefresh }) => {
+  const [scope, setScope] = useState<'all_time' | 'daily'>('all_time');
   const totalUsers = leaderboard?.total_users ?? 0;
-  const top = leaderboard?.top ?? [];
+  const allTimeTop = leaderboard?.top_all_time ?? leaderboard?.top ?? [];
+  const dailyTop = leaderboard?.top_daily ?? [];
+  const top = scope === 'all_time' ? allTimeTop : dailyTop;
   const myHidden = Boolean(leaderboard?.my_hidden);
   const myToday = leaderboard?.my_conversions_today ?? 0;
+  const myAllTime = leaderboard?.my_conversions_all_time ?? 0;
   const dayKey = leaderboard?.day_key ?? new Date().toISOString().slice(0, 10);
 
   return (
@@ -927,7 +963,7 @@ const DailyLeaderboardCard: React.FC<{
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-display text-sm sm:text-base font-semibold text-white leading-tight">
-                Топ-5 за день
+                {scope === 'all_time' ? 'Топ-5 за всё время' : 'Топ-5 за день'}
               </h3>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/10 text-[11px] font-mono text-rose-100/90 tabular-nums">
                 <Users className="h-3 w-3 text-rose-300" />
@@ -935,8 +971,17 @@ const DailyLeaderboardCard: React.FC<{
               </span>
             </div>
             <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-              Обновляется ежедневно · {dayKey}
-              {myToday > 0 ? ` · Вы: ${myToday}` : ''}
+              {scope === 'all_time' ? (
+                <>
+                  Хранится в локальной базе
+                  {myAllTime > 0 ? ` · Вы: ${myAllTime}` : ''}
+                </>
+              ) : (
+                <>
+                  Сбрасывается ежедневно · {dayKey}
+                  {myToday > 0 ? ` · Вы: ${myToday}` : ''}
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -976,9 +1021,42 @@ const DailyLeaderboardCard: React.FC<{
         </div>
       </div>
 
+      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-black/30 border border-white/10">
+        <button
+          type="button"
+          onClick={() => {
+            hapticImpact('light');
+            setScope('all_time');
+          }}
+          className={`rounded-lg py-1.5 px-2.5 text-[11px] font-medium transition min-h-[34px] ${
+            scope === 'all_time'
+              ? 'liquid-tile-active text-white'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          За всё время
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            hapticImpact('light');
+            setScope('daily');
+          }}
+          className={`rounded-lg py-1.5 px-2.5 text-[11px] font-medium transition min-h-[34px] ${
+            scope === 'daily'
+              ? 'liquid-tile-active text-white'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          За день
+        </button>
+      </div>
+
       {top.length === 0 ? (
         <div className="liquid-tile rounded-xl px-3.5 py-4 text-center text-xs text-slate-400">
-          Сегодня конвертаций пока не было — станьте первым лидером дня!
+          {scope === 'all_time'
+            ? 'Конвертаций пока не было — станьте первым лидером!'
+            : 'Сегодня конвертаций пока не было — станьте первым лидером дня!'}
         </div>
       ) : (
         <div className="space-y-1.5">
@@ -5614,6 +5692,7 @@ const SettingsSupportTab: React.FC<{
 
 type AdminSection =
   | 'licenses'
+  | 'keys'
   | 'online'
   | 'stars'
   | 'addons'
@@ -5706,6 +5785,13 @@ const AdminTab: React.FC<{
   const [addonsDraft, setAddonsDraft] = useState<AddonsPricingConfig>(() => cloneDefaultAddonsPricing());
   const [addonsBusy, setAddonsBusy] = useState(false);
   const addonsDraftDirtyRef = useRef(false);
+  const [keyGenConversions, setKeyGenConversions] = useState('1');
+  const [keyGenCount, setKeyGenCount] = useState('20');
+  const [keyFilter, setKeyFilter] = useState<'all' | 'valid' | 'invalid'>('all');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [lastGeneratedKeys, setLastGeneratedKeys] = useState<ActivationKeyItem[]>([]);
+  const [confirmClearAllKeys, setConfirmClearAllKeys] = useState(false);
+  const [copiedKeyCode, setCopiedKeyCode] = useState<string | null>(null);
   const uiSettingsRef = useRef(uiSettings);
   uiSettingsRef.current = uiSettings;
 
@@ -5961,6 +6047,49 @@ const AdminTab: React.FC<{
             created_at: Date.now() / 1000 - 42100,
           },
         ],
+        activation_keys: [
+          {
+            code: 'UFDOF-SADTD-DFUSG',
+            conversions: 1,
+            created_at: Date.now() / 1000 - 600,
+            created_by: 7965947895,
+            used: false,
+            used_by_id: null,
+            used_by_username: null,
+            used_at: null,
+          },
+          {
+            code: 'KLMNP-QRSTU-VWXYZ',
+            conversions: 5,
+            created_at: Date.now() / 1000 - 1200,
+            created_by: 7965947895,
+            used: false,
+            used_by_id: null,
+            used_by_username: null,
+            used_at: null,
+          },
+          {
+            code: 'ABCDE-FGHIJ-KLMNO',
+            conversions: 1,
+            created_at: Date.now() / 1000 - 7200,
+            created_by: 7965947895,
+            used: true,
+            used_by_id: 518290441,
+            used_by_username: 'session_ops',
+            used_at: Date.now() / 1000 - 3000,
+          },
+          {
+            code: 'ZXCVB-NMASD-FGHJK',
+            conversions: 3,
+            created_at: Date.now() / 1000 - 14400,
+            created_by: 7965947895,
+            used: true,
+            used_by_id: 941120554,
+            used_by_username: null,
+            used_at: Date.now() / 1000 - 9000,
+          },
+        ],
+        activation_keys_stats: { total: 4, valid: 2, invalid: 2 },
       });
       return;
     }
@@ -6486,6 +6615,203 @@ const AdminTab: React.FC<{
       onError(err instanceof Error ? err.message : 'Не удалось очистить список.');
     } finally {
       setLicenseBusy(false);
+    }
+  };
+
+  const applyKeysState = (keys: ActivationKeyItem[], stats?: ActivationKeysStats) => {
+    const computedStats = stats ?? {
+      total: keys.length,
+      valid: keys.filter((k) => !k.used).length,
+      invalid: keys.filter((k) => k.used).length,
+    };
+    setOverview((prev) =>
+      prev
+        ? {
+            ...prev,
+            activation_keys: keys,
+            activation_keys_stats: computedStats,
+          }
+        : prev
+    );
+  };
+
+  const makePreviewKeyCode = (existing: Set<string>): string => {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const segs = [0, 1, 2].map(() =>
+        Array.from({ length: 5 }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
+      );
+      const code = segs.join('-');
+      if (!existing.has(code)) return code;
+    }
+    return `KEY${Date.now().toString().slice(-2)}-ABCDE-FGHIJ`;
+  };
+
+  const handleGenerateKeys = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const convs = Math.trunc(Number(keyGenConversions));
+    const count = Math.trunc(Number(keyGenCount));
+    if (!Number.isFinite(convs) || convs < 1 || convs > 100000) {
+      onError('Укажите количество конвертаций на ключ (от 1 до 100000).');
+      return;
+    }
+    if (!Number.isFinite(count) || count < 1 || count > 500) {
+      onError('Укажите количество ключей для генерации (от 1 до 500).');
+      return;
+    }
+
+    if (!inTelegram) {
+      const existingList = overview?.activation_keys ?? [];
+      const existingCodes = new Set(existingList.map((k) => k.code));
+      const nowSec = Date.now() / 1000;
+      const created: ActivationKeyItem[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const code = makePreviewKeyCode(existingCodes);
+        existingCodes.add(code);
+        created.push({
+          code,
+          conversions: convs,
+          created_at: nowSec,
+          created_by: 7965947895,
+          used: false,
+          used_by_id: null,
+          used_by_username: null,
+          used_at: null,
+        });
+      }
+      applyKeysState([...created, ...existingList]);
+      setLastGeneratedKeys(created);
+      hapticNotify('success');
+      onNotice(`Preview: создано ключей — ${created.length} (по ${convs} конв.).`);
+      return;
+    }
+
+    setKeyBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        created: ActivationKeyItem[];
+        keys: ActivationKeyItem[];
+        stats: ActivationKeysStats;
+        message?: string;
+      }>('/api/webapp/admin/keys/generate', {
+        method: 'POST',
+        body: JSON.stringify({ conversions: convs, count }),
+      });
+      applyKeysState(res.keys, res.stats);
+      setLastGeneratedKeys(res.created ?? []);
+      hapticNotify('success');
+      onNotice(res.message ?? `Создано ключей: ${res.created?.length ?? count}.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось сгенерировать ключи.');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleClearInvalidKeys = async () => {
+    if (!inTelegram) {
+      const cur = overview?.activation_keys ?? [];
+      const next = cur.filter((k) => !k.used);
+      const removed = cur.length - next.length;
+      applyKeysState(next);
+      setLastGeneratedKeys((prev) => prev.filter((k) => next.some((n) => n.code === k.code)));
+      hapticNotify('success');
+      onNotice(`Preview: удалено невалидных ключей — ${removed}.`);
+      return;
+    }
+    setKeyBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        removed: number;
+        keys: ActivationKeyItem[];
+        stats: ActivationKeysStats;
+        message?: string;
+      }>('/api/webapp/admin/keys/clear-invalid', { method: 'POST' });
+      applyKeysState(res.keys, res.stats);
+      hapticNotify('success');
+      onNotice(res.message ?? `Удалено невалидных ключей: ${res.removed}.`);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось очистить невалидные ключи.');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleClearAllKeys = async () => {
+    if (!inTelegram) {
+      const removed = (overview?.activation_keys ?? []).length;
+      applyKeysState([]);
+      setLastGeneratedKeys([]);
+      setConfirmClearAllKeys(false);
+      hapticNotify('success');
+      onNotice(`Preview: удалены все ключи (${removed} шт.).`);
+      return;
+    }
+    setKeyBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        removed: number;
+        keys: ActivationKeyItem[];
+        stats: ActivationKeysStats;
+        message?: string;
+      }>('/api/webapp/admin/keys/clear-all', { method: 'POST' });
+      applyKeysState(res.keys, res.stats);
+      setLastGeneratedKeys([]);
+      setConfirmClearAllKeys(false);
+      hapticNotify('success');
+      onNotice(res.message ?? `Очищены все ключи (${res.removed} шт.).`);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось очистить все ключи.');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleDeleteSingleKey = async (code: string) => {
+    if (!inTelegram) {
+      const cur = overview?.activation_keys ?? [];
+      applyKeysState(cur.filter((k) => k.code !== code));
+      setLastGeneratedKeys((prev) => prev.filter((k) => k.code !== code));
+      hapticImpact('light');
+      onNotice(`Preview: ключ ${code} удалён.`);
+      return;
+    }
+    setKeyBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        keys: ActivationKeyItem[];
+        stats: ActivationKeysStats;
+      }>('/api/webapp/admin/keys/delete', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      });
+      applyKeysState(res.keys, res.stats);
+      setLastGeneratedKeys((prev) => prev.filter((k) => k.code !== code));
+      hapticImpact('light');
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить ключ.');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleCopyKeyText = async (text: string, marker: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKeyCode(marker);
+      hapticImpact('light');
+      onNotice(marker === '__batch__' ? 'Скопированы все созданные ключи.' : `Ключ ${text} скопирован.`);
+      window.setTimeout(() => setCopiedKeyCode((cur) => (cur === marker ? null : cur)), 1600);
+    } catch {
+      onError('Не удалось скопировать в буфер обмена.');
     }
   };
 
@@ -7241,10 +7567,11 @@ const AdminTab: React.FC<{
 
       {/* Онлайн-пользователи вынесены в отдельную вкладку «Онлайн» */}
 
-      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-10 gap-1.5">
+      <div className="liquid-glass rounded-2xl p-1.5 grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-6 gap-1.5">
         {(
           [
             { id: 'licenses', label: 'Доступ', icon: KeyRound },
+            { id: 'keys', label: 'Ключи', icon: Key },
             { id: 'online', label: 'Онлайн', icon: Activity },
             { id: 'stars', label: 'Stars ⭐', icon: Star },
             { id: 'addons', label: 'Прайс', icon: Sparkles },
@@ -8849,6 +9176,262 @@ const AdminTab: React.FC<{
         </div>
       ) : null}
 
+      {section === 'keys' ? (() => {
+        const allKeys = overview?.activation_keys ?? [];
+        const kStats = overview?.activation_keys_stats ?? {
+          total: allKeys.length,
+          valid: allKeys.filter((k) => !k.used).length,
+          invalid: allKeys.filter((k) => k.used).length,
+        };
+        const visibleKeys = allKeys.filter((k) => {
+          if (keyFilter === 'valid') return !k.used;
+          if (keyFilter === 'invalid') return k.used;
+          return true;
+        });
+        return (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <form onSubmit={handleGenerateKeys} className="lg:col-span-6 liquid-glass rounded-2xl p-5 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Key className="h-4 w-4 text-emerald-400" />
+                  <h3 className="font-display text-base font-semibold text-white">Генерация ключей</h3>
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Создаёт одноразовые ключи формата <span className="font-mono text-slate-200">UFDOF-SADTD-DFUSG</span>. После активации ключ автоматически помечается как <span className="text-rose-300 font-medium">Невалиден</span>.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1.5">
+                    <span className="text-[11px] font-medium text-slate-300">Конвертации на ключ</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100000}
+                      value={keyGenConversions}
+                      onChange={(e) => setKeyGenConversions(e.target.value)}
+                      className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white"
+                      placeholder="1"
+                    />
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-[11px] font-medium text-slate-300">Сколько создать ключей</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={keyGenCount}
+                      onChange={(e) => setKeyGenCount(e.target.value)}
+                      className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm font-mono text-white"
+                      placeholder="20"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  disabled={keyBusy}
+                  className="liquid-btn-primary w-full rounded-xl py-3 px-4 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[44px]"
+                >
+                  {keyBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                  Сгенерировать ключи
+                </button>
+              </form>
+
+              <div className="lg:col-span-6 liquid-glass rounded-2xl p-5 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-sm font-semibold text-white">Последняя партия</div>
+                  {lastGeneratedKeys.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyKeyText(
+                          lastGeneratedKeys.map((k) => k.code).join('\n'),
+                          '__batch__'
+                        )
+                      }
+                      className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs inline-flex items-center gap-1.5 min-h-[34px]"
+                    >
+                      {copiedKeyCode === '__batch__' ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5 text-slate-300" />
+                      )}
+                      Скопировать все ({lastGeneratedKeys.length})
+                    </button>
+                  ) : null}
+                </div>
+                {lastGeneratedKeys.length === 0 ? (
+                  <div className="liquid-tile rounded-xl p-4 text-xs text-slate-400 flex-1 flex items-center justify-center text-center">
+                    Сгенерируйте партию ключей — здесь появится список для быстрого копирования.
+                  </div>
+                ) : (
+                  <textarea
+                    readOnly
+                    value={lastGeneratedKeys.map((k) => k.code).join('\n')}
+                    className="liquid-input w-full flex-1 min-h-[148px] rounded-xl p-3 font-mono text-xs text-emerald-200 leading-relaxed resize-none"
+                  />
+                )}
+              </div>
+            </div>
+
+            <div className="liquid-glass rounded-2xl p-4 sm:p-5 space-y-4">
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="liquid-tile rounded-xl p-3 text-center">
+                  <div className="text-[11px] text-slate-400">Всего ключей</div>
+                  <div className="font-mono text-lg font-semibold text-white tabular-nums">{kStats.total}</div>
+                </div>
+                <div className="liquid-tile rounded-xl p-3 text-center">
+                  <div className="text-[11px] text-slate-400">Валидные</div>
+                  <div className="font-mono text-lg font-semibold text-emerald-300 tabular-nums">{kStats.valid}</div>
+                </div>
+                <div className="liquid-tile rounded-xl p-3 text-center">
+                  <div className="text-[11px] text-slate-400">Невалидные</div>
+                  <div className="font-mono text-lg font-semibold text-rose-300 tabular-nums">{kStats.invalid}</div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'all', label: `Все (${kStats.total})` },
+                      { id: 'valid', label: `Валидные (${kStats.valid})` },
+                      { id: 'invalid', label: `Невалидные (${kStats.invalid})` },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setKeyFilter(f.id)}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-medium min-h-[36px] ${
+                        keyFilter === f.id ? 'liquid-tile-active text-white' : 'liquid-btn-ghost text-slate-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={keyBusy || kStats.invalid === 0}
+                    onClick={() => void handleClearInvalidKeys()}
+                    className="liquid-btn-ghost rounded-xl px-3 py-2 text-xs font-medium text-amber-200 inline-flex items-center gap-1.5 min-h-[38px] disabled:opacity-45"
+                  >
+                    <Eraser className="h-3.5 w-3.5" />
+                    Очистить невалидные
+                  </button>
+
+                  {!confirmClearAllKeys ? (
+                    <button
+                      type="button"
+                      disabled={keyBusy || kStats.total === 0}
+                      onClick={() => setConfirmClearAllKeys(true)}
+                      className="liquid-btn-danger rounded-xl px-3 py-2 text-xs font-medium inline-flex items-center gap-1.5 min-h-[38px] disabled:opacity-45"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Очистить все ключи
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={keyBusy}
+                        onClick={() => void handleClearAllKeys()}
+                        className="liquid-btn-danger rounded-xl px-3 py-2 text-xs font-semibold inline-flex items-center gap-1.5 min-h-[38px]"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        Точно удалить ({kStats.total})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearAllKeys(false)}
+                        className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-xs min-h-[38px]"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {visibleKeys.length === 0 ? (
+                <div className="liquid-tile rounded-xl p-5 text-center text-xs text-slate-400">
+                  Ключей по выбранному фильтру пока нет.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                  {visibleKeys.map((item) => (
+                    <div
+                      key={item.code}
+                      className={`rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 ${
+                        item.used ? 'liquid-tile opacity-80' : 'liquid-tile'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs sm:text-sm font-semibold text-white tracking-wider">
+                            {item.code}
+                          </span>
+                          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-sky-200 tabular-nums">
+                            +{item.conversions} конв.
+                          </span>
+                          {item.used ? (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 inline-flex items-center gap-1">
+                              <XCircle className="h-3 w-3" />
+                              Невалиден
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 inline-flex items-center gap-1">
+                              <CheckCircle2 className="h-3 w-3" />
+                              Валиден
+                            </span>
+                          )}
+                        </div>
+                        {item.used ? (
+                          <div className="text-[11px] text-slate-400 font-mono">
+                            Использован:{' '}
+                            {item.used_by_username ? `@${item.used_by_username}` : `ID ${item.used_by_id ?? '?'}`}
+                            {item.used_at ? ` · ${new Date(item.used_at * 1000).toLocaleString('ru-RU')}` : ''}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            Создан: {new Date(item.created_at * 1000).toLocaleString('ru-RU')}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyKeyText(item.code, item.code)}
+                          className="liquid-btn-ghost rounded-lg p-2 min-h-[34px] min-w-[34px] inline-flex items-center justify-center"
+                          title="Скопировать ключ"
+                        >
+                          {copiedKeyCode === item.code ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5 text-slate-300" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={keyBusy}
+                          onClick={() => void handleDeleteSingleKey(item.code)}
+                          className="liquid-btn-ghost rounded-lg p-2 min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-rose-300 hover:text-rose-200"
+                          title="Удалить ключ"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })() : null}
+
       {section === 'database' ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="liquid-glass rounded-2xl p-5 space-y-4">
@@ -8858,10 +9441,11 @@ const AdminTab: React.FC<{
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
               Единый ZIP-архив включает <span className="font-mono text-slate-200">licenses.json</span>,{' '}
+              <span className="font-mono text-slate-200">activation_keys.json</span>,{' '}
+              <span className="font-mono text-slate-200">leaderboard_prefs.json</span>,{' '}
               <span className="font-mono text-slate-200">tickets.json</span>,{' '}
-              <span className="font-mono text-slate-200">proxies.json</span>,{' '}
-              <span className="font-mono text-slate-200">public_proxies.json</span> и{' '}
-              <span className="font-mono text-slate-200">settings.json</span>.
+              <span className="font-mono text-slate-200">proxies.json</span> и{' '}
+              <span className="font-mono text-slate-200">settings.json</span>. Старые архивы без новых файлов импортируются автоматически без потери данных.
             </p>
             <button
               type="button"
@@ -10047,7 +10631,22 @@ const PREVIEW_INITIAL_LEADERBOARD: LeaderboardState = {
   day_key: new Date().toISOString().slice(0, 10),
   my_hidden: false,
   my_conversions_today: 14,
+  my_conversions_all_time: 127,
   top: [
+    { rank: 1, name: 'bl4ckrose', is_hidden: false, is_me: true, conversions: 127 },
+    { rank: 2, name: 'Session Ops', is_hidden: false, is_me: false, conversions: 94 },
+    { rank: 3, name: 'Скрытый пользователь', is_hidden: true, is_me: false, conversions: 68 },
+    { rank: 4, name: '@alpha_dev', is_hidden: false, is_me: false, conversions: 42 },
+    { rank: 5, name: 'Client 941', is_hidden: false, is_me: false, conversions: 29 },
+  ],
+  top_all_time: [
+    { rank: 1, name: 'bl4ckrose', is_hidden: false, is_me: true, conversions: 127 },
+    { rank: 2, name: 'Session Ops', is_hidden: false, is_me: false, conversions: 94 },
+    { rank: 3, name: 'Скрытый пользователь', is_hidden: true, is_me: false, conversions: 68 },
+    { rank: 4, name: '@alpha_dev', is_hidden: false, is_me: false, conversions: 42 },
+    { rank: 5, name: 'Client 941', is_hidden: false, is_me: false, conversions: 29 },
+  ],
+  top_daily: [
     { rank: 1, name: 'bl4ckrose', is_hidden: false, is_me: true, conversions: 14 },
     { rank: 2, name: 'Session Ops', is_hidden: false, is_me: false, conversions: 11 },
     { rank: 3, name: 'Скрытый пользователь', is_hidden: true, is_me: false, conversions: 8 },
@@ -10206,6 +10805,8 @@ export function App() {
   const [starsBusy, setStarsBusy] = useState(false);
   const [buyingPackageId, setBuyingPackageId] = useState<string | null>(null);
   const [buyingAddonKey, setBuyingAddonKey] = useState<string | null>(null);
+  const [redeemKeyInput, setRedeemKeyInput] = useState('');
+  const [redeemKeyBusy, setRedeemKeyBusy] = useState(false);
   const [leaderboardBusy, setLeaderboardBusy] = useState(false);
   const [previewLocked, setPreviewLocked] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
@@ -10337,7 +10938,7 @@ export function App() {
   const handleRefreshLeaderboard = useCallback(async () => {
     if (!inTelegram) {
       hapticImpact('light');
-      showNotice('Топ-5 за день обновлён (Preview).');
+      showNotice('Топ-5 обновлён (Preview).');
       return;
     }
     setLeaderboardBusy(true);
@@ -10345,7 +10946,7 @@ export function App() {
       const fresh = await apiFetch<LeaderboardState>('/api/webapp/stats/leaderboard');
       setBootstrap((prev) => (prev ? { ...prev, leaderboard: fresh } : prev));
     } catch (err) {
-      showError(err instanceof Error ? err.message : 'Не удалось обновить топ дня.');
+      showError(err instanceof Error ? err.message : 'Не удалось обновить топ.');
     } finally {
       setLeaderboardBusy(false);
     }
@@ -10355,29 +10956,35 @@ export function App() {
     const nextHidden = !(leaderboard?.my_hidden ?? false);
     hapticImpact('light');
     if (!inTelegram) {
+      const mapEntries = (entries: LeaderboardEntry[] | undefined, fullName: string) =>
+        (entries ?? []).map((entry) =>
+          entry.is_me
+            ? {
+                ...entry,
+                is_hidden: nextHidden,
+                name: nextHidden ? 'Скрытый пользователь' : fullName,
+              }
+            : entry
+        );
       setBootstrap((prev) => {
         if (!prev?.leaderboard) return prev;
+        const fn = prev.user.full_name || 'bl4ckrose';
+        const nextTop = mapEntries(prev.leaderboard.top, fn);
         return {
           ...prev,
           leaderboard: {
             ...prev.leaderboard,
             my_hidden: nextHidden,
-            top: prev.leaderboard.top.map((entry) =>
-              entry.is_me
-                ? {
-                    ...entry,
-                    is_hidden: nextHidden,
-                    name: nextHidden ? 'Скрытый пользователь' : (prev.user.full_name || 'bl4ckrose'),
-                  }
-                : entry
-            ),
+            top: nextTop,
+            top_all_time: mapEntries(prev.leaderboard.top_all_time ?? prev.leaderboard.top, fn),
+            top_daily: mapEntries(prev.leaderboard.top_daily, fn),
           },
         };
       });
       showNotice(
         nextHidden
-          ? 'Ваше имя скрыто в дневном топе.'
-          : 'Ваше имя снова отображается в дневном топе.'
+          ? 'Ваше имя скрыто в топе.'
+          : 'Ваше имя снова отображается в топе.'
       );
       return;
     }
@@ -10395,8 +11002,8 @@ export function App() {
       }
       showNotice(
         res.hidden
-          ? 'Ваше имя скрыто в дневном топе.'
-          : 'Ваше имя снова отображается в дневном топе.'
+          ? 'Ваше имя скрыто в топе.'
+          : 'Ваше имя снова отображается в топе.'
       );
     } catch (err) {
       hapticNotify('error');
@@ -10405,6 +11012,68 @@ export function App() {
       setLeaderboardBusy(false);
     }
   }, [inTelegram, leaderboard?.my_hidden, showError, showNotice]);
+
+  const handleRedeemKey = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const formatted = formatActivationKeyInput(redeemKeyInput);
+      if (!/^[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}$/.test(formatted)) {
+        showError('Введите ключ полностью. Пример: UFDOF-SADTD-DFUSG');
+        return;
+      }
+      if (!inTelegram) {
+        hapticNotify('success');
+        setRedeemKeyInput('');
+        setPreviewLocked(false);
+        setBootstrap((prev) =>
+          prev
+            ? {
+                ...prev,
+                access: {
+                  ...prev.access,
+                  status: 'active',
+                  mode: prev.access.mode === 'owner' ? 'owner' : 'quota',
+                  quota_remaining: (prev.access.quota_remaining ?? 0) + 1,
+                },
+              }
+            : prev
+        );
+        showNotice(`Preview: ключ ${formatted} активирован! Начислено +1 конв.`);
+        return;
+      }
+      setRedeemKeyBusy(true);
+      try {
+        const res = await apiFetch<{
+          ok: boolean;
+          message: string;
+          conversions_granted: number;
+          access: AccessSummary;
+          leaderboard?: LeaderboardState;
+        }>('/api/webapp/keys/redeem', {
+          method: 'POST',
+          body: JSON.stringify({ key: formatted }),
+        });
+        setRedeemKeyInput('');
+        setBootstrap((prev) =>
+          prev
+            ? {
+                ...prev,
+                access: res.access,
+                leaderboard: res.leaderboard ?? prev.leaderboard,
+              }
+            : prev
+        );
+        hapticNotify('success');
+        showNotice(res.message || `Ключ активирован! Начислено +${res.conversions_granted} конв.`);
+      } catch (err) {
+        hapticNotify('error');
+        showError(err instanceof Error ? err.message : 'Не удалось активировать ключ.');
+      } finally {
+        setRedeemKeyBusy(false);
+      }
+    },
+    [inTelegram, redeemKeyInput, showError, showNotice]
+  );
 
   const handleBuyStars = useCallback(
     async (pkg?: StarsPackage) => {
@@ -11097,6 +11766,45 @@ export function App() {
                   ) : null}
                 </div>
 
+                <form
+                  onSubmit={handleRedeemKey}
+                  className="liquid-glass rounded-2xl p-5 space-y-3.5 border border-emerald-500/25"
+                >
+                  <div className="space-y-1">
+                    <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                      <Key className="h-4 w-4 text-emerald-400" />
+                      Активировать ключ доступа
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                      Если у вас есть ключ формата <span className="font-mono text-slate-100">UFDOF-SADTD-DFUSG</span>, вставьте его ниже для мгновенного начисления конвертаций.
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      value={redeemKeyInput}
+                      onChange={(e) => setRedeemKeyInput(formatActivationKeyInput(e.target.value))}
+                      placeholder="UFDOF-SADTD-DFUSG"
+                      maxLength={17}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="liquid-input flex-1 rounded-xl px-3.5 py-2.5 text-sm font-mono uppercase tracking-widest text-white placeholder:text-slate-500 min-h-[44px]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={redeemKeyBusy}
+                      className="liquid-btn-primary rounded-xl px-5 py-2.5 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 min-h-[44px] shrink-0"
+                    >
+                      {redeemKeyBusy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Key className="h-4 w-4" />
+                      )}
+                      Активировать
+                    </button>
+                  </div>
+                </form>
+
                 {starsOffer.enabled && enabledStarsPackages.length > 0 ? (
                   <div className="liquid-glass rounded-2xl p-5 space-y-4 border border-amber-500/25">
                     <div className="space-y-1">
@@ -11516,22 +12224,22 @@ export function App() {
               const downloadItems = [
                 {
                   name: 'main.py',
-                  desc: 'Бэкенд бота, продажа доп. функций за Stars, прайс и очистка',
-                  size: 819770,
+                  desc: 'Бэкенд: Топ-5 за всё время в БД, ключи активации и совместимость со старой БД',
+                  size: 843781,
                   url: '/downloads/main.py',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.tsx',
-                  desc: 'Mini App: покупка доп. функций, раздел Прайс и управление лимитами',
-                  size: 507509,
+                  desc: 'Mini App: активация ключей, вкладка Ключи в админке и Топ-5',
+                  size: 538641,
                   url: '/downloads/app.tsx',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.txt',
                   desc: 'Копия app.tsx в формате .txt (если нужен текстовый формат)',
-                  size: 507509,
+                  size: 538641,
                   url: '/downloads/app.txt',
                   icon: FileCode2,
                 },
@@ -11576,7 +12284,7 @@ export function App() {
                     ) : (
                       <FileArchive className="h-4 w-4" />
                     )}
-                    Скачать всё одним архивом (.zip · {formatBytes(342043)})
+                    Скачать всё одним архивом (.zip · {formatBytes(356650)})
                   </button>
 
                   <div className="space-y-2">

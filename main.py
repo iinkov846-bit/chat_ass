@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import socket
+import string
 import struct
 import sys
 import time
@@ -158,6 +159,8 @@ ERROR_REPORTS_FILE = os.path.join(DATA_DIR, "error_reports.json")
 USER_AUTOSETTINGS_FILE = os.path.join(DATA_DIR, "user_autosettings.json")
 STARS_SETTINGS_FILE = os.path.join(DATA_DIR, "stars_settings.json")
 STARS_PAYMENTS_FILE = os.path.join(DATA_DIR, "stars_payments.json")
+ACTIVATION_KEYS_FILE = os.path.join(DATA_DIR, "activation_keys.json")
+LEADERBOARD_PREFS_FILE = os.path.join(DATA_DIR, "leaderboard_prefs.json")
 PASSKEYS_DIR = os.path.join(DATA_DIR, "passkeys")
 PASSKEY_RP_ID = "telegram.org"
 ADMIN_PUB_PROXIES_PER_PAGE = 10
@@ -351,12 +354,19 @@ ONLINE_TTL_SEC = 120.0
 CREATING_TDATA_TTL_SEC = 45.0
 online_users_state: Dict[int, Dict[str, Any]] = {}
 
-# Дневной топ-5 конвертаций строго в памяти (без записи в БД, сбрасывается каждые сутки по UTC)
+# Дневной топ-5 конвертаций строго в памяти (обновляется каждый день, не трогает БД и остальной топ)
 daily_conversions_state: Dict[str, Any] = {
     "day_key": "",
     "users": {},
 }
+# Топ-5 за всё время и скрытые пользователи (хранятся в локальной БД leaderboard_prefs.json)
+leaderboard_prefs_db: Dict[str, Any] = {
+    "hidden_users": [],
+    "all_time": {},
+}
 leaderboard_hidden_users: set[int] = set()
+# Ключи активации конвертаций (хранятся в локальной БД activation_keys.json)
+activation_keys_db: List[Dict[str, Any]] = []
 
 _CURRENT_AUTH_LOG_BUFFER: contextvars.ContextVar[Optional[List[str]]] = contextvars.ContextVar(
     "auth_log_buffer", default=None
@@ -1279,6 +1289,147 @@ def _resolve_display_name(
     return f"User #{user_id}"
 
 
+def save_leaderboard_prefs_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    leaderboard_prefs_db["hidden_users"] = sorted(int(uid) for uid in leaderboard_hidden_users if int(uid) > 0)
+    tmp_path = f"{LEADERBOARD_PREFS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(leaderboard_prefs_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, LEADERBOARD_PREFS_FILE)
+
+
+def sync_all_time_leaderboard_from_licenses(save_if_changed: bool = False) -> None:
+    all_time_map: Dict[str, Dict[str, Any]] = leaderboard_prefs_db.setdefault("all_time", {})
+    changed = False
+    for rec in licenses_db:
+        uid = rec.get("user_id")
+        if uid is None or not str(uid).isdigit() or int(uid) <= 0:
+            continue
+        cnt = max(0, int(rec.get("converted_count") or 0))
+        if cnt <= 0:
+            continue
+        k = str(int(uid))
+        prev = all_time_map.get(k) or {}
+        prev_cnt = max(0, int(prev.get("count") or 0))
+        if cnt > prev_cnt or not prev:
+            all_time_map[k] = {
+                "count": max(cnt, prev_cnt),
+                "name": str(prev.get("name") or "").strip() or _resolve_display_name(int(uid), rec.get("username")),
+                "username": rec.get("username") or prev.get("username"),
+                "updated_at": float(prev.get("updated_at") or rec.get("granted_at") or time.time()),
+            }
+            changed = True
+    if changed and save_if_changed:
+        save_leaderboard_prefs_db()
+
+
+def load_leaderboard_prefs_db() -> None:
+    global leaderboard_prefs_db, leaderboard_hidden_users
+    if not os.path.exists(LEADERBOARD_PREFS_FILE):
+        leaderboard_prefs_db = {"hidden_users": [], "all_time": {}}
+        leaderboard_hidden_users = set()
+        sync_all_time_leaderboard_from_licenses(save_if_changed=False)
+        return
+    try:
+        with open(LEADERBOARD_PREFS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        hidden_set: set[int] = set()
+        all_time_clean: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw, dict):
+            raw_hidden = raw.get("hidden_users") or []
+            if isinstance(raw_hidden, list):
+                for item in raw_hidden:
+                    if str(item).isdigit() and int(item) > 0:
+                        hidden_set.add(int(item))
+            raw_all = raw.get("all_time") or {}
+            if isinstance(raw_all, dict):
+                for k, v in raw_all.items():
+                    if not str(k).isdigit() or int(k) <= 0 or not isinstance(v, dict):
+                        continue
+                    try:
+                        cnt = max(0, int(v.get("count") or 0))
+                    except (TypeError, ValueError):
+                        cnt = 0
+                    if cnt <= 0:
+                        continue
+                    all_time_clean[str(int(k))] = {
+                        "count": cnt,
+                        "name": str(v.get("name") or "").strip()[:48],
+                        "username": str(v.get("username") or "").strip().lstrip("@") or None,
+                        "updated_at": float(v.get("updated_at") or time.time()),
+                    }
+        leaderboard_hidden_users = hidden_set
+        leaderboard_prefs_db = {
+            "hidden_users": sorted(hidden_set),
+            "all_time": all_time_clean,
+        }
+        sync_all_time_leaderboard_from_licenses(save_if_changed=False)
+        logger.info(
+            f"Загружены настройки топа: all_time={len(all_time_clean)}, hidden={len(hidden_set)}"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {LEADERBOARD_PREFS_FILE}: {e}")
+        leaderboard_prefs_db = {"hidden_users": [], "all_time": {}}
+        leaderboard_hidden_users = set()
+        sync_all_time_leaderboard_from_licenses(save_if_changed=False)
+
+
+def record_all_time_conversion(
+    user_id: int,
+    username: Optional[str] = None,
+    full_name: Optional[str] = None,
+    count: int = 1,
+) -> None:
+    if user_id <= 0 or count <= 0:
+        return
+    all_time_map: Dict[str, Dict[str, Any]] = leaderboard_prefs_db.setdefault("all_time", {})
+    k = str(int(user_id))
+    prev = all_time_map.get(k) or {}
+    rec = find_license_record(user_id=int(user_id), username=username)
+    rec_cnt = max(0, int((rec or {}).get("converted_count") or 0))
+    base_cnt = max(max(0, int(prev.get("count") or 0)), rec_cnt)
+    display_name = _resolve_display_name(int(user_id), username=username, full_name=full_name)
+    all_time_map[k] = {
+        "count": base_cnt + int(count),
+        "name": display_name or prev.get("name") or f"User #{user_id}",
+        "username": (str(username).strip().lstrip("@") if username else prev.get("username")),
+        "updated_at": time.time(),
+    }
+    save_leaderboard_prefs_db()
+
+
+def _build_top_entries(
+    source_map: Dict[Any, Dict[str, Any]],
+    viewer_uid: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    sorted_items = sorted(
+        source_map.items(),
+        key=lambda kv: (-int(kv[1].get("count") or 0), float(kv[1].get("updated_at") or 0.0)),
+    )
+    out: List[Dict[str, Any]] = []
+    for rank, (raw_uid, info) in enumerate(sorted_items[:5], start=1):
+        try:
+            uid_int = int(raw_uid)
+        except (TypeError, ValueError):
+            continue
+        is_hidden = uid_int in leaderboard_hidden_users
+        is_me = viewer_uid is not None and uid_int == int(viewer_uid)
+        display_name = "Скрытый пользователь" if is_hidden else (
+            str(info.get("name") or "").strip()
+            or _resolve_display_name(uid_int, info.get("username"))
+        )
+        out.append(
+            {
+                "rank": rank,
+                "name": display_name,
+                "is_hidden": is_hidden,
+                "is_me": is_me,
+                "conversions": int(info.get("count") or 0),
+            }
+        )
+    return out
+
+
 def record_daily_conversion(
     user_id: int,
     username: Optional[str] = None,
@@ -1300,37 +1451,218 @@ def record_daily_conversion(
 
 
 def serialize_daily_leaderboard(viewer_uid: Optional[int] = None) -> Dict[str, Any]:
+    # Дневной топ сбрасывается сам при смене UTC-даты — остальное (БД и топ за всё время) не трогаем
     day_key = _ensure_daily_leaderboard_fresh()
-    users_map: Dict[int, Dict[str, Any]] = daily_conversions_state["users"]
-    sorted_items = sorted(
-        users_map.items(),
-        key=lambda kv: (-int(kv[1].get("count") or 0), float(kv[1].get("updated_at") or 0.0)),
-    )
-    top_out: List[Dict[str, Any]] = []
-    for rank, (uid, info) in enumerate(sorted_items[:5], start=1):
-        is_hidden = int(uid) in leaderboard_hidden_users
-        is_me = viewer_uid is not None and int(uid) == int(viewer_uid)
-        display_name = "Скрытый пользователь" if is_hidden else (
-            str(info.get("name") or "").strip()
-            or _resolve_display_name(int(uid), info.get("username"))
-        )
-        top_out.append(
-            {
-                "rank": rank,
-                "name": display_name,
-                "is_hidden": is_hidden,
-                "is_me": is_me,
-                "conversions": int(info.get("count") or 0),
-            }
-        )
-    my_entry = users_map.get(int(viewer_uid)) if viewer_uid is not None else None
+    sync_all_time_leaderboard_from_licenses(save_if_changed=False)
+    daily_map: Dict[int, Dict[str, Any]] = daily_conversions_state["users"]
+    all_time_map: Dict[str, Dict[str, Any]] = leaderboard_prefs_db.setdefault("all_time", {})
+    top_all_time = _build_top_entries(all_time_map, viewer_uid)
+    top_daily = _build_top_entries(daily_map, viewer_uid)
+    my_daily_entry = daily_map.get(int(viewer_uid)) if viewer_uid is not None else None
+    my_all_entry = all_time_map.get(str(int(viewer_uid))) if viewer_uid is not None else None
     return {
         "total_users": len(get_broadcast_recipient_ids()),
         "day_key": day_key,
         "my_hidden": (int(viewer_uid) in leaderboard_hidden_users) if viewer_uid is not None else False,
-        "my_conversions_today": int((my_entry or {}).get("count") or 0),
-        "top": top_out,
+        "my_conversions_today": int((my_daily_entry or {}).get("count") or 0),
+        "my_conversions_all_time": int((my_all_entry or {}).get("count") or 0),
+        "top": top_all_time,
+        "top_all_time": top_all_time,
+        "top_daily": top_daily,
     }
+
+
+# --- КЛЮЧИ АКТИВАЦИИ КОНВЕРТАЦИЙ (ЛОКАЛЬНАЯ БД activation_keys.json) ---
+
+
+def normalize_activation_key_code(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(raw or "").upper())
+    if len(cleaned) == 15:
+        return f"{cleaned[0:5]}-{cleaned[5:10]}-{cleaned[10:15]}"
+    return str(raw or "").strip().upper()
+
+
+def _generate_single_key_code(existing_codes: set[str]) -> str:
+    alphabet = string.ascii_uppercase
+    for _ in range(200):
+        code = "-".join(
+            "".join(secrets.choice(alphabet) for _ in range(5))
+            for _ in range(3)
+        )
+        if code not in existing_codes:
+            return code
+    raise RuntimeError("Не удалось сгенерировать уникальный ключ активации.")
+
+
+def save_activation_keys_db() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp_path = f"{ACTIVATION_KEYS_FILE}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(activation_keys_db, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, ACTIVATION_KEYS_FILE)
+
+
+def normalize_activation_keys_list(raw: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    cleaned: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        code = normalize_activation_key_code(str(item.get("code") or ""))
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        try:
+            convs = max(1, min(100000, int(item.get("conversions") or 1)))
+        except (TypeError, ValueError):
+            convs = 1
+        used_by_raw = item.get("used_by_id")
+        used_by_id: Optional[int] = None
+        if used_by_raw is not None and not isinstance(used_by_raw, bool) and str(used_by_raw).isdigit():
+            used_by_id = int(used_by_raw)
+        used_at_raw = item.get("used_at")
+        try:
+            used_at = float(used_at_raw) if used_at_raw is not None else None
+        except (TypeError, ValueError):
+            used_at = None
+        created_by_raw = item.get("created_by")
+        created_by = int(created_by_raw) if created_by_raw is not None and str(created_by_raw).isdigit() else OWNER_ID
+        cleaned.append(
+            {
+                "code": code,
+                "conversions": convs,
+                "created_at": float(item.get("created_at") or time.time()),
+                "created_by": created_by,
+                "used": bool(item.get("used", False)),
+                "used_by_id": used_by_id,
+                "used_by_username": str(item.get("used_by_username") or "").strip().lstrip("@") or None,
+                "used_at": used_at,
+            }
+        )
+    return cleaned
+
+
+def load_activation_keys_db() -> None:
+    global activation_keys_db
+    if not os.path.exists(ACTIVATION_KEYS_FILE):
+        activation_keys_db = []
+        return
+    try:
+        with open(ACTIVATION_KEYS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        activation_keys_db = normalize_activation_keys_list(raw)
+        logger.info(f"Загружено ключей активации: {len(activation_keys_db)}")
+    except Exception as e:
+        logger.error(f"Ошибка загрузки {ACTIVATION_KEYS_FILE}: {e}")
+        activation_keys_db = []
+
+
+def get_activation_keys_stats() -> Dict[str, int]:
+    total = len(activation_keys_db)
+    invalid = sum(1 for k in activation_keys_db if bool(k.get("used", False)))
+    return {
+        "total": total,
+        "valid": total - invalid,
+        "invalid": invalid,
+    }
+
+
+def serialize_activation_keys_for_admin() -> List[Dict[str, Any]]:
+    return [dict(k) for k in reversed(activation_keys_db)]
+
+
+def generate_activation_keys_batch(conversions: int, count: int, created_by: int) -> List[Dict[str, Any]]:
+    conv_val = max(1, min(100000, int(conversions)))
+    cnt_val = max(1, min(500, int(count)))
+    existing_codes = {str(k.get("code") or "") for k in activation_keys_db}
+    now = time.time()
+    created: List[Dict[str, Any]] = []
+    for _ in range(cnt_val):
+        code = _generate_single_key_code(existing_codes)
+        existing_codes.add(code)
+        entry: Dict[str, Any] = {
+            "code": code,
+            "conversions": conv_val,
+            "created_at": now,
+            "created_by": int(created_by),
+            "used": False,
+            "used_by_id": None,
+            "used_by_username": None,
+            "used_at": None,
+        }
+        activation_keys_db.append(entry)
+        created.append(dict(entry))
+    save_activation_keys_db()
+    return created
+
+
+def redeem_activation_key(
+    raw_code: str,
+    user_id: int,
+    username: Optional[str] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    code = normalize_activation_key_code(raw_code)
+    if not re.fullmatch(r"[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}", code):
+        return False, "Неверный формат ключа. Пример: UFDOF-SADTD-DFUSG", None
+    found: Optional[Dict[str, Any]] = None
+    for item in activation_keys_db:
+        if str(item.get("code") or "") == code:
+            found = item
+            break
+    if not found:
+        return False, "Ключ не найден. Проверьте правильность ввода.", None
+    if bool(found.get("used", False)):
+        return False, "Ключ невалиден — он уже был использован ранее.", None
+
+    clean_uname = str(username or "").strip().lstrip("@").lower() or None
+    now = time.time()
+    # Атомарно помечаем ключ использованным (Невалиден) до сохранения лицензии
+    found["used"] = True
+    found["used_by_id"] = int(user_id)
+    found["used_by_username"] = clean_uname
+    found["used_at"] = now
+    save_activation_keys_db()
+
+    convs = max(1, int(found.get("conversions") or 1))
+    rec = ensure_license_record_for_target(int(user_id), clean_uname)
+    rec["quota_remaining"] = max(0, int(rec.get("quota_remaining") or 0)) + convs
+    rec["ever_had_quota"] = True
+    rec["quota_burned"] = False
+    rec["notified_quota_exhausted"] = False
+    rec["notified_quota_expired"] = False
+    save_licenses_db()
+    return True, f"Ключ активирован! Начислено +{convs} конв.", dict(found)
+
+
+def clear_invalid_activation_keys() -> int:
+    global activation_keys_db
+    before = len(activation_keys_db)
+    activation_keys_db = [k for k in activation_keys_db if not bool(k.get("used", False))]
+    removed = before - len(activation_keys_db)
+    if removed > 0:
+        save_activation_keys_db()
+    return removed
+
+
+def clear_all_activation_keys() -> int:
+    global activation_keys_db
+    removed = len(activation_keys_db)
+    activation_keys_db = []
+    save_activation_keys_db()
+    return removed
+
+
+def delete_single_activation_key(raw_code: str) -> bool:
+    global activation_keys_db
+    code = normalize_activation_key_code(raw_code)
+    before = len(activation_keys_db)
+    activation_keys_db = [k for k in activation_keys_db if str(k.get("code") or "") != code]
+    if len(activation_keys_db) != before:
+        save_activation_keys_db()
+        return True
+    return False
 
 
 def get_broadcast_recipient_ids() -> List[int]:
@@ -1861,12 +2193,8 @@ def get_passkey_quota_for_record(rec: Optional[Dict[str, Any]]) -> int:
         return 0
 
 
-def has_passkey_access_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
-    return has_passkey_unlimited_record(rec, now) or get_passkey_quota_for_record(rec) > 0
-
-
 def has_passkey_license_record(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
-    return has_passkey_access_record(rec, now)
+    return has_passkey_unlimited_record(rec, now) or get_passkey_quota_for_record(rec) > 0
 
 
 def get_passkey_slots_for_record(rec: Optional[Dict[str, Any]]) -> int:
@@ -2124,7 +2452,7 @@ def is_record_active(rec: Dict[str, Any], now: Optional[float] = None) -> bool:
         or has_active_quota(rec, now)
         or has_clear_access_record(rec, now)
         or has_autosetup_access_record(rec, now)
-        or has_passkey_access_record(rec, now)
+        or has_passkey_license_record(rec, now)
     )
 
 
@@ -2142,7 +2470,7 @@ def build_export_payload() -> Dict[str, Any]:
         quota_active = has_active_quota(rec, now)
         clear_active = has_clear_access_record(rec, now)
         auto_active = has_autosetup_access_record(rec, now)
-        pk_active = has_passkey_access_record(rec, now)
+        pk_active = has_passkey_license_record(rec, now)
         is_active = sub_active or quota_active or clear_active or auto_active or pk_active
 
         remaining = max(0, int(exp - now)) if exp is not None else 0
@@ -2286,6 +2614,7 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
         passkey_expires_ts = float(passkey_expires_raw) if passkey_expires_raw is not None else None
         passkey_quota = max(0, int(item.get("passkey_quota") or 0))
 
+        converted_count_val = max(0, int(item.get("converted_count") or 0))
         if (
             expires_at is None
             and not ever_had_quota
@@ -2295,6 +2624,7 @@ def parse_and_validate_db_data(raw_data: Any) -> List[Dict[str, Any]]:
             and autosetup_quota <= 0
             and not passkey_access
             and passkey_quota <= 0
+            and converted_count_val <= 0
         ):
             raise ValueError(f"В записи #{idx + 1} отсутствуют expires_at и параметры лимита.")
 
@@ -2411,33 +2741,26 @@ def bind_user_identity(
                 record["quota_burned"] = False
 
             if existing_by_id.get("clear_access"):
-                had_clear = bool(record.get("clear_access", False))
                 record["clear_access"] = True
                 if existing_by_id.get("clear_granted_at"):
                     record["clear_granted_at"] = record.get("clear_granted_at") or existing_by_id.get("clear_granted_at")
                 other_c_exp = existing_by_id.get("clear_expires_at")
                 cur_c_exp = record.get("clear_expires_at")
-                if not had_clear or other_c_exp is None or (cur_c_exp is not None and other_c_exp > cur_c_exp):
+                if other_c_exp is None or (cur_c_exp is not None and other_c_exp > cur_c_exp):
                     record["clear_expires_at"] = other_c_exp
-            other_c_quota = get_clear_quota_for_record(existing_by_id)
-            if other_c_quota > 0:
-                record["clear_quota"] = get_clear_quota_for_record(record) + other_c_quota
+            record["clear_quota"] = get_clear_quota_for_record(record) + get_clear_quota_for_record(existing_by_id)
 
             if existing_by_id.get("autosetup_access"):
-                had_auto = bool(record.get("autosetup_access", False))
                 record["autosetup_access"] = True
                 if existing_by_id.get("autosetup_granted_at"):
                     record["autosetup_granted_at"] = record.get("autosetup_granted_at") or existing_by_id.get("autosetup_granted_at")
                 other_a_exp = existing_by_id.get("autosetup_expires_at")
                 cur_a_exp = record.get("autosetup_expires_at")
-                if not had_auto or other_a_exp is None or (cur_a_exp is not None and other_a_exp > cur_a_exp):
+                if other_a_exp is None or (cur_a_exp is not None and other_a_exp > cur_a_exp):
                     record["autosetup_expires_at"] = other_a_exp
-            other_a_quota = get_autosetup_quota_for_record(existing_by_id)
-            if other_a_quota > 0:
-                record["autosetup_quota"] = get_autosetup_quota_for_record(record) + other_a_quota
+            record["autosetup_quota"] = get_autosetup_quota_for_record(record) + get_autosetup_quota_for_record(existing_by_id)
 
             if existing_by_id.get("passkey_access"):
-                had_pk = bool(record.get("passkey_access", False))
                 record["passkey_access"] = True
                 record["passkey_slots"] = max(
                     get_passkey_slots_for_record(record),
@@ -2447,11 +2770,9 @@ def bind_user_identity(
                     record["passkey_granted_at"] = record.get("passkey_granted_at") or existing_by_id.get("passkey_granted_at")
                 other_p_exp = existing_by_id.get("passkey_expires_at")
                 cur_p_exp = record.get("passkey_expires_at")
-                if not had_pk or other_p_exp is None or (cur_p_exp is not None and other_p_exp > cur_p_exp):
+                if other_p_exp is None or (cur_p_exp is not None and other_p_exp > cur_p_exp):
                     record["passkey_expires_at"] = other_p_exp
-            other_p_quota = get_passkey_quota_for_record(existing_by_id)
-            if other_p_quota > 0:
-                record["passkey_quota"] = get_passkey_quota_for_record(record) + other_p_quota
+            record["passkey_quota"] = get_passkey_quota_for_record(record) + get_passkey_quota_for_record(existing_by_id)
 
             licenses_db.remove(existing_by_id)
         record["user_id"] = user_id
@@ -2666,6 +2987,7 @@ def record_user_conversion(
     """
     if count <= 0:
         return True, None
+    record_all_time_conversion(int(user_id), username=username, count=int(count))
     record_daily_conversion(int(user_id), username=username, count=int(count))
     if user_id == OWNER_ID:
         return True, None
@@ -2757,6 +3079,15 @@ def create_database_zip() -> Tuple[str, int, int, int]:
         zf.writestr("stars_settings.json", json.dumps(stars_settings_db, ensure_ascii=False, indent=2))
         if stars_payments_db:
             zf.writestr("stars_payments.json", json.dumps(stars_payments_db, ensure_ascii=False, indent=2))
+        if activation_keys_db:
+            zf.writestr("activation_keys.json", json.dumps(activation_keys_db, ensure_ascii=False, indent=2))
+        if leaderboard_prefs_db.get("all_time") or leaderboard_hidden_users:
+            sync_all_time_leaderboard_from_licenses(save_if_changed=False)
+            lb_export = {
+                "hidden_users": sorted(int(uid) for uid in leaderboard_hidden_users if int(uid) > 0),
+                "all_time": leaderboard_prefs_db.get("all_time") or {},
+            }
+            zf.writestr("leaderboard_prefs.json", json.dumps(lb_export, ensure_ascii=False, indent=2))
         if os.path.isdir(PASSKEYS_DIR):
             for uid_dir in os.listdir(PASSKEYS_DIR):
                 if not uid_dir.isdigit():
@@ -2780,7 +3111,7 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
     announcements.json, known_users.json, error_reports.json, user_autosettings.json, settings.json,
     stars_settings.json, stars_payments.json) из загруженного .zip архива и заменяет локальную базу данных.
     """
-    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db, user_autosettings_db, stars_settings_db, stars_payments_db
+    global licenses_db, tickets_db, user_proxies_db, public_proxies_db, ui_settings_db, announcements_db, known_users_db, error_reports_db, user_autosettings_db, stars_settings_db, stars_payments_db, activation_keys_db, leaderboard_prefs_db, leaderboard_hidden_users
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         json_member: Optional[str] = None
@@ -2794,6 +3125,8 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         settings_member: Optional[str] = None
         stars_settings_member: Optional[str] = None
         stars_payments_member: Optional[str] = None
+        activation_keys_member: Optional[str] = None
+        leaderboard_prefs_member: Optional[str] = None
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -2823,6 +3156,10 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 stars_settings_member = info.filename
             elif base_name == "stars_payments.json" and stars_payments_member is None:
                 stars_payments_member = info.filename
+            elif base_name == "activation_keys.json" and activation_keys_member is None:
+                activation_keys_member = info.filename
+            elif base_name == "leaderboard_prefs.json" and leaderboard_prefs_member is None:
+                leaderboard_prefs_member = info.filename
 
         if not json_member:
             raise ValueError("Внутри .zip архива не найден файл licenses.json.")
@@ -2861,6 +3198,12 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
         stars_payments_raw: Optional[bytes] = None
         if stars_payments_member and zf.getinfo(stars_payments_member).file_size <= 10 * 1024 * 1024:
             stars_payments_raw = zf.read(stars_payments_member)
+        activation_keys_raw: Optional[bytes] = None
+        if activation_keys_member and zf.getinfo(activation_keys_member).file_size <= 10 * 1024 * 1024:
+            activation_keys_raw = zf.read(activation_keys_member)
+        leaderboard_prefs_raw: Optional[bytes] = None
+        if leaderboard_prefs_member and zf.getinfo(leaderboard_prefs_member).file_size <= 10 * 1024 * 1024:
+            leaderboard_prefs_raw = zf.read(leaderboard_prefs_member)
 
         passkey_entries_raw: List[Tuple[int, str, bytes]] = []
         for info in zf.infolist():
@@ -3011,6 +3354,27 @@ def restore_database_from_zip(zip_path: str) -> Tuple[int, int, int]:
                 load_stars_payments_db()
         except Exception as e:
             logger.warning(f"Не удалось восстановить stars_payments.json из архива: {e}")
+
+    if activation_keys_raw is not None:
+        try:
+            parsed_keys = json.loads(activation_keys_raw.decode("utf-8"))
+            activation_keys_db = normalize_activation_keys_list(parsed_keys)
+            save_activation_keys_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить activation_keys.json из архива: {e}")
+
+    if leaderboard_prefs_raw is not None:
+        try:
+            parsed_lb = json.loads(leaderboard_prefs_raw.decode("utf-8"))
+            if isinstance(parsed_lb, dict):
+                with open(LEADERBOARD_PREFS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(parsed_lb, f, ensure_ascii=False, indent=2)
+                load_leaderboard_prefs_db()
+        except Exception as e:
+            logger.warning(f"Не удалось восстановить leaderboard_prefs.json из архива: {e}")
+
+    # При импорте старой БД без leaderboard_prefs.json автоматически наполняем Топ-5 за всё время из converted_count
+    sync_all_time_leaderboard_from_licenses(save_if_changed=True)
 
     if passkey_entries_raw:
         for pk_uid, pk_id, pk_bytes in passkey_entries_raw:
@@ -15202,11 +15566,131 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             leaderboard_hidden_users.add(uid)
         else:
             leaderboard_hidden_users.discard(uid)
+        save_leaderboard_prefs_db()
         return web.json_response(
             {
                 "ok": True,
                 "hidden": hidden_flag,
                 "leaderboard": serialize_daily_leaderboard(uid),
+            }
+        )
+
+    async def handle_keys_redeem(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False)
+        uid = int(user["id"])
+        uname = user.get("username")
+        body = await read_json_body(request)
+        raw_code = str(body.get("key") or body.get("code") or "").strip()
+        ok, msg, entry = redeem_activation_key(raw_code, uid, uname)
+        if not ok:
+            return web.json_response({"error": msg}, status=400)
+        try:
+            if uid != OWNER_ID and entry:
+                user_label = f"@{html.escape(str(uname).lstrip('@'))} (ID <code>{uid}</code>)" if uname else f"ID <code>{uid}</code>"
+                await bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=(
+                        "🔑 <b>Активирован ключ</b>\n"
+                        f"Пользователь: {user_label}\n"
+                        f"Ключ: <code>{html.escape(str(entry.get('code') or ''))}</code>\n"
+                        f"Начислено: <b>+{int(entry.get('conversions') or 1)} конв.</b>"
+                    ),
+                )
+        except Exception as e:
+            logger.debug(f"Не удалось уведомить владельца об активации ключа: {e}")
+        return web.json_response(
+            {
+                "ok": True,
+                "message": msg,
+                "key_code": str((entry or {}).get("code") or ""),
+                "conversions_granted": int((entry or {}).get("conversions") or 1),
+                "access": serialize_access_summary(uid, uname),
+                "leaderboard": serialize_daily_leaderboard(uid),
+            }
+        )
+
+    async def handle_admin_keys_list(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        return web.json_response(
+            {
+                "ok": True,
+                "keys": serialize_activation_keys_for_admin(),
+                "stats": get_activation_keys_stats(),
+            }
+        )
+
+    async def handle_admin_keys_generate(request: web.Request) -> web.Response:
+        user = await require_webapp_user(request, require_active=False, require_owner=True)
+        uid = int(user["id"])
+        body = await read_json_body(request)
+        try:
+            conversions = int(body.get("conversions"))
+            count = int(body.get("count"))
+        except (TypeError, ValueError):
+            return web.json_response(
+                {"error": "Количество конвертаций и число ключей должны быть целыми числами."},
+                status=400,
+            )
+        if conversions < 1 or conversions > 100000:
+            return web.json_response(
+                {"error": "Конвертации на ключ должны быть от 1 до 100000."},
+                status=400,
+            )
+        if count < 1 or count > 500:
+            return web.json_response(
+                {"error": "За один раз можно создать от 1 до 500 ключей."},
+                status=400,
+            )
+        created = generate_activation_keys_batch(conversions, count, uid)
+        return web.json_response(
+            {
+                "ok": True,
+                "created": created,
+                "keys": serialize_activation_keys_for_admin(),
+                "stats": get_activation_keys_stats(),
+                "message": f"Создано ключей: {len(created)} (по {conversions} конв.).",
+            }
+        )
+
+    async def handle_admin_keys_clear_invalid(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        removed = clear_invalid_activation_keys()
+        return web.json_response(
+            {
+                "ok": True,
+                "removed": removed,
+                "keys": serialize_activation_keys_for_admin(),
+                "stats": get_activation_keys_stats(),
+                "message": f"Удалено невалидных ключей: {removed}.",
+            }
+        )
+
+    async def handle_admin_keys_clear_all(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        removed = clear_all_activation_keys()
+        return web.json_response(
+            {
+                "ok": True,
+                "removed": removed,
+                "keys": serialize_activation_keys_for_admin(),
+                "stats": get_activation_keys_stats(),
+                "message": f"Очищены все ключи ({removed} шт.).",
+            }
+        )
+
+    async def handle_admin_keys_delete(request: web.Request) -> web.Response:
+        await require_webapp_user(request, require_active=False, require_owner=True)
+        body = await read_json_body(request)
+        code = str(body.get("code") or "").strip()
+        if not code:
+            return web.json_response({"error": "Не указан код ключа."}, status=400)
+        removed = delete_single_activation_key(code)
+        return web.json_response(
+            {
+                "ok": True,
+                "removed": removed,
+                "keys": serialize_activation_keys_for_admin(),
+                "stats": get_activation_keys_stats(),
             }
         )
 
@@ -16845,6 +17329,8 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "stars_settings": serialize_stars_offer(),
                 "stars_stats": get_stars_stats(),
                 "stars_payments": list(reversed(stars_payments_db[-50:])),
+                "activation_keys": serialize_activation_keys_for_admin(),
+                "activation_keys_stats": get_activation_keys_stats(),
             }
         )
 
@@ -18042,6 +18528,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/ping", handle_webapp_ping)
     app.router.add_get("/api/webapp/stats/leaderboard", handle_stats_leaderboard)
     app.router.add_post("/api/webapp/stats/visibility", handle_stats_visibility)
+    app.router.add_post("/api/webapp/keys/redeem", handle_keys_redeem)
     app.router.add_post("/api/webapp/auth/send-code", handle_auth_send_code)
     app.router.add_post("/api/webapp/auth/resend-code", handle_auth_resend_code)
     app.router.add_post("/api/webapp/auth/switch-api", handle_auth_switch_api)
@@ -18076,6 +18563,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/passkeys/export", handle_passkeys_export)
     app.router.add_post("/api/webapp/passkeys/delete", handle_passkeys_delete)
     app.router.add_get("/api/webapp/admin/overview", handle_admin_overview)
+    app.router.add_get("/api/webapp/admin/keys", handle_admin_keys_list)
+    app.router.add_post("/api/webapp/admin/keys/generate", handle_admin_keys_generate)
+    app.router.add_post("/api/webapp/admin/keys/clear-invalid", handle_admin_keys_clear_invalid)
+    app.router.add_post("/api/webapp/admin/keys/clear-all", handle_admin_keys_clear_all)
+    app.router.add_post("/api/webapp/admin/keys/delete", handle_admin_keys_delete)
     app.router.add_post("/api/webapp/admin/license/add", handle_admin_license_add)
     app.router.add_post("/api/webapp/admin/license/amount", handle_admin_license_amount)
     app.router.add_post("/api/webapp/admin/license/clear", handle_admin_license_clear)
@@ -18193,6 +18685,8 @@ async def main():
     load_ui_settings_db()
     load_stars_settings_db()
     load_stars_payments_db()
+    load_activation_keys_db()
+    load_leaderboard_prefs_db()
 
     asyncio.create_task(enrich_proxies_country_metadata(timeout_sec=4.0))
 
