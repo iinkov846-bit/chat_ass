@@ -1627,7 +1627,14 @@ def redeem_activation_key(
 
     convs = max(1, int(found.get("conversions") or 1))
     rec = ensure_license_record_for_target(int(user_id), clean_uname)
-    rec["quota_remaining"] = max(0, int(rec.get("quota_remaining") or 0)) + convs
+    # Если прежняя квота уже истекла по сроку, сбрасываем просроченную дату,
+    # чтобы фоновый наблюдатель не сжёг только что активированный ключ.
+    if has_active_quota(rec, now):
+        rec["quota_remaining"] = max(0, int(rec.get("quota_remaining") or 0)) + convs
+    else:
+        rec["quota_remaining"] = convs
+        rec["quota_expires_at"] = None
+        rec["quota_duration_label"] = ""
     rec["ever_had_quota"] = True
     rec["quota_burned"] = False
     rec["notified_quota_exhausted"] = False
@@ -6609,11 +6616,11 @@ async def export_verified_tdata_from_client(
         try:
             tdesk_new: TDesktop = await asyncio.wait_for(
                 client.ToTDesktop(flag=CreateNewSession, api=desktop_api, password=two_fa),
-                timeout=max(timeout, 25.0),
+                timeout=min(max(timeout, 8.0), 12.0),
             )
-            tdesk_new.SaveTData(tdata_dir)
+            await asyncio.to_thread(tdesk_new.SaveTData, tdata_dir)
             files_new = _collect_tdata_files(tdata_dir)
-            check_new = TDesktop(tdata_dir)
+            check_new = await asyncio.to_thread(TDesktop, tdata_dir)
             if files_new and check_new.isLoaded() and getattr(check_new, "accounts", None):
                 new_acc = getattr(check_new, "mainAccount", None) or check_new.accounts[0]
                 new_dc = int(getattr(new_acc, "MainDcId", 0) or 0)
@@ -6647,9 +6654,9 @@ async def export_verified_tdata_from_client(
                 client.ToTDesktop(flag=UseCurrentSession),
                 timeout=timeout,
             )
-        tdesk.SaveTData(tdata_dir)
+        await asyncio.to_thread(tdesk.SaveTData, tdata_dir)
 
-    check = verify_saved_tdata_dir(tdata_dir, dc_id, user_id, auth_key_bytes)
+    check = await asyncio.to_thread(verify_saved_tdata_dir, tdata_dir, dc_id, user_id, auth_key_bytes)
     if not check["ok"] and not created_new_ok:
         logger.warning(
             f"TData verification failed after client.ToTDesktop ({check['reason']}); "
@@ -10011,7 +10018,26 @@ async def process_format_choice(callback: CallbackQuery, state: FSMContext):
 # --- КОНВЕРТЕР ФАЙЛОВ (.session + .json <-> TData) ---
 
 
-def safe_extract_zip(zip_path: str, dest_dir: str, max_total_size: int = 300 * 1024 * 1024) -> None:
+_TDATA_SKIP_CACHE_DIRS = {
+    "user_data",
+    "user_data#2",
+    "user_data#3",
+    "emoji",
+    "dumps",
+    "temp",
+    "webview",
+    "tdummy",
+    "cache",
+    "media_cache",
+}
+
+
+def safe_extract_zip(
+    zip_path: str,
+    dest_dir: str,
+    max_total_size: int = 300 * 1024 * 1024,
+    skip_tdata_cache: bool = False,
+) -> None:
     """Безопасно распаковывает .zip архив, защищая от Zip Slip и zip-бомб."""
     os.makedirs(dest_dir, exist_ok=True)
     dest_abs = os.path.abspath(dest_dir)
@@ -10025,6 +10051,9 @@ def safe_extract_zip(zip_path: str, dest_dir: str, max_total_size: int = 300 * 1
 
             parts = [p for p in normalized_name.split("/") if p]
             if not parts or ".." in parts:
+                continue
+
+            if skip_tdata_cache and any(p.lower() in _TDATA_SKIP_CACHE_DIRS for p in parts):
                 continue
 
             target_path = os.path.abspath(os.path.join(dest_abs, *parts))
@@ -10105,6 +10134,8 @@ async def convert_session_pair_to_tdata(
 ) -> Tuple[str, str]:
     """
     Конвертирует .session (+ опциональный .json) в архив tdata.zip.
+    Не блокирует event loop; при таймауте/недоступности Telegram и наличии валидного
+    auth_key + dc_id + user_id собирает TData локально без зависания.
     Возвращает (zip_path, base_label).
     """
     json_data: Optional[Dict[str, Any]] = None
@@ -10118,24 +10149,69 @@ async def convert_session_pair_to_tdata(
     session_base = os.path.splitext(session_path)[0]
     base_name = os.path.basename(session_base)
 
+    # Читаем локальные dc_id и auth_key для резервной оффлайн-сборки, если Telegram/прокси зависнет
+    local_dc_id = 0
+    local_auth_key = b""
+    local_uid: Optional[int] = None
+    if json_data:
+        if json_data.get("phone"):
+            base_name = str(json_data["phone"]).lstrip("+") or base_name
+        if json_data.get("user_id"):
+            try:
+                parsed_uid = int(json_data["user_id"])
+                if parsed_uid > 0:
+                    local_uid = parsed_uid
+            except (TypeError, ValueError):
+                pass
+    try:
+        tmp_sess = SQLiteSession(session_base)
+        try:
+            local_dc_id = int(getattr(tmp_sess, "dc_id", 0) or 0)
+            ak_obj = getattr(tmp_sess, "auth_key", None)
+            local_auth_key = bytes(getattr(ak_obj, "key", b"") or b"") if ak_obj is not None else b""
+        finally:
+            if hasattr(tmp_sess, "close"):
+                tmp_sess.close()
+    except Exception as ls_err:
+        logger.debug(f"Не удалось прочитать локальный SQLiteSession ({session_base}): {ls_err}")
+
+    out_dir = os.path.join(work_dir, f"out_{base_name}_{int(time.time())}")
+    os.makedirs(out_dir, exist_ok=True)
+    tdata_dir = os.path.join(out_dir, "tdata")
+
+    def _try_offline_build(reason: str) -> bool:
+        if local_dc_id not in (1, 2, 3, 4, 5) or len(local_auth_key) != 256 or not local_uid:
+            return False
+        logger.warning(
+            f"Онлайн-конвертация .session->tdata не удалась ({reason}); "
+            f"перехожу на оффлайн-сборку TData (dc={local_dc_id}, uid={local_uid})."
+        )
+        ok_fb = _build_tdata_manual_fallback(tdata_dir, local_dc_id, local_uid, local_auth_key, api_params)
+        if not ok_fb:
+            return False
+        check_fb = verify_saved_tdata_dir(tdata_dir, local_dc_id, local_uid, local_auth_key)
+        return bool(check_fb.get("ok"))
+
     client = build_telethon_client(
         session_base,
         api_params,
         proxy_cfg=get_telethon_proxy(user_id),
-        timeout=10.0,
+        timeout=8.0,
     )
+    online_ok = False
+    online_err: Optional[Exception] = None
     try:
         async def _convert_online() -> Tuple[str, str]:
-            nonlocal base_name
+            nonlocal base_name, out_dir, tdata_dir
             await client.connect()
             if not await client.is_user_authorized():
                 raise ValueError("Сессия не авторизована или аннулирована Telegram.")
 
             me = None
             try:
-                me = await client.get_me()
+                me = await asyncio.wait_for(client.get_me(), timeout=8.0)
                 if me and getattr(me, "phone", None):
-                    base_name = str(me.phone).lstrip("+")
+                    base_name = str(me.phone).lstrip("+") or base_name
             except Exception:
                 pass
 
@@ -10155,23 +10231,42 @@ async def convert_session_pair_to_tdata(
                 me=me,
                 two_fa=two_fa_val,
                 allow_create_new_for_non_desktop=True,
-                timeout=25.0,
+                timeout=14.0,
             )
             return out_dir, base_name
 
         try:
-            out_dir, base_name = await asyncio.wait_for(_convert_online(), timeout=35.0)
-        except asyncio.TimeoutError:
-            raise ValueError(
-                "Превышено время ожидания ответа от серверов Telegram (35 сек). "
-                "Проверьте актуальность сессии или настройки прокси."
-            )
+            out_dir, base_name = await asyncio.wait_for(_convert_online(), timeout=26.0)
+            online_ok = True
+        except asyncio.TimeoutError as te:
+            online_err = te
+        except Exception as oe:
+            # Явно отозванную сессию не маскируем оффлайн-сборкой
+            err_low = str(oe).lower()
+            if "не авторизована" in err_low or "аннулирована" in err_low or "authkey" in err_low:
+                raise
+            online_err = oe
     finally:
         await safe_disconnect_client(client, save_session=False)
 
+    if not online_ok:
+        built_offline = await asyncio.to_thread(
+            _try_offline_build,
+            "таймаут 26 сек" if isinstance(online_err, asyncio.TimeoutError) else str(online_err),
+        )
+        if not built_offline:
+            if isinstance(online_err, asyncio.TimeoutError):
+                raise ValueError(
+                    "Превышено время ожидания ответа от серверов Telegram (26 сек). "
+                    "Проверьте актуальность сессии, прокси или прикрепите .json с user_id для оффлайн-сборки."
+                )
+            if online_err is not None:
+                raise online_err
+            raise ValueError("Не удалось сконвертировать сессию в TData.")
+
     zip_path = os.path.join(work_dir, f"{base_name}_tdata.zip")
     tdata_dir_final = os.path.join(out_dir, "tdata")
-    zip_path, _entries = build_tdata_zip(tdata_dir_final, zip_path)
+    zip_path, _entries = await asyncio.to_thread(build_tdata_zip, tdata_dir_final, zip_path)
     return zip_path, base_name
 
 
@@ -16592,7 +16687,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             if zip_file and not session_file:
                 ext_dir = os.path.join(work_dir, "unz")
-                safe_extract_zip(zip_file, ext_dir)
+                await asyncio.wait_for(
+                    asyncio.to_thread(safe_extract_zip, zip_file, ext_dir),
+                    timeout=20.0,
+                )
                 all_sessions: List[str] = []
                 all_jsons: List[str] = []
                 for root_d, _dirs, files in os.walk(ext_dir):
@@ -16628,7 +16726,10 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
 
             out_results: List[Dict[str, Any]] = []
             if direction == "session_to_string":
-                res = await convert_session_pair_to_strings(session_file, json_file, user_id=uid)
+                res = await asyncio.wait_for(
+                    convert_session_pair_to_strings(session_file, json_file, user_id=uid),
+                    timeout=35.0,
+                )
                 txt_path = os.path.join(work_dir, f"{res['file_label']}_strings.txt")
                 with open(txt_path, "w", encoding="utf-8") as f:
                     f.write(
@@ -16661,8 +16762,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     }
                 )
             else:
-                zip_out, base_label = await convert_session_pair_to_tdata(
-                    session_file, json_file, work_dir, user_id=uid
+                zip_out, base_label = await asyncio.wait_for(
+                    convert_session_pair_to_tdata(
+                        session_file, json_file, work_dir, user_id=uid
+                    ),
+                    timeout=42.0,
                 )
                 art = register_webapp_artifact(
                     uid, zip_out, f"{base_label}_tdata.zip", "tdata", work_dir=work_dir
@@ -16678,7 +16782,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
                 }
             )
+        except asyncio.TimeoutError:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response(
+                {"error": "Превышено время конвертации. Проверьте файл/прокси и попробуйте ещё раз."},
+                status=504,
+            )
         except Exception as e:
+            logger.exception(f"Ошибка handle_convert_session (uid={uid}, dir={direction}): {e}")
             shutil.rmtree(work_dir, ignore_errors=True)
             return web.json_response({"error": f"Ошибка конвертации: {e}"}, status=400)
 
@@ -16708,8 +16819,11 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 return web.json_response({"error": "Архив не передан."}, status=400)
 
             ext_dir = os.path.join(work_dir, "extracted")
-            safe_extract_zip(zip_path, ext_dir)
-            tdata_dir = find_tdata_directory(ext_dir)
+            await asyncio.wait_for(
+                asyncio.to_thread(safe_extract_zip, zip_path, ext_dir, 300 * 1024 * 1024, True),
+                timeout=25.0,
+            )
+            tdata_dir = await asyncio.to_thread(find_tdata_directory, ext_dir)
             if not tdata_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
                 return web.json_response(
@@ -16717,7 +16831,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     status=400,
                 )
 
-            tdesk = TDesktop(tdata_dir)
+            tdesk = await asyncio.wait_for(asyncio.to_thread(TDesktop, tdata_dir), timeout=20.0)
             if not tdesk.isLoaded() or not getattr(tdesk, "accounts", None):
                 shutil.rmtree(work_dir, ignore_errors=True)
                 return web.json_response(
@@ -16740,7 +16854,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                 "created_at": time.time(),
             }
             return web.json_response({"job_id": job_id, "accounts": previews})
+        except asyncio.TimeoutError:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response(
+                {"error": "Архив TData слишком большой или долго распаковывается. Удалите папку user_data и попробуйте снова."},
+                status=504,
+            )
         except Exception as e:
+            logger.exception(f"Ошибка handle_convert_tdata_inspect (uid={uid}): {e}")
             shutil.rmtree(work_dir, ignore_errors=True)
             return web.json_response({"error": f"Ошибка разбора TData: {e}"}, status=400)
 
@@ -16796,48 +16917,57 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
         results: List[Dict[str, Any]] = []
 
         try:
-            for idx in valid_indices:
-                acc = accounts[idx]
-                if direction == "tdata_to_string":
-                    res = await convert_single_tdata_to_strings(acc, idx, out_dir, user_id=uid)
-                    art = register_webapp_artifact(
-                        uid, res["txt_path"], os.path.basename(res["txt_path"]), "strings", work_dir=work_dir
-                    )
-                    results.append(
-                        {
-                            "label": res["display_label"],
-                            "artifacts": [art],
-                            "strings": {
-                                "display_label": res["display_label"],
-                                "telethon": res["telethon"],
-                                "pyrogram": res["pyrogram"],
-                                "api_id": res["api_id"],
-                                "api_hash": res["api_hash"],
-                                "user_id": res["user_id"],
-                                "two_fa": None,
-                            },
-                        }
-                    )
-                else:
-                    s_path, j_path, label = await convert_single_tdata_account(
-                        acc, idx, out_dir, user_id=uid
-                    )
-                    if session_pack == "zip":
-                        pair_stem = os.path.splitext(os.path.basename(s_path))[0]
-                        zip_path = os.path.join(out_dir, f"{pair_stem}_session.zip")
-                        build_session_pair_zip([s_path, j_path], zip_path)
-                        art_zip = register_webapp_artifact(
-                            uid, zip_path, f"{pair_stem}_session.zip", "archive", work_dir=work_dir
+            async def _run_tdata_batch() -> List[Dict[str, Any]]:
+                batch_results: List[Dict[str, Any]] = []
+                for idx in valid_indices:
+                    acc = accounts[idx]
+                    if direction == "tdata_to_string":
+                        res = await asyncio.wait_for(
+                            convert_single_tdata_to_strings(acc, idx, out_dir, user_id=uid),
+                            timeout=22.0,
                         )
-                        results.append({"label": label, "artifacts": [art_zip]})
+                        art = register_webapp_artifact(
+                            uid, res["txt_path"], os.path.basename(res["txt_path"]), "strings", work_dir=work_dir
+                        )
+                        batch_results.append(
+                            {
+                                "label": res["display_label"],
+                                "artifacts": [art],
+                                "strings": {
+                                    "display_label": res["display_label"],
+                                    "telethon": res["telethon"],
+                                    "pyrogram": res["pyrogram"],
+                                    "api_id": res["api_id"],
+                                    "api_hash": res["api_hash"],
+                                    "user_id": res["user_id"],
+                                    "two_fa": None,
+                                },
+                            }
+                        )
                     else:
-                        a1 = register_webapp_artifact(
-                            uid, s_path, os.path.basename(s_path), "session", work_dir=work_dir
+                        s_path, j_path, label = await asyncio.wait_for(
+                            convert_single_tdata_account(acc, idx, out_dir, user_id=uid),
+                            timeout=22.0,
                         )
-                        a2 = register_webapp_artifact(
-                            uid, j_path, os.path.basename(j_path), "json", work_dir=work_dir
-                        )
-                        results.append({"label": label, "artifacts": [a1, a2]})
+                        if session_pack == "zip":
+                            pair_stem = os.path.splitext(os.path.basename(s_path))[0]
+                            zip_path = os.path.join(out_dir, f"{pair_stem}_session.zip")
+                            await asyncio.to_thread(build_session_pair_zip, [s_path, j_path], zip_path)
+                            art_zip = register_webapp_artifact(
+                                uid, zip_path, f"{pair_stem}_session.zip", "archive", work_dir=work_dir
+                            )
+                            batch_results.append({"label": label, "artifacts": [art_zip]})
+                        else:
+                            a1 = register_webapp_artifact(
+                                uid, s_path, os.path.basename(s_path), "session", work_dir=work_dir
+                            )
+                            a2 = register_webapp_artifact(
+                                uid, j_path, os.path.basename(j_path), "json", work_dir=work_dir
+                            )
+                            batch_results.append({"label": label, "artifacts": [a1, a2]})
+                return batch_results
+
+            results = await asyncio.wait_for(_run_tdata_batch(), timeout=48.0)
 
             _still, notice_text = record_user_conversion(uid, uname, count=len(results))
             return web.json_response(
@@ -16848,7 +16978,14 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
                     "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
                 }
             )
+        except asyncio.TimeoutError:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return web.json_response(
+                {"error": "Превышено время конвертации TData. Попробуйте выбрать меньше аккаунтов за раз."},
+                status=504,
+            )
         except Exception as e:
+            logger.exception(f"Ошибка handle_convert_tdata_run (uid={uid}, dir={direction}): {e}")
             shutil.rmtree(work_dir, ignore_errors=True)
             return web.json_response({"error": f"Ошибка конвертации TData: {e}"}, status=400)
 

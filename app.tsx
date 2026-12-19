@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import './app.css';
 import {
   Activity,
   AlertTriangle,
@@ -58,7 +59,6 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import './app.css';
 
 // ============================================================================
 // TYPES
@@ -715,11 +715,27 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     Object.assign(headers, options.headers as Record<string, string>);
   }
 
+  const timeoutMs = 60000;
+  const controller = options.signal ? null : new AbortController();
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+
   let res: Response;
   try {
-    res = await fetch(path, { ...options, headers });
-  } catch {
+    res = await fetch(path, {
+      ...options,
+      headers,
+      signal: options.signal ?? controller?.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(
+        'Превышено время ожидания ответа сервера (60 сек). Попробуйте ещё раз.',
+        504
+      );
+    }
     throw new ApiError('Не удалось установить соединение с сервером.', 0);
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
   }
 
   const text = await res.text();
@@ -733,9 +749,12 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
   }
 
   if (!res.ok) {
+    const fallbackErr =
+      res.status === 502 || res.status === 504
+        ? `Сервер не успел завершить обработку (код ${res.status}). Попробуйте ещё раз — для архива TData можно удалить папку user_data и кэш.`
+        : `Сервис временно недоступен (код ${res.status}).`;
     const errMsg =
-      (parsed && typeof parsed.error === 'string' && parsed.error) ||
-      `Сервис временно недоступен (код ${res.status}).`;
+      (parsed && typeof parsed.error === 'string' && parsed.error) || fallbackErr;
     throw new ApiError(errMsg, res.status);
   }
 
@@ -1464,7 +1483,7 @@ const SessionStudioTab: React.FC<{
   proxy: ProxySummary;
   onProxyUpdate: (proxy: ProxySummary) => void;
   onOpenProxyTab: () => void;
-  onAccessUpdate: (access: AccessSummary) => void;
+  onAccessUpdate: (access: AccessSummary, options?: { preserveView?: boolean }) => void;
   onCleaningStateChange: (job: ClearJobState | null) => void;
   starsOffer: StarsOffer;
   buyingAddonKey?: string | null;
@@ -1833,7 +1852,7 @@ const SessionStudioTab: React.FC<{
     (res: AuthDonePayload) => {
       setDoneResult(res);
       setSentFooterChat(false);
-      onAccessUpdate(res.access);
+      onAccessUpdate(res.access, { preserveView: true });
       setClearJob(null);
       onCleaningStateChange(null);
       setStage('done');
@@ -3927,7 +3946,7 @@ const PREVIEW_INITIAL_PASSKEYS: PasskeyItem[] = [
 const PasskeysTab: React.FC<{
   access: AccessSummary;
   userId: number | null;
-  onAccessUpdate: (access: AccessSummary) => void;
+  onAccessUpdate: (access: AccessSummary, options?: { preserveView?: boolean }) => void;
   onOpenSupportTab: () => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
@@ -4559,7 +4578,7 @@ const DIRECTIONS: {
 ];
 
 const ConverterTab: React.FC<{
-  onAccessUpdate: (access: AccessSummary) => void;
+  onAccessUpdate: (access: AccessSummary, options?: { preserveView?: boolean }) => void;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
 }> = ({ onAccessUpdate, onNotice, onError }) => {
@@ -4630,7 +4649,7 @@ const ConverterTab: React.FC<{
       });
 
       setResults(res.results);
-      onAccessUpdate(res.access);
+      onAccessUpdate(res.access, { preserveView: true });
       hapticNotify('success');
       if (res.notice) onNotice(res.notice);
     } catch (err) {
@@ -4672,7 +4691,7 @@ const ConverterTab: React.FC<{
           }),
         });
         setResults(runRes.results);
-        onAccessUpdate(runRes.access);
+        onAccessUpdate(runRes.access, { preserveView: true });
         hapticNotify('success');
         if (runRes.notice) onNotice(runRes.notice);
       } else {
@@ -4707,7 +4726,7 @@ const ConverterTab: React.FC<{
         }),
       });
       setResults(res.results);
-      onAccessUpdate(res.access);
+      onAccessUpdate(res.access, { preserveView: true });
       hapticNotify('success');
       if (res.notice) onNotice(res.notice);
     } catch (err) {
@@ -10807,6 +10826,7 @@ export function App() {
   const [buyingAddonKey, setBuyingAddonKey] = useState<string | null>(null);
   const [redeemKeyInput, setRedeemKeyInput] = useState('');
   const [redeemKeyBusy, setRedeemKeyBusy] = useState(false);
+  const [keepUnlockedAfterRun, setKeepUnlockedAfterRun] = useState(false);
   const [leaderboardBusy, setLeaderboardBusy] = useState(false);
   const [previewLocked, setPreviewLocked] = useState(false);
   const [activeClearJob, setActiveClearJob] = useState<ClearJobState | null>(null);
@@ -10915,9 +10935,17 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileMenuOpen]);
 
-  const handleAccessUpdate = useCallback((nextAccess: AccessSummary) => {
-    setBootstrap((prev) => (prev ? { ...prev, access: nextAccess } : prev));
-  }, []);
+  const handleAccessUpdate = useCallback(
+    (nextAccess: AccessSummary, options?: { preserveView?: boolean }) => {
+      setBootstrap((prev) => (prev ? { ...prev, access: nextAccess } : prev));
+      if (nextAccess.status === 'active' || nextAccess.status === 'owner') {
+        setKeepUnlockedAfterRun(false);
+      } else if (options?.preserveView) {
+        setKeepUnlockedAfterRun(true);
+      }
+    },
+    []
+  );
 
   const handleProxyUpdate = useCallback((nextProxy: ProxySummary) => {
     setBootstrap((prev) => (prev ? { ...prev, proxy: nextProxy } : prev));
@@ -11734,7 +11762,7 @@ export function App() {
               </div>
             ) : null}
 
-            {!isAllowed && bootstrap ? (
+            {!isAllowed && !keepUnlockedAfterRun && bootstrap ? (
               <div className="space-y-4">
                 <div className="liquid-glass rounded-2xl p-5 space-y-4">
                   <div className="space-y-1.5">
@@ -11887,6 +11915,24 @@ export function App() {
               </div>
             ) : (
               <>
+                {!isAllowed && keepUnlockedAfterRun ? (
+                  <div className="mb-4 rounded-2xl border border-amber-400/35 bg-amber-500/10 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <p className="text-sm text-amber-100 leading-relaxed">
+                      Последняя конвертация из лимита выполнена. Скачайте готовые файлы ниже, затем активируйте новый ключ или продлите доступ.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hapticImpact('light');
+                        setKeepUnlockedAfterRun(false);
+                      }}
+                      className="shrink-0 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 px-4 py-2 text-xs font-semibold text-amber-100 transition-colors cursor-pointer"
+                    >
+                      Активировать ключ / Продлить
+                    </button>
+                  </div>
+                ) : null}
+
                 {activeTab === 'studio' ? (
                   <SessionStudioTab
                     access={access}
@@ -12224,22 +12270,22 @@ export function App() {
               const downloadItems = [
                 {
                   name: 'main.py',
-                  desc: 'Бэкенд: Топ-5 за всё время в БД, ключи активации и совместимость со старой БД',
-                  size: 843781,
+                  desc: 'Бэкенд: исправление 502 в конвертере, сброс просроченного срока ключа и Топ-5',
+                  size: 850569,
                   url: '/downloads/main.py',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.tsx',
-                  desc: 'Mini App: активация ключей, вкладка Ключи в админке и Топ-5',
-                  size: 538641,
+                  desc: 'Mini App: таймаут 60с, сохранение экрана скачивания после последнего ключа и Топ-5',
+                  size: 541372,
                   url: '/downloads/app.tsx',
                   icon: FileCode2,
                 },
                 {
                   name: 'app.txt',
                   desc: 'Копия app.tsx в формате .txt (если нужен текстовый формат)',
-                  size: 538641,
+                  size: 541372,
                   url: '/downloads/app.txt',
                   icon: FileCode2,
                 },
@@ -12340,6 +12386,8 @@ export function App() {
 }
 
 export default App;
+
+// Mounted by /src/main.tsx
 
 const rootEl = document.getElementById('root');
 if (rootEl && !rootEl.dataset.mounted) {
