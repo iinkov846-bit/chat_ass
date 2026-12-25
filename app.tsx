@@ -47,7 +47,10 @@ import {
   Send,
   Settings,
   Shield,
+  ShieldAlert,
+  ShieldBan,
   ShieldCheck,
+  ShieldQuestion,
   Smartphone,
   Sparkles,
   Square,
@@ -404,6 +407,28 @@ interface AuthDonePayload {
   clear_denied_message?: string | null;
   passkey_created?: PasskeyItem | null;
   passkey_error?: string | null;
+  account_card?: AccountCardInfo | null;
+}
+
+interface AccountCardInfo {
+  full_name: string;
+  first_name: string;
+  username: string | null;
+  user_id: number;
+  phone_label: string;
+  country_code?: string;
+  country_flag?: string;
+  avatar_url?: string | null;
+  dc_id?: number | null;
+  spamblock_status: 'clean' | 'temporary' | 'permanent' | 'unchecked';
+  spamblock_label: string;
+  spamblock_detail?: string;
+  created_date_label: string;
+  account_age_label: string;
+  has_2fa: boolean;
+  has_passkey: boolean;
+  has_login_email: boolean;
+  login_email_pattern?: string | null;
 }
 
 interface AuthStepResponse {
@@ -1154,6 +1179,281 @@ const DailyLeaderboardCard: React.FC<{
 // ============================================================================
 // ARTIFACT OUTPUTS
 // ============================================================================
+
+
+// ============================================================================
+// HANGING ACCOUNT ID BADGE + 3-WAY DELIVERY PANEL
+// ============================================================================
+
+const AccountIdBadge: React.FC<{
+  card: AccountCardInfo;
+  onNotice?: (message: string) => void;
+}> = ({ card, onNotice }) => {
+  const [copiedKey, setCopiedKey] = useState<'id' | 'username' | null>(null);
+  const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
+
+  const initials = (() => {
+    const parts = (card.full_name || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+    return (card.first_name || card.full_name || 'TG').slice(0, 2).toUpperCase();
+  })();
+
+  const handleCopy = async (value: string, key: 'id' | 'username', label: string) => {
+    const ok = await copyToClipboard(value);
+    if (ok) {
+      setCopiedKey(key);
+      onNotice?.(`${label} скопирован`);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    }
+  };
+
+  const spamMeta =
+    card.spamblock_status === 'clean'
+      ? { Icon: ShieldCheck, cls: 'bg-emerald-500/16 border border-emerald-400/35 text-emerald-200', iconCls: 'text-emerald-400' }
+      : card.spamblock_status === 'temporary'
+        ? { Icon: ShieldAlert, cls: 'bg-amber-500/16 border border-amber-400/35 text-amber-200', iconCls: 'text-amber-400' }
+        : card.spamblock_status === 'permanent'
+          ? { Icon: ShieldBan, cls: 'bg-rose-500/18 border border-rose-400/40 text-rose-200', iconCls: 'text-rose-400' }
+          : { Icon: ShieldQuestion, cls: 'bg-white/[0.06] border border-white/15 text-zinc-300', iconCls: 'text-zinc-400' };
+
+  const SpamIcon = spamMeta.Icon;
+  const showPhoto = Boolean(card.avatar_url) && failedAvatarUrl !== card.avatar_url;
+
+  const renderTile = (label: string, active: boolean, title: string) => (
+    <div className="flex flex-col items-center gap-1 shrink-0" title={title}>
+      <div className={`h-8 w-8 rounded-[10px] flex items-center justify-center ${active ? 'badge-status-ok' : 'badge-status-off'}`}>
+        {active ? <Check className="h-4 w-4 stroke-[2.6]" /> : <X className="h-4 w-4 stroke-[2.6]" />}
+      </div>
+      <span className="text-[10px] font-medium text-rose-100/65 leading-none whitespace-nowrap">{label}</span>
+    </div>
+  );
+
+  return (
+    <div className="w-full flex flex-col items-center select-none pt-0 pb-1">
+      <div className="badge-sway-assembly w-full max-w-[366px] flex flex-col items-center">
+        <div className="flex flex-col items-center -mb-2.5 z-10 pointer-events-none">
+          <div className="w-5 h-5 lanyard-strap rounded-t-sm" />
+          <div className="w-9 h-2.5 rounded-full lanyard-clasp" />
+        </div>
+        <section aria-label="Карточка аккаунта" className="id-badge-card w-full rounded-[20px] overflow-hidden">
+          <div className="id-badge-sheen absolute inset-0" aria-hidden="true" />
+          <div className="relative flex justify-center pt-2.5 pb-1">
+            <div className="w-12 h-2 rounded-full badge-slot" />
+          </div>
+          <div className="relative px-4 pt-2 pb-3.5 flex items-center gap-3.5">
+            <div className="relative h-[82px] w-[82px] rounded-[16px] overflow-hidden shrink-0 border border-rose-300/25 bg-gradient-to-br from-[#3a0d17] via-[#1c060c] to-[#0a0204] flex items-center justify-center">
+              {showPhoto ? (
+                <img
+                  src={card.avatar_url!}
+                  alt={card.full_name}
+                  onError={() => setFailedAvatarUrl(card.avatar_url ?? null)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <span className="font-display text-2xl font-bold text-rose-50/90">{initials}</span>
+              )}
+            </div>
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span aria-hidden="true">{card.country_flag || '🌐'}</span>
+                  <span className="font-mono font-semibold text-white/90 shrink-0">{card.country_code || 'TG'}</span>
+                  {card.dc_id ? (
+                    <>
+                      <span className="text-white/25">·</span>
+                      <span className="font-mono text-rose-100/55 shrink-0">DC{card.dc_id}</span>
+                    </>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(String(card.user_id), 'id', 'ID аккаунта')}
+                  className="inline-flex items-center gap-1 font-mono text-[11px] text-rose-100/70 hover:text-white tabular-nums shrink-0"
+                >
+                  <span>ID {card.user_id}</span>
+                  {copiedKey === 'id' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-2.5 w-2.5 text-rose-200/45" />}
+                </button>
+              </div>
+              <h2 className="font-display text-[17px] font-bold text-white leading-tight truncate pt-0.5">{card.full_name || 'Без имени'}</h2>
+              <div className="flex items-center gap-1.5 text-[11.5px] min-w-0">
+                <span className="text-rose-100/60 truncate shrink-0">{card.first_name}</span>
+                <span className="text-white/20 shrink-0">·</span>
+                {card.username ? (
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(`@${card.username}`, 'username', 'Username')}
+                    className="inline-flex items-center gap-1 font-mono text-rose-200/85 hover:text-white min-w-0 truncate"
+                  >
+                    <span className="truncate">@{card.username}</span>
+                    {copiedKey === 'username' ? <Check className="h-3 w-3 text-emerald-400 shrink-0" /> : null}
+                  </button>
+                ) : (
+                  <span className="text-rose-100/45 truncate">без username</span>
+                )}
+              </div>
+              <div className="pt-1.5">
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold whitespace-nowrap ${spamMeta.cls}`} title={card.spamblock_detail}>
+                  <SpamIcon className={`h-3 w-3 shrink-0 ${spamMeta.iconCls}`} />
+                  {card.spamblock_label}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div className="relative mx-4 border-t border-white/[0.09]" />
+          <div className="relative px-4 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="font-display text-[20px] font-bold text-white leading-none tabular-nums truncate">
+                {card.account_age_label || '—'}
+              </div>
+              <div className="mt-1 text-[10.5px] font-medium text-rose-100/55 truncate">
+                возраст аккаунта{card.created_date_label ? ` · ${card.created_date_label}` : ''}
+              </div>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              {renderTile('2FA', card.has_2fa, card.has_2fa ? '2FA установлен' : '2FA не установлен')}
+              {renderTile('Passkey', card.has_passkey, card.has_passkey ? 'Passkey создан' : 'Passkey не создан')}
+              {renderTile('Почта', card.has_login_email, card.has_login_email ? `Привязана: ${card.login_email_pattern || 'есть'}` : 'Почта не привязана')}
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+};
+
+const DoneDeliveryPanel: React.FC<{
+  artifacts: GeneratedArtifact[];
+  formatLabel: string;
+  onReset: () => void;
+  onNotice: (message: string) => void;
+  onError: (message: string) => void;
+}> = ({ artifacts, formatLabel, onReset, onNotice, onError }) => {
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [busyMode, setBusyMode] = useState<'download' | 'chat' | 'both' | null>(null);
+  const [doneMode, setDoneMode] = useState<'download' | 'chat' | 'both' | null>(null);
+  const current = artifacts[activeIdx] ?? artifacts[0];
+
+  const runDownload = async () => {
+    if (artifacts.length === 1 && current) {
+      await downloadAuthenticatedFile(`/api/webapp/download/${encodeURIComponent(current.token)}`, current.filename);
+    } else if (artifacts.length > 1) {
+      const base = (artifacts[0]?.filename || 'session').replace(/\.[^.]+$/, '');
+      await downloadArtifactsZip(artifacts.map((a) => a.token), `${base}_pack.zip`);
+    }
+  };
+
+  const runSendChat = async () => {
+    await apiFetch<{ ok: boolean }>('/api/webapp/send-to-chat', {
+      method: 'POST',
+      body: JSON.stringify({ tokens: artifacts.map((a) => a.token) }),
+    });
+  };
+
+  const handleAction = async (mode: 'download' | 'chat' | 'both') => {
+    if (artifacts.length === 0 || busyMode) return;
+    setBusyMode(mode);
+    try {
+      if (mode === 'download' || mode === 'both') await runDownload();
+      if (mode === 'chat' || mode === 'both') await runSendChat();
+      setDoneMode(mode);
+      hapticNotify('success');
+      onNotice(
+        mode === 'both'
+          ? 'Файл скачан и отправлен в чат с ботом.'
+          : mode === 'download'
+            ? 'Файл скачан в MiniApp.'
+            : 'Файл отправлен в чат с ботом.'
+      );
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось выполнить операцию.');
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  return (
+    <section className="liquid-glass p-3.5 sm:p-4 flex flex-col justify-between gap-2.5">
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-display text-sm font-bold text-white">Файл готов к получению</h3>
+          <span className="text-[11px] font-mono text-rose-200/70">{formatLabel.toUpperCase()}</span>
+        </div>
+        {artifacts.length > 1 ? (
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {artifacts.map((art, i) => (
+              <button
+                key={art.token}
+                type="button"
+                onClick={() => { setActiveIdx(i); setDoneMode(null); }}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 min-h-[30px] ${
+                  i === activeIdx ? 'liquid-tile-active text-white' : 'liquid-tile text-rose-100/70'
+                }`}
+              >
+                {art.filename}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {current ? (
+          <div className="flex items-center gap-2.5 py-2 px-2.5 rounded-xl bg-black/40 border border-white/[0.08]">
+            <div className="h-8 w-8 rounded-[9px] crimson-orb-btn-active flex items-center justify-center shrink-0">
+              {current.kind === 'strings' ? <KeyRound className="h-4 w-4 text-white" /> : <FileArchive className="h-4 w-4 text-white" />}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-mono font-semibold text-white truncate">{current.filename}</div>
+              <div className="text-[10.5px] text-rose-100/55">{artifacts.length > 1 ? `${artifacts.length} файла в пакете` : 'Готов к скачиванию'}</div>
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="space-y-1.5">
+        <button
+          type="button"
+          disabled={Boolean(busyMode)}
+          onClick={() => handleAction('both')}
+          className="w-full liquid-btn-primary rounded-xl px-3.5 py-2.5 text-xs sm:text-[13px] min-h-[42px] inline-flex items-center justify-center gap-2 whitespace-nowrap"
+        >
+          {busyMode === 'both' ? <Loader2 className="h-4 w-4 animate-spin" /> : doneMode === 'both' ? <Check className="h-4 w-4 text-emerald-200" /> : <Sparkles className="h-3.5 w-3.5" />}
+          {doneMode === 'both' ? 'Скачано и отправлено' : 'Скачать и отправить в чат'}
+        </button>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            disabled={Boolean(busyMode)}
+            onClick={() => handleAction('download')}
+            className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11.5px] font-semibold min-h-[38px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+          >
+            {busyMode === 'download' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : doneMode === 'download' ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Download className="h-3.5 w-3.5" />}
+            {doneMode === 'download' ? 'Скачано' : 'В MiniApp'}
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(busyMode)}
+            onClick={() => handleAction('chat')}
+            className="liquid-btn-ghost rounded-xl px-2.5 py-2 text-[11.5px] font-semibold min-h-[38px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+          >
+            {busyMode === 'chat' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : doneMode === 'chat' ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Send className="h-3.5 w-3.5" />}
+            {doneMode === 'chat' ? 'Отправлено' : 'В чат бота'}
+          </button>
+        </div>
+      </div>
+
+      <div className="pt-1.5 border-t border-white/[0.08] flex items-center justify-between gap-2">
+        <span className="text-[10.5px] text-rose-100/50">Готов к следующему файлу</span>
+        <button
+          type="button"
+          onClick={onReset}
+          className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-200 hover:text-white min-h-[28px] px-1.5 -mr-1.5"
+        >
+          <RotateCcw className="h-3 w-3" />
+          Создать ещё
+        </button>
+      </div>
+    </section>
+  );
+};
 
 const ArtifactOutputs: React.FC<{
   title: string;
@@ -3880,43 +4180,33 @@ const SessionStudioTab: React.FC<{
             </div>
           ) : null}
 
-          <ArtifactOutputs
-            title={`Сессия создана: ${doneResult.phone_label}`}
-            subtitle={`Формат: ${doneResult.format.toUpperCase()}`}
-            artifacts={doneResult.artifacts}
-            strings={doneResult.strings}
-            onNotice={onNotice}
-            onError={onError}
-          />
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {doneResult.artifacts.length > 0 ? (
-              <button
-                type="button"
-                disabled={sendingFooterChat}
-                onClick={handleSendDoneToChat}
-                className="liquid-btn-primary rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
-              >
-                {sendingFooterChat ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : sentFooterChat ? (
-                  <Check className="h-4 w-4 text-emerald-700" />
-                ) : (
-                  <Send className="h-4 w-4" />
-                )}
-                {sentFooterChat ? 'Отправлено в чат' : 'Отправить в чат'}
-              </button>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-center">
+            {doneResult.account_card ? (
+              <div className="lg:col-span-6 min-w-0">
+                <AccountIdBadge card={doneResult.account_card} onNotice={onNotice} />
+              </div>
             ) : null}
-
-            <button
-              type="button"
-              onClick={() => resetFlow(false)}
-              className="liquid-btn-ghost rounded-xl px-4 py-2.5 text-sm inline-flex items-center gap-2 min-h-[44px]"
-            >
-              <RotateCcw className="h-4 w-4" />
-              Создать ещё одну сессию
-            </button>
+            <div className={doneResult.account_card ? 'lg:col-span-6 min-w-0' : 'lg:col-span-12 min-w-0'}>
+              <DoneDeliveryPanel
+                artifacts={doneResult.artifacts}
+                formatLabel={doneResult.format}
+                onReset={() => resetFlow(false)}
+                onNotice={onNotice}
+                onError={onError}
+              />
+            </div>
           </div>
+
+          {doneResult.strings ? (
+            <ArtifactOutputs
+              title={`Строки сессии: ${doneResult.phone_label}`}
+              subtitle="Быстрое копирование"
+              artifacts={[]}
+              strings={doneResult.strings}
+              onNotice={onNotice}
+              onError={onError}
+            />
+          ) : null}
         </div>
       ) : null}
     </div>

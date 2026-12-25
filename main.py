@@ -14731,6 +14731,243 @@ async def export_artifacts_from_passkey(
         raise ValueError(_friendly_passkey_error(e)) from e
 
 
+
+
+# ============================================================================
+# AUTOMATIC ACCOUNT CARD CHECKS (SPAMBLOCK, AGE, PHOTO, 2FA, PASSKEY, EMAIL)
+# ============================================================================
+
+_TG_ID_AGE_ANCHORS = [
+    (100_000, (2013, 8)),
+    (2_000_000, (2013, 11)),
+    (15_000_000, (2014, 2)),
+    (50_000_000, (2014, 9)),
+    (100_000_000, (2015, 4)),
+    (200_000_000, (2016, 4)),
+    (350_000_000, (2017, 5)),
+    (500_000_000, (2018, 2)),
+    (750_000_000, (2018, 12)),
+    (1_000_000_000, (2019, 11)),
+    (1_300_000_000, (2020, 7)),
+    (1_600_000_000, (2021, 3)),
+    (1_900_000_000, (2021, 9)),
+    (5_000_000_000, (2022, 1)),
+    (5_500_000_000, (2022, 9)),
+    (6_100_000_000, (2023, 5)),
+    (6_800_000_000, (2024, 1)),
+    (7_400_000_000, (2024, 9)),
+    (8_000_000_000, (2025, 4)),
+    (8_600_000_000, (2026, 2)),
+]
+
+_RU_MONTHS = (
+    "январь", "февраль", "март", "апрель", "май", "июнь",
+    "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
+)
+
+
+def estimate_telegram_account_age(tg_user_id: int) -> Dict[str, str]:
+    """Оценивает приблизительную дату создания и возраст аккаунта по Telegram user_id."""
+    try:
+        uid = int(tg_user_id)
+    except Exception:
+        return {"created_date_label": "неизвестно", "account_age_label": "—"}
+    if uid <= 0:
+        return {"created_date_label": "неизвестно", "account_age_label": "—"}
+
+    def _to_months(ym: tuple) -> float:
+        return ym[0] * 12 + (ym[1] - 1)
+
+    if uid <= _TG_ID_AGE_ANCHORS[0][0]:
+        est_months = _to_months(_TG_ID_AGE_ANCHORS[0][1])
+    elif uid >= _TG_ID_AGE_ANCHORS[-1][0]:
+        est_months = _to_months(_TG_ID_AGE_ANCHORS[-1][1])
+    else:
+        est_months = _to_months(_TG_ID_AGE_ANCHORS[0][1])
+        for i in range(len(_TG_ID_AGE_ANCHORS) - 1):
+            id_lo, ym_lo = _TG_ID_AGE_ANCHORS[i]
+            id_hi, ym_hi = _TG_ID_AGE_ANCHORS[i + 1]
+            if id_lo <= uid <= id_hi:
+                ratio = (uid - id_lo) / max(1, (id_hi - id_lo))
+                est_months = _to_months(ym_lo) + ratio * (_to_months(ym_hi) - _to_months(ym_lo))
+                break
+
+    year = int(est_months // 12)
+    month_idx = max(0, min(11, int(est_months % 12)))
+    created_label = f"{_RU_MONTHS[month_idx]} {year}"
+
+    now_tm = time.localtime()
+    total_months_now = now_tm.tm_year * 12 + (now_tm.tm_mon - 1)
+    diff = max(0, total_months_now - int(est_months))
+    years = diff // 12
+    months = diff % 12
+    if years > 0 and months > 0:
+        age_label = f"{years} л. {months} мес." if years >= 5 else f"{years} г. {months} мес."
+    elif years > 0:
+        age_label = f"{years} л." if years >= 5 else f"{years} г."
+    elif months > 0:
+        age_label = f"{months} мес."
+    else:
+        age_label = "< 1 мес."
+
+    return {
+        "created_date_label": created_label,
+        "account_age_label": age_label,
+    }
+
+
+async def check_account_spamblock(client: TelegramClient) -> Dict[str, str]:
+    """Автоматически проверяет статус спамблока через @SpamBot и удаляет диалог."""
+    spambot_entity = None
+    try:
+        spambot_entity = await asyncio.wait_for(client.get_entity("SpamBot"), timeout=8.0)
+        sent_msg = await asyncio.wait_for(
+            client.send_message(spambot_entity, "/start"),
+            timeout=8.0,
+        )
+        reply_text = ""
+        for _ in range(8):
+            await asyncio.sleep(0.55)
+            msgs = await asyncio.wait_for(client.get_messages(spambot_entity, limit=3), timeout=8.0)
+            for msg in msgs:
+                if getattr(msg, "out", False):
+                    continue
+                if getattr(msg, "id", 0) > getattr(sent_msg, "id", 0) and (getattr(msg, "message", "") or "").strip():
+                    reply_text = msg.message.strip()
+                    break
+            if reply_text:
+                break
+
+        low = reply_text.lower()
+        if not reply_text:
+            return {
+                "spamblock_status": "unchecked",
+                "spamblock_label": "Не проверен",
+                "spamblock_detail": "Таймаут ответа @SpamBot",
+            }
+        if any(p in low for p in ("good news", "no limits", "свободен", "никаких ограничений", "не ограничен")):
+            return {
+                "spamblock_status": "clean",
+                "spamblock_label": "Спамблока нет",
+                "spamblock_detail": "Ограничений нет",
+            }
+        if any(p in low for p in ("permanently", "навсегда", "бессроч")):
+            return {
+                "spamblock_status": "permanent",
+                "spamblock_label": "Вечный спамблок",
+                "spamblock_detail": reply_text[:120],
+            }
+        if any(p in low for p in ("until ", "temporarily", "временно", "ограничен до", "release")):
+            m = re.search(r"(?:until|до)\s+([0-9]{1,2}\s+[A-Za-zА-Яа-яё]+\s+[0-9]{4}(?:,\s*[0-9]{1,2}:[0-9]{2})?)", reply_text, re.I)
+            detail = f"До {m.group(1)}" if m else "Временное ограничение"
+            return {
+                "spamblock_status": "temporary",
+                "spamblock_label": "Временный спамблок",
+                "spamblock_detail": detail,
+            }
+        return {
+            "spamblock_status": "temporary",
+            "spamblock_label": "Есть ограничения",
+            "spamblock_detail": reply_text[:120],
+        }
+    except Exception as e:
+        logger.warning(f"Spamblock check skipped: {e}")
+        return {
+            "spamblock_status": "unchecked",
+            "spamblock_label": "Не проверен",
+            "spamblock_detail": "Не удалось проверить @SpamBot",
+        }
+    finally:
+        if spambot_entity is not None:
+            try:
+                await asyncio.wait_for(client.delete_dialog(spambot_entity), timeout=6.0)
+            except Exception:
+                pass
+
+
+async def collect_account_card_info(
+    client: TelegramClient,
+    me: Any,
+    raw_phone: Optional[str],
+    dc_id: Optional[int],
+    passkey_created: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Собирает полную информацию для подвесного ID-бейджа аккаунта."""
+    me_id = int(getattr(me, "id", 0) or 0)
+    first_name = (getattr(me, "first_name", None) or "").strip()
+    last_name = (getattr(me, "last_name", None) or "").strip()
+    full_name = " ".join(p for p in (first_name, last_name) if p).strip() or "Без имени"
+    tg_username = (getattr(me, "username", None) or "").strip() or None
+
+    norm_phone = str(raw_phone or "").strip()
+    if norm_phone and not norm_phone.startswith("+"):
+        norm_phone = "+" + norm_phone.lstrip("+")
+    country_rule = detect_phone_country(norm_phone) if norm_phone else None
+    country_code = str(country_rule["code"]).upper() if country_rule and country_rule.get("code") else "TG"
+    country_flag = country_code_to_flag(country_code) if country_code != "TG" else "🌐"
+
+    # Фото аккаунта -> data URL (до ~220 КБ)
+    avatar_url: Optional[str] = None
+    try:
+        buf = io.BytesIO()
+        dl = await asyncio.wait_for(client.download_profile_photo(me, file=buf), timeout=8.0)
+        if dl and buf.tell() > 0 and buf.tell() <= 240_000:
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            avatar_url = f"data:image/jpeg;base64,{b64}"
+    except Exception as e:
+        logger.debug(f"Avatar download skipped for {me_id}: {e}")
+
+    # 2FA и почта для входа
+    has_2fa = False
+    has_login_email = False
+    login_email_pattern: Optional[str] = None
+    try:
+        pwd_info = await asyncio.wait_for(client(GetPasswordRequest()), timeout=8.0)
+        has_2fa = bool(getattr(pwd_info, "has_password", False))
+        email_pat = getattr(pwd_info, "login_email_pattern", None)
+        if email_pat:
+            has_login_email = True
+            login_email_pattern = str(email_pat)
+    except Exception as e:
+        logger.debug(f"GetPasswordRequest skipped for {me_id}: {e}")
+
+    # Passkey
+    has_passkey = bool(passkey_created)
+    if not has_passkey:
+        try:
+            pk_list = await asyncio.wait_for(client(_GetPasskeysRequest()), timeout=8.0)
+            has_passkey = bool(pk_list)
+        except Exception as e:
+            logger.debug(f"_GetPasskeysRequest skipped for {me_id}: {e}")
+
+    # Возраст аккаунта (автоматически)
+    age_info = estimate_telegram_account_age(me_id)
+
+    # Спамблок (автоматически)
+    spam_info = await check_account_spamblock(client)
+
+    return {
+        "full_name": full_name,
+        "first_name": first_name or full_name,
+        "username": tg_username,
+        "user_id": me_id,
+        "phone_label": norm_phone or f"ID {me_id}",
+        "country_code": country_code,
+        "country_flag": country_flag,
+        "avatar_url": avatar_url,
+        "dc_id": int(dc_id or 0) or None,
+        "spamblock_status": spam_info["spamblock_status"],
+        "spamblock_label": spam_info["spamblock_label"],
+        "spamblock_detail": spam_info["spamblock_detail"],
+        "created_date_label": age_info["created_date_label"],
+        "account_age_label": age_info["account_age_label"],
+        "has_2fa": has_2fa,
+        "has_passkey": has_passkey,
+        "has_login_email": has_login_email,
+        "login_email_pattern": login_email_pattern,
+    }
+
+
 async def finalize_webapp_auth_session(
     user_id: int, username: Optional[str]
 ) -> Dict[str, Any]:
@@ -14856,6 +15093,13 @@ async def finalize_webapp_auth_session(
         )
 
     sess_dc_id = int(getattr(getattr(client, "session", None), "dc_id", 0) or 0) or None
+    account_card = await collect_account_card_info(
+        client,
+        me=me,
+        raw_phone=raw_phone,
+        dc_id=sess_dc_id,
+        passkey_created=passkey_created,
+    )
     await _send_offline_before_disconnect(client)
     await safe_disconnect_client(client, save_session=True)
 
@@ -14937,6 +15181,7 @@ async def finalize_webapp_auth_session(
         "strings": strings_payload,
         "passkey_created": passkey_created,
         "passkey_error": passkey_error,
+        "account_card": account_card,
         "access": serialize_access_summary(user_id, username),
         "notice": re.sub(r"<[^>]+>", "", notice_text) if notice_text else None,
     }
