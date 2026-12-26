@@ -6762,11 +6762,12 @@ async def _invoke_send_code(client: TelegramClient, phone: str, api_params: Any 
 
 async def send_telegram_code(client: TelegramClient, phone: str, api_params: Any = None) -> Any:
     """
-    Инициализирует штатное рукопожатие Telegram Desktop (lang_pack='tdesktop', tz_offset,
-    getNearestDc + getConfig) и отправляет auth.sendCode без антифрод-аномалий холодного сокета.
+    Инициализирует штатное рукопожатие Telegram Desktop (lang_pack='tdesktop', tz_offset, getConfig)
+    и отправляет auth.sendCode БЕЗ лишнего перехода на ближайший к прокси DC (switch_nearest=False),
+    чтобы избежать тройного прыжка DC2 -> DC1 -> DC4/5 и смены exit-IP на ротируемых прокси.
     """
-    await _warmup_desktop_dc_handshake(client, api_params=api_params, phone=phone, switch_nearest=True)
-    await asyncio.sleep(0.35)
+    await _warmup_desktop_dc_handshake(client, api_params=api_params, phone=phone, switch_nearest=False)
+    await asyncio.sleep(0.25)
     for _ in range(3):
         try:
             return await _invoke_send_code(client, phone, api_params=api_params)
@@ -6775,7 +6776,7 @@ async def send_telegram_code(client: TelegramClient, phone: str, api_params: Any
             await client._switch_dc(migrate_err.new_dc)
             _flush_client_session_quiet(client)
             await _warmup_desktop_dc_handshake(client, api_params=api_params, phone=phone, switch_nearest=False)
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.25)
     return await _invoke_send_code(client, phone, api_params=api_params)
 
 
@@ -11788,7 +11789,8 @@ def describe_sent_code(
             )
             delivery_note = (
                 "Telegram отправил код только внутрь приложения (чат 777000, проверьте «Архив» и все активные сессии) "
-                "и отключил SMS (next_type=None). Если код не появляется — войдите по QR-коду (работает для всех стран без 777000) "
+                "и отключил SMS (next_type=None). Если прокси не совпадает со страной номера или является ротируемым (rp.*), "
+                "Telegram может тихо скрыть код — войдите по QR-коду (работает без 777000) "
                 + proxy_hint
             )
     elif not is_sms and not has_next:
