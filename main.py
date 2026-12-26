@@ -4542,6 +4542,45 @@ def delete_all_public_proxies() -> int:
     return count
 
 
+
+def delete_invalid_public_proxies(extra_invalid_ids: Optional[List[str]] = None) -> int:
+    """Удаляет невалидные и нерабочие публичные прокси (по last_test_ok=False, битому URL или переданным ID)."""
+    extra_set = {str(x).strip() for x in (extra_invalid_ids or []) if str(x).strip()}
+    removed_ids = set()
+    kept: List[Dict[str, Any]] = []
+    for pub in public_proxies_db:
+        if not isinstance(pub, dict):
+            continue
+        pid = str(pub.get("id") or "")
+        raw_url = str(pub.get("url") or "")
+        _, p_dict = parse_proxy_string(raw_url)
+        is_invalid = (not p_dict) or (pub.get("last_test_ok") is False) or (pid in extra_set)
+        if is_invalid:
+            removed_ids.add(pid)
+        else:
+            kept.append(pub)
+    if not removed_ids:
+        return 0
+    public_proxies_db[:] = kept
+    save_public_proxies_db()
+    proxies_changed = False
+    for uid_key in list(user_proxies_db.keys()):
+        rec = user_proxies_db.get(uid_key)
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("public_id") or "") in removed_ids:
+            if isinstance(rec.get("url"), str) and rec.get("url"):
+                rec["mode"] = "personal"
+                rec.pop("public_id", None)
+                rec["enabled"] = False
+                rec["updated_at"] = time.time()
+            else:
+                user_proxies_db.pop(uid_key, None)
+            proxies_changed = True
+    if proxies_changed:
+        save_proxies_db()
+    return len(removed_ids)
+
 def _split_host_port_literal(host_port: str) -> Tuple[Optional[str], Optional[int]]:
     hp = (host_port or "").strip().rstrip("/")
     if not hp:
@@ -13814,6 +13853,8 @@ def register_webapp_artifact(
     filename: str,
     kind: str,
     work_dir: Optional[str] = None,
+    account_card: Optional[Dict[str, Any]] = None,
+    badge_gif_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     cleanup_expired_webapp_artifacts()
     token = secrets.token_urlsafe(24)
@@ -13824,6 +13865,8 @@ def register_webapp_artifact(
         "filename": filename,
         "kind": kind,
         "work_dir": work_dir,
+        "account_card": account_card,
+        "badge_gif_path": badge_gif_path,
         "created_at": time.time(),
     }
     return {
@@ -14885,6 +14928,346 @@ async def check_account_spamblock(client: TelegramClient) -> Dict[str, str]:
                 pass
 
 
+
+
+# ============================================================================
+# CRISP ANIMATED GIF ACCOUNT BADGE RENDERER (2x SUPERSAMPLED, NO BLUR)
+# ============================================================================
+
+def _find_pil_font(size: int, bold: bool = False, mono: bool = False) -> Any:
+    from PIL import ImageFont
+    if mono:
+        candidates = [
+            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-SemiBold.ttf" if bold else "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "C:/Windows/Fonts/consolab.ttf" if bold else "C:/Windows/Fonts/consola.ttf",
+        ]
+    else:
+        candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf" if bold else "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+        ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _truncate_text_to_width(draw: Any, text: str, font: Any, max_width: int) -> str:
+    txt = (text or "").strip()
+    if not txt:
+        return ""
+    if draw.textlength(txt, font=font) <= max_width:
+        return txt
+    ell = "…"
+    while len(txt) > 1 and draw.textlength(txt + ell, font=font) > max_width:
+        txt = txt[:-1]
+    return txt.rstrip() + ell
+
+
+def _draw_mini_flag(draw: Any, x: int, y: int, w: int, h: int, code: str) -> None:
+    cc = (code or "").upper()
+    stripes_h = {
+        "RU": [(255, 255, 255), (0, 57, 166), (213, 43, 30)],
+        "UA": [(0, 87, 183), (255, 215, 0)],
+        "DE": [(20, 20, 20), (221, 0, 0), (255, 206, 0)],
+        "NL": [(174, 28, 40), (255, 255, 255), (33, 70, 139)],
+        "PL": [(255, 255, 255), (220, 20, 60)],
+        "AT": [(237, 41, 57), (255, 255, 255), (237, 41, 57)],
+        "ES": [(170, 21, 27), (241, 191, 0), (241, 191, 0), (170, 21, 27)],
+        "BY": [(200, 49, 62), (200, 49, 62), (74, 166, 87)],
+        "BG": [(255, 255, 255), (0, 150, 110), (214, 38, 18)],
+        "ID": [(206, 17, 38), (255, 255, 255)],
+        "AM": [(217, 0, 18), (0, 51, 160), (242, 168, 0)],
+    }
+    stripes_v = {
+        "FR": [(0, 85, 164), (255, 255, 255), (239, 65, 53)],
+        "IT": [(0, 146, 70), (255, 255, 255), (206, 43, 55)],
+        "RO": [(0, 43, 127), (252, 209, 22), (206, 17, 38)],
+        "BE": [(20, 20, 20), (253, 218, 36), (239, 51, 64)],
+    }
+    if cc in stripes_h:
+        cols = stripes_h[cc]
+        step = h / len(cols)
+        for i, c in enumerate(cols):
+            draw.rectangle([x, int(y + i * step), x + w, int(y + (i + 1) * step)], fill=c + (255,))
+    elif cc in stripes_v:
+        cols = stripes_v[cc]
+        step = w / len(cols)
+        for i, c in enumerate(cols):
+            draw.rectangle([int(x + i * step), y, int(x + (i + 1) * step), y + h], fill=c + (255,))
+    elif cc == "US":
+        draw.rectangle([x, y, x + w, y + h], fill=(178, 34, 52, 255))
+        for i in (1, 3, 5):
+            sy = int(y + i * (h / 7))
+            draw.rectangle([x, sy, x + w, int(sy + h / 7)], fill=(255, 255, 255, 255))
+        draw.rectangle([x, y, int(x + w * 0.45), int(y + h * 0.56)], fill=(60, 59, 110, 255))
+    else:
+        draw.rectangle([x, y, x + w, y + h], fill=(120, 26, 42, 255))
+        draw.rectangle([x, int(y + h * 0.4), x + w, int(y + h * 0.6)], fill=(239, 35, 60, 255))
+    draw.rectangle([x, y, x + w, y + h], outline=(255, 255, 255, 70), width=2)
+
+
+def render_account_badge_gif(account_card: Dict[str, Any], out_path: str) -> Optional[str]:
+    """
+    Генерирует чёткую, неразмытую анимированную GIF-карточку аккаунта (идентичную бейджу в MiniApp).
+    Рендеринг выполняется в 2x supersampling (960x600 -> 480x300 LANCZOS) без зернистого дитеринга.
+    Без Passkey и без дублирования Firstname возле @username.
+    """
+    try:
+        import math
+        from PIL import Image, ImageDraw
+    except Exception as e:
+        logger.warning(f"Pillow unavailable for GIF badge: {e}")
+        return None
+
+    try:
+        OUT_W, OUT_H = 480, 300
+        SS = 2
+        W, H = OUT_W * SS, OUT_H * SS  # 960 x 600
+
+        # ---- 1. Build crisp static backdrop (Blood Crimson Obsidian) ----
+        bg = Image.new("RGBA", (W, H), (4, 1, 2, 255))
+        glow_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow_layer)
+        # Subtle top-left & bottom-right crimson radial ambiance
+        for r in range(360, 0, -24):
+            alpha = int(26 * (1 - r / 360) ** 1.6)
+            gd.ellipse([120 - r, -40 - r, 120 + r, -40 + r], fill=(239, 35, 60, alpha))
+        for r in range(320, 0, -24):
+            alpha = int(22 * (1 - r / 320) ** 1.6)
+            gd.ellipse([W - 90 - r, H + 30 - r, W - 90 + r, H + 30 + r], fill=(153, 27, 27, alpha))
+        bg = Image.alpha_composite(bg, glow_layer)
+
+        # ---- 2. Build card + lanyard assembly on transparent canvas ----
+        asm = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ad = ImageDraw.Draw(asm)
+
+        card_w, card_h = 740, 444
+        card_x = (W - card_w) // 2
+        card_y = 92
+        cx = W // 2
+
+        # Strap + metallic crimson clasp (anchored near top center)
+        strap_w = 42
+        ad.rounded_rectangle([cx - strap_w // 2, 0, cx + strap_w // 2, card_y + 10], radius=4, fill=(38, 10, 17, 255), outline=(255, 56, 82, 70), width=2)
+        for ox in (-10, -2, 6):
+            ad.line([(cx + ox, 0), (cx + ox, card_y)], fill=(255, 220, 225, 26), width=2)
+        # Clasp
+        ad.rounded_rectangle([cx - 38, card_y - 20, cx + 38, card_y + 14], radius=16, fill=(58, 15, 25, 255), outline=(254, 205, 211, 88), width=2)
+
+        # Soft drop shadow behind card
+        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(shadow)
+        sd.rounded_rectangle([card_x + 2, card_y + 14, card_x + card_w - 2, card_y + card_h + 18], radius=40, fill=(0, 0, 0, 155))
+        asm = Image.alpha_composite(asm, shadow)
+
+        # Card surface with radial crimson tint
+        card_surf = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(card_surf)
+        cd.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=40, fill=(14, 4, 7, 250))
+
+        tint = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tint)
+        for r in range(360, 0, -28):
+            a = int(42 * (1 - r / 360) ** 1.5)
+            td.ellipse([110 - r, -40 - r, 110 + r, -40 + r], fill=(239, 35, 60, a))
+        for r in range(300, 0, -28):
+            a = int(34 * (1 - r / 300) ** 1.5)
+            td.ellipse([card_w - 40 - r, card_h + 20 - r, card_w - 40 + r, card_h + 20 + r], fill=(153, 27, 27, a))
+        # Diagonal glass sheen
+        td.polygon([(110, 0), (320, 0), (140, card_h), (0, card_h), (0, 170)], fill=(255, 255, 255, 11))
+
+        # Mask tint to rounded card shape
+        card_mask = Image.new("L", (card_w, card_h), 0)
+        ImageDraw.Draw(card_mask).rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=40, fill=255)
+        card_surf.paste(Image.alpha_composite(card_surf, tint), (0, 0), card_mask)
+
+        cd = ImageDraw.Draw(card_surf)
+        # Specular top edge & neon crimson border
+        cd.rounded_rectangle([1, 1, card_w - 2, card_h - 2], radius=40, outline=(255, 56, 82, 115), width=3)
+        cd.line([(46, 3), (card_w - 46, 3)], fill=(254, 205, 211, 88), width=2)
+
+        # Recessed lanyard slot cutout
+        slot_w, slot_h = 98, 18
+        sx = (card_w - slot_w) // 2
+        sy = 24
+        cd.rounded_rectangle([sx, sy, sx + slot_w, sy + slot_h], radius=9, fill=(4, 1, 2, 255), outline=(255, 56, 82, 85), width=2)
+
+        # Fonts (2x supersampled)
+        f_meta = _find_pil_font(22, bold=True, mono=True)
+        f_name = _find_pil_font(36, bold=True, mono=False)
+        f_user = _find_pil_font(23, bold=False, mono=True)
+        f_pill = _find_pil_font(22, bold=True, mono=False)
+        f_age = _find_pil_font(42, bold=True, mono=False)
+        f_age_sub = _find_pil_font(21, bold=False, mono=False)
+        f_tile = _find_pil_font(20, bold=True, mono=False)
+        f_mono_init = _find_pil_font(58, bold=True, mono=False)
+
+        # Account photo (left square rounded)
+        av_size = 168
+        av_x, av_y = 38, 78
+        av_box = Image.new("RGBA", (av_size, av_size), (0, 0, 0, 0))
+        av_draw = ImageDraw.Draw(av_box)
+        av_draw.rounded_rectangle([0, 0, av_size - 1, av_size - 1], radius=32, fill=(42, 10, 18, 255))
+
+        loaded_avatar = False
+        avatar_url = str(account_card.get("avatar_url") or "")
+        if avatar_url.startswith("data:image/") and ";base64," in avatar_url:
+            try:
+                raw_b64 = avatar_url.split(";base64,", 1)[1]
+                img_bytes = base64.b64decode(raw_b64)
+                av_img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+                # Center-crop to square
+                iw, ih = av_img.size
+                side = min(iw, ih)
+                left = (iw - side) // 2
+                top = (ih - side) // 2
+                av_img = av_img.crop((left, top, left + side, top + side)).resize(
+                    (av_size, av_size), Image.Resampling.LANCZOS
+                )
+                av_box = av_img
+                loaded_avatar = True
+            except Exception:
+                loaded_avatar = False
+
+        if not loaded_avatar:
+            full_nm = str(account_card.get("full_name") or "").strip()
+            parts = [p for p in full_nm.split() if p]
+            initials = (parts[0][0] + parts[1][0]).upper() if len(parts) >= 2 else (full_nm or "TG")[:2].upper()
+            tw = av_draw.textlength(initials, font=f_mono_init)
+            av_draw.text(((av_size - tw) / 2, (av_size - 64) / 2), initials, font=f_mono_init, fill=(254, 226, 226, 240))
+
+        av_mask = Image.new("L", (av_size, av_size), 0)
+        ImageDraw.Draw(av_mask).rounded_rectangle([0, 0, av_size - 1, av_size - 1], radius=32, fill=255)
+        card_surf.paste(av_box, (av_x, av_y), av_mask)
+        cd.rounded_rectangle([av_x, av_y, av_x + av_size, av_y + av_size], radius=32, outline=(254, 205, 211, 88), width=3)
+
+        # Right identity column
+        tx = av_x + av_size + 32
+        max_tw = card_w - tx - 38
+
+        # Row 1: flag + country + DC  |  ID <user_id>
+        cc = str(account_card.get("country_code") or "TG").upper()
+        _draw_mini_flag(cd, tx, 82, 30, 20, cc)
+        dc_val = account_card.get("dc_id")
+        meta_left = f"{cc} · DC{dc_val}" if dc_val else cc
+        cd.text((tx + 40, 79), meta_left, font=f_meta, fill=(254, 226, 226, 215))
+
+        id_text = f"ID {account_card.get('user_id') or ''}"
+        id_w = cd.textlength(id_text, font=f_meta)
+        cd.text((card_w - 38 - id_w, 79), id_text, font=f_meta, fill=(254, 205, 211, 180))
+
+        # Row 2: Name (single bold line, NO duplicate Firstname)
+        name_txt = _truncate_text_to_width(cd, str(account_card.get("full_name") or "Без имени"), f_name, max_tw)
+        cd.text((tx, 114), name_txt, font=f_name, fill=(255, 255, 255, 255))
+
+        # Row 3: @username ONLY
+        uname = (account_card.get("username") or "").strip()
+        if uname:
+            u_txt = _truncate_text_to_width(cd, f"@{uname.lstrip('@')}", f_user, max_tw)
+            u_fill = (254, 205, 211, 215)
+        else:
+            u_txt = "без username"
+            u_fill = (254, 205, 211, 120)
+        cd.text((tx, 162), u_txt, font=f_user, fill=u_fill)
+
+        # Row 4: Spamblock pill with crisp vector icon
+        sp_status = str(account_card.get("spamblock_status") or "unchecked")
+        sp_label = str(account_card.get("spamblock_label") or "Не проверен")
+        if sp_status == "clean":
+            p_bg, p_bd, p_fg = (16, 185, 129, 44), (52, 211, 153, 120), (167, 243, 208, 255)
+        elif sp_status == "temporary":
+            p_bg, p_bd, p_fg = (245, 158, 11, 44), (251, 191, 36, 120), (253, 230, 138, 255)
+        elif sp_status == "permanent":
+            p_bg, p_bd, p_fg = (239, 35, 60, 50), (251, 113, 133, 130), (254, 205, 211, 255)
+        else:
+            p_bg, p_bd, p_fg = (255, 255, 255, 22), (255, 255, 255, 55), (212, 212, 216, 255)
+
+        sp_txt = _truncate_text_to_width(cd, sp_label, f_pill, max_tw - 58)
+        sp_w = int(cd.textlength(sp_txt, font=f_pill)) + 58
+        pill_y = 204
+        cd.rounded_rectangle([tx, pill_y, tx + sp_w, pill_y + 42], radius=21, fill=p_bg, outline=p_bd, width=2)
+        # Small dot/icon inside pill
+        ic_x, ic_y = tx + 22, pill_y + 21
+        if sp_status == "clean":
+            cd.line([(ic_x - 6, ic_y), (ic_x - 1, ic_y + 5), (ic_x + 7, ic_y - 5)], fill=p_fg, width=4)
+        else:
+            cd.ellipse([ic_x - 5, ic_y - 5, ic_x + 5, ic_y + 5], fill=p_fg)
+        cd.text((tx + 40, pill_y + 8), sp_txt, font=f_pill, fill=p_fg)
+
+        # Hairline horizontal divider
+        div_y = 286
+        cd.line([(38, div_y), (card_w - 38, div_y)], fill=(255, 255, 255, 28), width=2)
+
+        # Lower footer: Account age (left) + ONLY 2 tiles: 2FA and Почта (NO Passkey!)
+        age_val = str(account_card.get("account_age_label") or "—")
+        created_val = str(account_card.get("created_date_label") or "").strip()
+        cd.text((38, 314), age_val, font=f_age, fill=(255, 255, 255, 255))
+        age_sub = f"возраст аккаунта · {created_val}" if created_val else "возраст аккаунта"
+        cd.text((38, 368), _truncate_text_to_width(cd, age_sub, f_age_sub, 420), font=f_age_sub, fill=(254, 205, 211, 145))
+
+        def _draw_status_tile(cx_tile: int, y_tile: int, active: bool, caption: str) -> None:
+            ts = 64
+            x0 = cx_tile - ts // 2
+            if active:
+                bg_t, bd_t, fg_t = (16, 185, 129, 64), (52, 211, 153, 130), (110, 231, 183, 255)
+            else:
+                bg_t, bd_t, fg_t = (239, 35, 60, 56), (251, 113, 133, 120), (253, 164, 175, 255)
+            cd.rounded_rectangle([x0, y_tile, x0 + ts, y_tile + ts], radius=20, fill=bg_t, outline=bd_t, width=3)
+            mid_y = y_tile + ts // 2
+            if active:
+                cd.line([(cx_tile - 14, mid_y + 1), (cx_tile - 4, mid_y + 11), (cx_tile + 15, mid_y - 10)], fill=fg_t, width=6, joint="curve")
+            else:
+                cd.line([(cx_tile - 12, mid_y - 12), (cx_tile + 12, mid_y + 12)], fill=fg_t, width=6)
+                cd.line([(cx_tile + 12, mid_y - 12), (cx_tile - 12, mid_y + 12)], fill=fg_t, width=6)
+            lw = cd.textlength(caption, font=f_tile)
+            cd.text((cx_tile - lw / 2, y_tile + ts + 10), caption, font=f_tile, fill=(254, 205, 211, 175))
+
+        _draw_status_tile(card_w - 178, 312, bool(account_card.get("has_2fa")), "2FA")
+        _draw_status_tile(card_w - 82, 312, bool(account_card.get("has_login_email")), "Почта")
+
+        asm.alpha_composite(card_surf, (card_x, card_y))
+
+        # ---- 3. Render smooth gentle swaying frames at 2x then LANCZOS downsample ----
+        N_FRAMES = 28
+        frames: List[Image.Image] = []
+        pivot = (cx, 0)
+        for i in range(N_FRAMES):
+            angle = 1.15 * math.sin(2.0 * math.pi * i / N_FRAMES)
+            rot = asm.rotate(angle, resample=Image.Resampling.BICUBIC, center=pivot)
+            comp = Image.alpha_composite(bg, rot)
+            small = comp.resize((OUT_W, OUT_H), Image.Resampling.LANCZOS).convert("RGB")
+            pal = small.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+            frames.append(pal)
+
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)) or "/tmp", exist_ok=True)
+        frames[0].save(
+            out_path,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=140,
+            loop=0,
+            optimize=True,
+            disposal=2,
+        )
+        return out_path
+    except Exception as e:
+        logger.warning(f"Failed to render badge GIF: {e}")
+        return None
+
+
 async def collect_account_card_info(
     client: TelegramClient,
     me: Any,
@@ -15116,6 +15499,19 @@ async def finalize_webapp_auth_session(
             except Exception:
                 pass
 
+    badge_gif_path: Optional[str] = None
+    gif_target_dir = temp_dir
+    if chosen_format == "both":
+        pack_out = os.path.join("/tmp", f"wa_full_{user_id}_{int(time.time())}")
+        os.makedirs(pack_out, exist_ok=True)
+        gif_target_dir = pack_out
+    try:
+        candidate_gif = os.path.join(gif_target_dir, f"{clean_phone}_card.gif")
+        badge_gif_path = await asyncio.to_thread(render_account_badge_gif, account_card, candidate_gif)
+    except Exception as gif_err:
+        logger.warning(f"Badge GIF generation failed: {gif_err}")
+        badge_gif_path = None
+
     artifacts: List[Dict[str, Any]] = []
     if chosen_format == "tdata":
         zip_path = os.path.join(temp_dir, f"{clean_phone}_tdata.zip")
@@ -15126,7 +15522,10 @@ async def finalize_webapp_auth_session(
             f"proxy={'yes' if session_data.get('proxy_cfg') else 'none'}, entries={zip_entries}"
         )
         artifacts.append(
-            register_webapp_artifact(user_id, zip_path, f"{clean_phone}_tdata.zip", "tdata", work_dir=temp_dir)
+            register_webapp_artifact(
+                user_id, zip_path, f"{clean_phone}_tdata.zip", "tdata",
+                work_dir=temp_dir, account_card=account_card, badge_gif_path=badge_gif_path,
+            )
         )
     elif chosen_format == "session":
         s_file = os.path.join(temp_dir, f"{clean_phone}.session")
@@ -15136,24 +15535,34 @@ async def finalize_webapp_auth_session(
             build_session_pair_zip([s_file, j_file], zip_path)
             artifacts.append(
                 register_webapp_artifact(
-                    user_id, zip_path, f"{clean_phone}_session.zip", "archive", work_dir=temp_dir
+                    user_id, zip_path, f"{clean_phone}_session.zip", "archive",
+                    work_dir=temp_dir, account_card=account_card, badge_gif_path=badge_gif_path,
                 )
             )
         else:
             artifacts.append(
-                register_webapp_artifact(user_id, s_file, f"{clean_phone}.session", "session", work_dir=temp_dir)
+                register_webapp_artifact(
+                    user_id, s_file, f"{clean_phone}.session", "session",
+                    work_dir=temp_dir, account_card=account_card, badge_gif_path=badge_gif_path,
+                )
             )
             artifacts.append(
-                register_webapp_artifact(user_id, j_file, f"{clean_phone}.json", "json", work_dir=temp_dir)
+                register_webapp_artifact(
+                    user_id, j_file, f"{clean_phone}.json", "json",
+                    work_dir=temp_dir, account_card=account_card, badge_gif_path=badge_gif_path,
+                )
             )
     elif chosen_format == "string":
         txt_file = os.path.join(temp_dir, f"{clean_phone}_strings.txt")
-        artifacts.append(register_webapp_artifact(user_id, txt_file, f"{clean_phone}_strings.txt", "strings", work_dir=temp_dir))
+        artifacts.append(
+            register_webapp_artifact(
+                user_id, txt_file, f"{clean_phone}_strings.txt", "strings",
+                work_dir=temp_dir, account_card=account_card, badge_gif_path=badge_gif_path,
+            )
+        )
     elif chosen_format == "both":
-        pack_out = os.path.join("/tmp", f"wa_full_{user_id}_{int(time.time())}")
-        os.makedirs(pack_out, exist_ok=True)
         zip_path = build_all_formats_zip(
-            temp_dir, os.path.join(pack_out, f"{clean_phone}_all_formats.zip")
+            temp_dir, os.path.join(gif_target_dir, f"{clean_phone}_all_formats.zip")
         )
         shutil.rmtree(temp_dir, ignore_errors=True)
         logger.info(
@@ -15163,7 +15572,8 @@ async def finalize_webapp_auth_session(
         )
         artifacts.append(
             register_webapp_artifact(
-                user_id, zip_path, f"{clean_phone}_all_formats.zip", "archive", work_dir=pack_out
+                user_id, zip_path, f"{clean_phone}_all_formats.zip", "archive",
+                work_dir=gif_target_dir, account_card=account_card, badge_gif_path=badge_gif_path,
             )
         )
 
@@ -17845,19 +18255,50 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             return web.json_response({"error": "Не указан файл для отправки."}, status=400)
 
         cleanup_expired_webapp_artifacts()
-        sent = 0
-        for idx, tok in enumerate(tokens):
+        valid_entries: List[Dict[str, Any]] = []
+        for tok in tokens:
             entry = webapp_downloads.get(tok)
             if not entry or (int(entry["user_id"]) != uid and uid != OWNER_ID):
                 continue
-            fpath = entry["file_path"]
-            if not os.path.exists(fpath):
-                continue
-            if idx > 0:
+            if os.path.exists(entry["file_path"]):
+                valid_entries.append(entry)
+
+        if not valid_entries:
+            return web.json_response({"error": "Не удалось отправить файлы (ссылки истекли)."}, status=404)
+
+        # Отправляем анимированную GIF-карточку аккаунта перед файлами (если есть)
+        card_gif_sent = False
+        first_with_card = next(
+            (e for e in valid_entries if e.get("badge_gif_path") or e.get("account_card")), None
+        )
+        if first_with_card:
+            gif_path = first_with_card.get("badge_gif_path")
+            card_obj = first_with_card.get("account_card")
+            if (not gif_path or not os.path.exists(str(gif_path))) and isinstance(card_obj, dict):
+                fallback_gif = os.path.join("/tmp", f"wa_card_{uid}_{int(time.time())}.gif")
+                gif_path = await asyncio.to_thread(render_account_badge_gif, card_obj, fallback_gif)
+                first_with_card["badge_gif_path"] = gif_path
+            if gif_path and os.path.exists(str(gif_path)):
+                label_name = html.escape(str((card_obj or {}).get("full_name") or first_with_card["filename"]))
+                label_id = (card_obj or {}).get("user_id")
+                cap = f"🪪 <b>{label_name}</b>" + (f" · <code>ID {label_id}</code>" if label_id else "")
+                try:
+                    await bot.send_animation(
+                        chat_id=uid,
+                        animation=FSInputFile(str(gif_path), filename="account_card.gif"),
+                        caption=cap,
+                    )
+                    card_gif_sent = True
+                except Exception as anim_err:
+                    logger.warning(f"Failed to send badge GIF animation: {anim_err}")
+
+        sent = 0
+        for idx, entry in enumerate(valid_entries):
+            if idx > 0 or card_gif_sent:
                 await asyncio.sleep(0.15)
             await bot.send_document(
                 chat_id=uid,
-                document=FSInputFile(fpath, filename=entry["filename"]),
+                document=FSInputFile(entry["file_path"], filename=entry["filename"]),
                 caption=f"📦 Файл из Mini App: <code>{html.escape(entry['filename'])}</code>",
             )
             sent += 1
@@ -19327,6 +19768,22 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
             }
         )
 
+    async def handle_admin_public_proxies_delete_invalid(request: web.Request) -> web.Response:
+        admin_user = await require_webapp_user(request, require_active=False, require_owner=True)
+        admin_uid = int(admin_user["id"])
+        body = await read_json_body(request)
+        extra_ids = body.get("ids") if isinstance(body.get("ids"), list) else None
+        deleted = delete_invalid_public_proxies(extra_invalid_ids=extra_ids)
+        return web.json_response(
+            {
+                "ok": True,
+                "deleted_count": deleted,
+                "public_proxies_count": len(get_active_public_proxies()),
+                "public_proxies": serialize_public_proxies_for_admin(),
+                "proxy": serialize_proxy_summary(admin_uid),
+            }
+        )
+
     async def handle_admin_announcement_create(request: web.Request) -> web.Response:
         await require_webapp_user(request, require_active=False, require_owner=True)
         body = await read_json_body(request)
@@ -19489,6 +19946,7 @@ def create_webapp_aiohttp_app(bot: Bot) -> web.Application:
     app.router.add_post("/api/webapp/admin/public-proxies/test-all", handle_admin_public_proxies_test_all)
     app.router.add_post("/api/webapp/admin/public-proxies/delete", handle_admin_public_proxy_delete)
     app.router.add_post("/api/webapp/admin/public-proxies/delete-all", handle_admin_public_proxies_delete_all)
+    app.router.add_post("/api/webapp/admin/public-proxies/delete-invalid", handle_admin_public_proxies_delete_invalid)
     app.router.add_post("/api/webapp/admin/announcements/create", handle_admin_announcement_create)
     app.router.add_post("/api/webapp/admin/announcements/toggle", handle_admin_announcement_toggle)
     app.router.add_post("/api/webapp/admin/announcements/delete", handle_admin_announcement_delete)

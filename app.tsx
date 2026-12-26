@@ -1275,9 +1275,7 @@ const AccountIdBadge: React.FC<{
                 </button>
               </div>
               <h2 className="font-display text-[17px] font-bold text-white leading-tight truncate pt-0.5">{card.full_name || 'Без имени'}</h2>
-              <div className="flex items-center gap-1.5 text-[11.5px] min-w-0">
-                <span className="text-rose-100/60 truncate shrink-0">{card.first_name}</span>
-                <span className="text-white/20 shrink-0">·</span>
+              <div className="flex items-center text-[11.5px] min-w-0">
                 {card.username ? (
                   <button
                     type="button"
@@ -1309,9 +1307,8 @@ const AccountIdBadge: React.FC<{
                 возраст аккаунта{card.created_date_label ? ` · ${card.created_date_label}` : ''}
               </div>
             </div>
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-3 shrink-0">
               {renderTile('2FA', card.has_2fa, card.has_2fa ? '2FA установлен' : '2FA не установлен')}
-              {renderTile('Passkey', card.has_passkey, card.has_passkey ? 'Passkey создан' : 'Passkey не создан')}
               {renderTile('Почта', card.has_login_email, card.has_login_email ? `Привязана: ${card.login_email_pattern || 'есть'}` : 'Почта не привязана')}
             </div>
           </div>
@@ -7915,6 +7912,51 @@ const AdminTab: React.FC<{
     }
   };
 
+  const handleDeleteInvalidPublicProxies = async () => {
+    const allPubs = overview?.public_proxies ?? [];
+    const invalidIds = allPubs
+      .filter((p) => pubProxyTestMap[p.id]?.ok === false || p.last_test_ok === false)
+      .map((p) => p.id);
+    if (invalidIds.length === 0) {
+      onNotice('Нет невалидных прокси. Сначала нажмите «Проверить все».');
+      return;
+    }
+    setPubProxyBusy(true);
+    try {
+      const res = await apiFetch<{ deleted_count: number }>('/api/webapp/admin/public-proxies/delete-invalid', {
+        method: 'POST',
+        body: JSON.stringify({ ids: invalidIds }),
+      });
+      setPubProxyTestMap((prev) => {
+        const next = { ...prev };
+        for (const id of invalidIds) delete next[id];
+        return next;
+      });
+      setPubProxyBulkSummary((prev) =>
+        prev
+          ? {
+              total: Math.max(0, prev.total - res.deleted_count),
+              ok_count: prev.ok_count,
+              fail_count: Math.max(0, prev.fail_count - res.deleted_count),
+            }
+          : null
+      );
+      setPubProxyPage(0);
+      hapticNotify('success');
+      onNotice(
+        res.deleted_count > 0
+          ? `Удалено невалидных прокси: ${res.deleted_count}.`
+          : 'Невалидные прокси не найдены.'
+      );
+      await Promise.all([loadOverview(), onAnnouncementsRefresh()]);
+    } catch (err) {
+      hapticNotify('error');
+      onError(err instanceof Error ? err.message : 'Не удалось удалить невалидные прокси.');
+    } finally {
+      setPubProxyBusy(false);
+    }
+  };
+
   const handleDeleteAllPublicProxies = async () => {
     setPubProxyBusy(true);
     try {
@@ -9159,6 +9201,24 @@ const AdminTab: React.FC<{
                     )}
                     Проверить все
                   </button>
+
+                  {(() => {
+                    const invalidCount = (overview?.public_proxies ?? []).filter(
+                      (p) => pubProxyTestMap[p.id]?.ok === false || p.last_test_ok === false
+                    ).length;
+                    return (
+                      <button
+                        type="button"
+                        disabled={pubProxyBusy || pubProxyBulkBusy || invalidCount === 0}
+                        onClick={handleDeleteInvalidPublicProxies}
+                        className="liquid-btn-ghost rounded-xl px-3 py-1.5 text-xs text-amber-200 border border-amber-500/35 inline-flex items-center gap-1.5 min-h-[36px] disabled:opacity-45 disabled:cursor-not-allowed"
+                        title="Удалить невалидные и нерабочие прокси"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Удалить невалидные{invalidCount > 0 ? ` (${invalidCount})` : ''}
+                      </button>
+                    );
+                  })()}
 
                   {confirmClearAllProxies ? (
                     <div className="flex items-center gap-1.5">
